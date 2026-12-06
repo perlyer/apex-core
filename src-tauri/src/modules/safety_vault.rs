@@ -737,7 +737,7 @@ pub fn relaunch_as_admin() -> Result<(), String> {
             HWND::default(),
             w!("runas"),
             PCWSTR(exe_wide.as_ptr()),
-            PCWSTR::null(),
+            w!("--elevated-relaunch"),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
@@ -777,6 +777,9 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 
 pub struct SingleInstanceGuard(HANDLE);
 
+// Win32 mutex HANDLE is synchronization-safe to drop from the shutting-down owner thread/state.
+unsafe impl Send for SingleInstanceGuard {}
+
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
@@ -787,24 +790,42 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
-    unsafe {
-        let Ok(handle) = CreateMutexW(None, false, w!("Local\\ApexCore_SingleInstance_v1")) else {
-            return Some(SingleInstanceGuard(HANDLE::default()));
-        };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(handle);
-            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("ApexCore")) {
-                if !hwnd.is_invalid() {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                }
+fn acquire_named_single_instance(name: PCWSTR, max_attempts: usize) -> Option<SingleInstanceGuard> {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        unsafe {
+            let Ok(handle) = CreateMutexW(None, false, name) else {
+                return Some(SingleInstanceGuard(HANDLE::default()));
+            };
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Some(SingleInstanceGuard(handle));
             }
-            return None;
+            let _ = CloseHandle(handle);
         }
-        Some(SingleInstanceGuard(handle))
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
+    None
+}
+
+pub fn try_acquire_single_instance(wait_for_relaunch: bool) -> Option<SingleInstanceGuard> {
+    let max_attempts = if wait_for_relaunch { 40 } else { 1 };
+    if let Some(guard) =
+        acquire_named_single_instance(w!("Local\\ApexCore_SingleInstance_v1"), max_attempts)
+    {
+        return Some(guard);
+    }
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("ApexCore")) {
+            if !hwnd.is_invalid() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    None
 }
 
 const AUTOSTART_RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -1176,5 +1197,24 @@ mod tests {
             .any(|l| l.dry_run && l.action == "Enable MSI Mode"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_guard_releases_mutex_on_drop() {
+        let mutex_name = format!(
+            "Local\\ApexCore_TestMutex_{}",
+            Local::now().format("%Y%m%d%H%M%S%f")
+        );
+        let wide = to_wide_null(&mutex_name);
+        let first = acquire_named_single_instance(PCWSTR(wide.as_ptr()), 1);
+        assert!(first.is_some());
+
+        // While first guard is alive, second acquire fails immediately.
+        assert!(acquire_named_single_instance(PCWSTR(wide.as_ptr()), 1).is_none());
+
+        // Dropping first guard frees the named mutex so relaunched instance acquires cleanly.
+        drop(first);
+        let second = acquire_named_single_instance(PCWSTR(wide.as_ptr()), 1);
+        assert!(second.is_some());
     }
 }

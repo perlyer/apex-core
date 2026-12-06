@@ -31,7 +31,7 @@ use modules::power_plan::{
 };
 use modules::safety_vault::{
     get_autostart_enabled, open_external_url, relaunch_as_admin, try_acquire_single_instance,
-    AuditLogEntry, BackupSnapshot, RevertReport, SafetyStatus, SafetyVault,
+    AuditLogEntry, BackupSnapshot, RevertReport, SafetyStatus, SafetyVault, SingleInstanceGuard,
 };
 use modules::settings::{
     check_github_updates, download_and_install_update as download_and_install_update_impl,
@@ -90,6 +90,7 @@ pub struct AppState {
     pub gaming_mode_active: Arc<Mutex<bool>>,
     pub boost_started_at_unix: Mutex<Option<i64>>,
     pub allow_quit: Arc<AtomicBool>,
+    pub single_instance_guard: Mutex<Option<SingleInstanceGuard>>,
     pub hotkey_thread_id: Arc<AtomicU32>,
     pub started_minimized: bool,
     pub initial_show_skipped: AtomicBool,
@@ -334,6 +335,11 @@ fn request_elevation(app: AppHandle, state: State<'_, AppState>) -> Result<(), S
         return Ok(());
     }
     relaunch_as_admin()?;
+    // Release the single-instance mutex BEFORE tearing down WebView2 so the elevated child acquires it cleanly.
+    *state
+        .single_instance_guard
+        .lock()
+        .expect("single_instance mutex") = None;
     state.allow_quit.store(true, Ordering::SeqCst);
     app.exit(0);
     Ok(())
@@ -1536,7 +1542,8 @@ fn set_gaming_mode(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let Some(_single_instance_guard) = try_acquire_single_instance() else {
+    let wait_for_relaunch = std::env::args().any(|a| a == "--elevated-relaunch");
+    let Some(single_instance_guard) = try_acquire_single_instance(wait_for_relaunch) else {
         return;
     };
     let started_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
@@ -1577,6 +1584,7 @@ pub fn run() {
         gaming_mode_active: Arc::new(Mutex::new(false)),
         boost_started_at_unix: Mutex::new(None),
         allow_quit: Arc::new(AtomicBool::new(false)),
+        single_instance_guard: Mutex::new(Some(single_instance_guard)),
         hotkey_thread_id: Arc::new(AtomicU32::new(0)),
         started_minimized,
         initial_show_skipped: AtomicBool::new(false),

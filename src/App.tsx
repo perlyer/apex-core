@@ -394,7 +394,17 @@ export default function App() {
   }
 
   async function handleRequestElevation() {
-    await api.requestElevation();
+    try {
+      await api.requestElevation();
+    } catch (err) {
+      pushToast(
+        "amber",
+        tr(
+          `Elevation cancelled or unavailable: ${String(err)}`,
+          `Повышение прав отменено или недоступно: ${String(err)}`
+        )
+      );
+    }
   }
 
   async function handleToggleWatchdog(enabled: boolean) {

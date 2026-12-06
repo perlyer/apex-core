@@ -103,7 +103,7 @@ npm run tauri build
 ```
 
 Outputs:
-- `src-tauri/target/release/ApexCore.exe` (`11.24 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`11.21 MiB`)
 - `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.89 MiB`)
 - `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.50 MiB`)
 
