@@ -5,13 +5,13 @@
 # ApexCore
 
 **Безопасный user-mode оптимизатор производительности для Windows 10/11**  
-До **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой — в компактном установщике весом всего **2.81 МБ**.
+До **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой — в компактном установщике весом всего **2.87 МБ**.
 
 [![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#возможности-и-архитектура)
 [![Safety](https://img.shields.io/badge/Драйверы%20ядра-Zero%20Ring--0-10B981?style=flat-square)](#безопасность-и-откат)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.81%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.87%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [English](README.md) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
@@ -51,7 +51,7 @@
 | **0.1% Low FPS / редкие фризы (при нагрузке)** | `29.4 FPS` | `117.5 FPS` | **в 4.00× выше** |
 | **Максимальный спайк кадра (при нагрузке)** | `33.97 мс` | `8.51 мс` | **в 3.99× меньше** |
 | **Изоляция ядер (SMT-сосед vs чистое физическое ядро)** | `741.9 FPS` | `1110.5 FPS` | **+49.7% быстрее** |
-| **Потребление и вес (Rust-хост / Установщик)** | — | `33.55 МБ` / `2.81 MiB` | **Минимум нагрузки на ПК** |
+| **Потребление и вес (Rust-хост / Установщик)** | — | `33.55 МБ` / `2.87 MiB` | **Минимум нагрузки на ПК** |
 
 ### Воспроизвести замер у себя на ПК
 
@@ -100,9 +100,9 @@ npm run tauri build
 ```
 
 Готовые артефакты:
-- `src-tauri/target/release/ApexCore.exe` (`10.92 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.81 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.40 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`11.16 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.87 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.48 MiB`)
 
 ## Лицензия
 
