@@ -1,3 +1,4 @@
+use crate::modules::gpu_interrupts::RegistryActionOutcome;
 use crate::modules::safety_vault::SafetyVault;
 use serde::{Deserialize, Serialize};
 use std::os::windows::process::CommandExt;
@@ -7,6 +8,18 @@ use std::sync::Mutex;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const GUID_ULTIMATE_PERFORMANCE: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
 const GUID_HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+const SUB_USB: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
+const SETTING_USB_SUSPEND: &str = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
+const SUB_PCIE: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
+const SETTING_PCIE_ASPM: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusPowerStatus {
+    pub usb_selective_suspend_ac: Option<u32>,
+    pub pcie_aspm_ac: Option<u32>,
+    pub usb_optimal: bool,
+    pub pcie_optimal: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PowerPlanStatus {
@@ -314,6 +327,182 @@ pub fn parse_powercfg_line(line: &str) -> Option<(String, String)> {
     Some((guid, name))
 }
 
+pub fn parse_powercfg_ac_index(output: &str) -> Option<u32> {
+    for line in output.lines() {
+        for token in line.split_whitespace() {
+            let clean = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            if let Some(hex) = clean
+                .strip_prefix("0x")
+                .or_else(|| clean.strip_prefix("0X"))
+            {
+                if !hex.is_empty() && hex.len() <= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(val) = u32::from_str_radix(hex, 16) {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn query_power_setting_ac(sub_guid: &str, setting_guid: &str) -> Option<u32> {
+    let out = Command::new("powercfg.exe")
+        .args(["/q", "SCHEME_CURRENT", sub_guid, setting_guid])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_powercfg_ac_index(&text)
+}
+
+pub fn query_bus_power_status() -> BusPowerStatus {
+    let usb_selective_suspend_ac = query_power_setting_ac(SUB_USB, SETTING_USB_SUSPEND);
+    let pcie_aspm_ac = query_power_setting_ac(SUB_PCIE, SETTING_PCIE_ASPM);
+    BusPowerStatus {
+        usb_selective_suspend_ac,
+        pcie_aspm_ac,
+        usb_optimal: usb_selective_suspend_ac == Some(0),
+        pcie_optimal: pcie_aspm_ac == Some(0),
+    }
+}
+
+fn apply_powercfg_ac_value(
+    module_label: &str,
+    sub_guid: &str,
+    setting_guid: &str,
+    index: u32,
+    safety: &SafetyVault,
+    success_msg: String,
+    sim_msg: String,
+) -> Result<RegistryActionOutcome, String> {
+    let dry_run = safety.is_dry_run();
+    let idx_str = index.to_string();
+    let api_label = format!(
+        "powercfg /setacvalueindex SCHEME_CURRENT {} {} {}",
+        sub_guid, setting_guid, idx_str
+    );
+
+    if dry_run {
+        safety.record_log(
+            "power",
+            module_label,
+            &api_label,
+            true,
+            true,
+            sim_msg.clone(),
+        );
+        return Ok(RegistryActionOutcome {
+            dry_run: true,
+            reboot_required: false,
+            message: sim_msg,
+        });
+    }
+
+    let status = Command::new("powercfg.exe")
+        .args([
+            "/setacvalueindex",
+            "SCHEME_CURRENT",
+            sub_guid,
+            setting_guid,
+            &idx_str,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| format!("Failed to invoke powercfg.exe: {e}"))?;
+
+    if !status.success() {
+        let err = format!(
+            "powercfg /setacvalueindex failed (code {:?}). Administrator rights may be required.",
+            status.code()
+        );
+        safety.record_log("power", module_label, &api_label, false, false, err.clone());
+        return Err(err);
+    }
+
+    let _ = Command::new("powercfg.exe")
+        .args(["/setactive", "SCHEME_CURRENT"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+
+    safety.record_log(
+        "power",
+        module_label,
+        &api_label,
+        false,
+        true,
+        success_msg.clone(),
+    );
+    Ok(RegistryActionOutcome {
+        dry_run: false,
+        reboot_required: false,
+        message: success_msg,
+    })
+}
+
+pub fn set_usb_selective_suspend(
+    disable: bool,
+    safety: &SafetyVault,
+) -> Result<RegistryActionOutcome, String> {
+    let index = if disable { 0 } else { 1 };
+    let sim = if disable {
+        "[SIMULATED] Would disable USB Selective Suspend on active AC power scheme."
+    } else {
+        "[SIMULATED] Would enable USB Selective Suspend on active AC power scheme."
+    };
+    let ok = if disable {
+        "USB Selective Suspend disabled on active AC power scheme (immediate)."
+    } else {
+        "USB Selective Suspend re-enabled on active AC power scheme."
+    };
+    apply_powercfg_ac_value(
+        if disable {
+            "Disable USB Selective Suspend"
+        } else {
+            "Enable USB Selective Suspend"
+        },
+        SUB_USB,
+        SETTING_USB_SUSPEND,
+        index,
+        safety,
+        ok.to_string(),
+        sim.to_string(),
+    )
+}
+
+pub fn set_pcie_aspm(
+    disable_aspm: bool,
+    safety: &SafetyVault,
+) -> Result<RegistryActionOutcome, String> {
+    let index = if disable_aspm { 0 } else { 1 };
+    let sim = if disable_aspm {
+        "[SIMULATED] Would turn OFF PCIe Link State Power Management (ASPM) on AC power."
+    } else {
+        "[SIMULATED] Would set PCIe ASPM to Moderate Power Savings on AC power."
+    };
+    let ok = if disable_aspm {
+        "PCIe ASPM turned OFF on active AC power scheme (immediate)."
+    } else {
+        "PCIe ASPM set to Moderate Power Savings."
+    };
+    apply_powercfg_ac_value(
+        if disable_aspm {
+            "Disable PCIe ASPM"
+        } else {
+            "Enable PCIe ASPM (Moderate)"
+        },
+        SUB_PCIE,
+        SETTING_PCIE_ASPM,
+        index,
+        safety,
+        ok.to_string(),
+        sim.to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +533,20 @@ mod tests {
             parse_powercfg_line("Существующие схемы питания (* активна)"),
             None
         );
+    }
+
+    #[test]
+    fn parses_powercfg_ac_index_locale_independently() {
+        let ru_out = "\
+GUID схемы питания: efca0581-b76c-4218-87e5-fab31627998c (Максимальная производительность)\n\
+    Текущий индекс настройки питания от сети: 0x00000001\n\
+    Текущий индекс настройки питания от батарей: 0x00000000\n";
+        assert_eq!(parse_powercfg_ac_index(ru_out), Some(1));
+
+        let en_out = "\
+Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c (High performance)\n\
+    Current AC Power Setting Index: 0x00000000\n\
+    Current DC Power Setting Index: 0x00000002\n";
+        assert_eq!(parse_powercfg_ac_index(en_out), Some(0));
     }
 }

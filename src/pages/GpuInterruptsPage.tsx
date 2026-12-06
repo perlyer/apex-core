@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  Gauge,
   HardDrive,
   Monitor,
   Network,
@@ -17,8 +18,10 @@ import { TechInfoTooltip } from "../components/TechInfoTooltip";
 import { APEX_EASE, APEX_SPRING, AnimatedBanner, AnimatedModal } from "../components/UiMotion";
 import { useLang } from "../lib/i18n";
 import type {
+  BusPowerStatus,
   CpuTopology,
   GamingFeaturesStatus,
+  MmcssStatus,
   NetworkAdapterInfo,
   PciDeviceCategory,
   PciDeviceInfo,
@@ -28,6 +31,8 @@ import type {
 interface GpuInterruptsPageProps {
   devices: PciDeviceInfo[];
   nicAdapters: NetworkAdapterInfo[];
+  mmcssStatus: MmcssStatus | null;
+  busPowerStatus: BusPowerStatus | null;
   features: GamingFeaturesStatus | null;
   topology: CpuTopology | null;
   onRefresh: () => void;
@@ -44,6 +49,9 @@ interface GpuInterruptsPageProps {
     value: string
   ) => Promise<RegistryActionOutcome>;
   onOptimizeNic: (registrySubkey: string) => Promise<RegistryActionOutcome>;
+  onApplyMmcss: (enableGaming: boolean) => Promise<RegistryActionOutcome>;
+  onSetUsbSuspend: (disable: boolean) => Promise<RegistryActionOutcome>;
+  onSetPcieAspm: (disableAspm: boolean) => Promise<RegistryActionOutcome>;
 }
 
 const CATEGORY_TABS: Array<{ id: "all" | PciDeviceCategory; labelEn: string; labelRu: string }> = [
@@ -118,6 +126,8 @@ function formatDevicePolicy(policy: number | null, isEn: boolean): string {
 export function GpuInterruptsPage({
   devices,
   nicAdapters,
+  mmcssStatus,
+  busPowerStatus,
   features,
   topology,
   onRefresh,
@@ -126,6 +136,9 @@ export function GpuInterruptsPage({
   onToggleHags,
   onSetNicParam,
   onOptimizeNic,
+  onApplyMmcss,
+  onSetUsbSuspend,
+  onSetPcieAspm,
 }: GpuInterruptsPageProps) {
   const { isEn, t } = useLang();
   const [filterCat, setFilterCat] = useState<"all" | PciDeviceCategory>("all");
@@ -135,6 +148,20 @@ export function GpuInterruptsPage({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rescanSpin, setRescanSpin] = useState(0);
   const [busyNicKey, setBusyNicKey] = useState<string | null>(null);
+  const [busyPowerKey, setBusyPowerKey] = useState<string | null>(null);
+
+  async function handlePowerTuningAction(key: string, fn: () => Promise<RegistryActionOutcome>) {
+    setErrorMsg(null);
+    setBusyPowerKey(key);
+    try {
+      const outcome = await fn();
+      setBanner(outcome);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyPowerKey(null);
+    }
+  }
 
   async function handleNicParamChange(
     registrySubkey: string,
@@ -446,16 +473,31 @@ export function GpuInterruptsPage({
         </motion.button>
       </div>
 
-      {/* Network Adapter (NIC) Low-Latency Section (when Network tab active) */}
+      {/* MMCSS + USB/PCIe Low-Latency Power + NIC Tuning (when Network tab active) */}
       {filterCat === "network" && (
-        <NicTuningSection
-          nicAdapters={nicAdapters}
-          busyNicKey={busyNicKey}
-          isEn={isEn}
-          t={t}
-          onParamChange={handleNicParamChange}
-          onOptimize={handleOptimizeNicClick}
-        />
+        <>
+          <MmcssAndBusPowerSection
+            mmcss={mmcssStatus}
+            busPower={busPowerStatus}
+            busyKey={busyPowerKey}
+            t={t}
+            onApplyMmcss={(en) => void handlePowerTuningAction("mmcss", () => onApplyMmcss(en))}
+            onSetUsbSuspend={(dis) =>
+              void handlePowerTuningAction("usb", () => onSetUsbSuspend(dis))
+            }
+            onSetPcieAspm={(dis) =>
+              void handlePowerTuningAction("pcie", () => onSetPcieAspm(dis))
+            }
+          />
+          <NicTuningSection
+            nicAdapters={nicAdapters}
+            busyNicKey={busyNicKey}
+            isEn={isEn}
+            t={t}
+            onParamChange={handleNicParamChange}
+            onOptimize={handleOptimizeNicClick}
+          />
+        </>
       )}
 
       {/* PCIe Devices Grid */}
@@ -607,16 +649,33 @@ export function GpuInterruptsPage({
         })}
       </div>
 
-      {/* Network Adapter (NIC) Low-Latency Section (below PCIe in All Devices tab) */}
-      {filterCat === "all" && nicAdapters.length > 0 && (
-        <NicTuningSection
-          nicAdapters={nicAdapters}
-          busyNicKey={busyNicKey}
-          isEn={isEn}
-          t={t}
-          onParamChange={handleNicParamChange}
-          onOptimize={handleOptimizeNicClick}
-        />
+      {/* MMCSS, USB/PCIe Power & Network Adapter (NIC) Section (below PCIe in All Devices tab) */}
+      {filterCat === "all" && (
+        <>
+          <MmcssAndBusPowerSection
+            mmcss={mmcssStatus}
+            busPower={busPowerStatus}
+            busyKey={busyPowerKey}
+            t={t}
+            onApplyMmcss={(en) => void handlePowerTuningAction("mmcss", () => onApplyMmcss(en))}
+            onSetUsbSuspend={(dis) =>
+              void handlePowerTuningAction("usb", () => onSetUsbSuspend(dis))
+            }
+            onSetPcieAspm={(dis) =>
+              void handlePowerTuningAction("pcie", () => onSetPcieAspm(dis))
+            }
+          />
+          {nicAdapters.length > 0 && (
+            <NicTuningSection
+              nicAdapters={nicAdapters}
+              busyNicKey={busyNicKey}
+              isEn={isEn}
+              t={t}
+              onParamChange={handleNicParamChange}
+              onOptimize={handleOptimizeNicClick}
+            />
+          )}
+        </>
       )}
 
       {/* Animated Interrupt Affinity Modal */}
@@ -756,6 +815,257 @@ export function GpuInterruptsPage({
           </div>
         )}
       </AnimatedModal>
+    </div>
+  );
+}
+
+interface MmcssAndBusPowerSectionProps {
+  mmcss: MmcssStatus | null;
+  busPower: BusPowerStatus | null;
+  busyKey: string | null;
+  t: (en: string, ru: string) => string;
+  onApplyMmcss: (enableGaming: boolean) => void;
+  onSetUsbSuspend: (disable: boolean) => void;
+  onSetPcieAspm: (disableAspm: boolean) => void;
+}
+
+function MmcssAndBusPowerSection({
+  mmcss,
+  busPower,
+  busyKey,
+  t,
+  onApplyMmcss,
+  onSetUsbSuspend,
+  onSetPcieAspm,
+}: MmcssAndBusPowerSectionProps) {
+  const mmcssOptimal = Boolean(mmcss?.is_optimal);
+  const usbOptimal = Boolean(busPower?.usb_optimal);
+  const pcieOptimal = Boolean(busPower?.pcie_optimal);
+
+  return (
+    <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Gauge className="h-4 w-4 text-emerald-400" />
+          <h2 className="apex-card-title text-sm text-zinc-100">
+            {t(
+              "MMCSS, Network Throttling & Low-Latency Power",
+              "MMCSS, сетевой троттлинг и питание шин"
+            )}
+          </h2>
+          <span className="apex-micro-badge text-emerald-300">WINDOWS 10/11</span>
+        </div>
+        <p className="text-xs text-zinc-400">
+          {t(
+            "Eliminates multimedia network throttling and USB/PCIe micro-sleep latency.",
+            "Убирает искусственный лимит сетевых пакетов и микро-сон портов USB/PCIe."
+          )}
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        {/* MMCSS Card */}
+        <div
+          className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
+            mmcssOptimal ? "border-emerald-500/30 bg-emerald-500/[0.04]" : "border-white/[0.08] bg-[#0b0c10]"
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-100">
+                  {t("MMCSS & Net Throttling", "MMCSS и Net Throttling")}
+                </span>
+                <TechInfoTooltip
+                  spec={{
+                    title: "MMCSS & NetworkThrottlingIndex",
+                    mechanism: t(
+                      "Disables Windows multimedia packet throttling (0xFFFFFFFF) and elevates Tasks\\Games scheduling priority.",
+                      "Отключает лимит сетевых пакетов мультимедиа (0xFFFFFFFF) и повышает приоритет Tasks\\Games."
+                    ),
+                    apiOrKey:
+                      "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
+                    safetyNote: t(
+                      "Backed up to Safety Vault; 1-click revert restores Windows defaults.",
+                      "Автобэкап в Safety Vault; откат возвращает стандарт Windows."
+                    ),
+                  }}
+                />
+              </div>
+              <div className="text-[11px] font-mono text-zinc-400 mt-1">
+                {t("Throttling:", "Лимит:")}{" "}
+                <span className="text-zinc-200">
+                  {mmcss?.network_throttling_index === 0xffffffff
+                    ? t("Disabled (0xFFFFFFFF)", "Откл. (0xFFFFFFFF)")
+                    : mmcss?.network_throttling_index ?? "10"}
+                </span>{" "}
+                · {t("Games Prio:", "Приоритет:")}{" "}
+                <span className="text-zinc-200">
+                  {mmcss?.game_priority ?? "—"} ({mmcss?.scheduling_category ?? "Medium"})
+                </span>
+              </div>
+            </div>
+            <span
+              className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                mmcssOptimal
+                  ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                  : "border-amber-500/35 bg-amber-500/10 text-amber-300"
+              }`}
+            >
+              {mmcssOptimal ? t("Optimal", "Оптимально") : t("Default", "Стандарт")}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={busyKey === "mmcss"}
+            onClick={() => onApplyMmcss(!mmcssOptimal)}
+            className={`w-full rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+              mmcssOptimal
+                ? "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
+                : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
+            }`}
+          >
+            {busyKey === "mmcss"
+              ? t("Applying...", "Применение...")
+              : mmcssOptimal
+                ? t("Restore Default", "Вернуть стандарт")
+                : t("Optimize MMCSS", "Оптимизировать MMCSS")}
+          </button>
+        </div>
+
+        {/* USB Selective Suspend Card */}
+        <div
+          className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
+            usbOptimal ? "border-emerald-500/30 bg-emerald-500/[0.04]" : "border-white/[0.08] bg-[#0b0c10]"
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-100">
+                  {t("USB Selective Suspend (AC)", "Временное откл. USB (сеть)")}
+                </span>
+                <TechInfoTooltip
+                  spec={{
+                    title: "USB Selective Suspend (powercfg)",
+                    mechanism: t(
+                      "Prevents Windows from suspending idle USB root hub ports, eliminating stutters on 4K/8K mice and DACs.",
+                      "Запрещает ОС усыплять USB-порты, убирая микрофризы 4K/8K мышей и щелчки USB-ЦАП."
+                    ),
+                    apiOrKey:
+                      "powercfg /setacvalueindex SCHEME_CURRENT 2a737441-... 48e6b7a6-... 0",
+                    safetyNote: t(
+                      "Standard Windows power plan setting; applies immediately.",
+                      "Штатная настройка схемы питания Windows; применяется мгновенно."
+                    ),
+                  }}
+                />
+              </div>
+              <div className="text-[11px] font-mono text-zinc-400 mt-1">
+                {usbOptimal
+                  ? t("Disabled (Always Active)", "Запрещено (всегда активен)")
+                  : busPower?.usb_selective_suspend_ac === 1
+                    ? t("Enabled (Power Saving)", "Разрешено (энергосбережение)")
+                    : t("Unknown", "Не определено")}
+              </div>
+            </div>
+            <span
+              className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                usbOptimal
+                  ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                  : "border-amber-500/35 bg-amber-500/10 text-amber-300"
+              }`}
+            >
+              {usbOptimal ? t("OFF · Optimal", "ВЫКЛ · Оптим.") : t("ON", "ВКЛ")}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={busyKey === "usb"}
+            onClick={() => onSetUsbSuspend(!usbOptimal)}
+            className={`w-full rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+              usbOptimal
+                ? "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
+                : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
+            }`}
+          >
+            {busyKey === "usb"
+              ? t("Applying...", "Применение...")
+              : usbOptimal
+                ? t("Re-enable Suspend", "Включить обратно")
+                : t("Disable USB Suspend", "Отключить сон USB")}
+          </button>
+        </div>
+
+        {/* PCIe ASPM Card */}
+        <div
+          className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
+            pcieOptimal ? "border-emerald-500/30 bg-emerald-500/[0.04]" : "border-white/[0.08] bg-[#0b0c10]"
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-100">
+                  {t("PCIe ASPM Link Power (AC)", "PCIe ASPM питание связи")}
+                </span>
+                <TechInfoTooltip
+                  spec={{
+                    title: "PCI Express Link State Power Management",
+                    mechanism: t(
+                      "Keeps PCIe GPU/NVMe links out of L0s/L1 low-power wake latency states when plugged into AC power.",
+                      "Не даёт шинам PCIe (видеокарта/NVMe) уходить в сонные состояния L0s/L1 при питании от сети."
+                    ),
+                    apiOrKey:
+                      "powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0",
+                    safetyNote: t(
+                      "Standard Windows powercfg toggle; applies immediately without reboot.",
+                      "Штатный параметр powercfg; применяется сразу без перезагрузки."
+                    ),
+                  }}
+                />
+              </div>
+              <div className="text-[11px] font-mono text-zinc-400 mt-1">
+                {pcieOptimal
+                  ? t("Off (Full Link Ready)", "Откл. (мгновенный отклик)")
+                  : busPower?.pcie_aspm_ac === 2
+                    ? t("Maximum Power Savings", "Макс. энергосбережение")
+                    : busPower?.pcie_aspm_ac === 1
+                      ? t("Moderate Power Savings", "Умеренное энергосбережение")
+                      : t("Unknown", "Не определено")}
+              </div>
+            </div>
+            <span
+              className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                pcieOptimal
+                  ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                  : "border-amber-500/35 bg-amber-500/10 text-amber-300"
+              }`}
+            >
+              {pcieOptimal ? t("OFF · Optimal", "ВЫКЛ · Оптим.") : t("Saving", "Эконом.")}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={busyKey === "pcie"}
+            onClick={() => onSetPcieAspm(!pcieOptimal)}
+            className={`w-full rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+              pcieOptimal
+                ? "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
+                : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
+            }`}
+          >
+            {busyKey === "pcie"
+              ? t("Applying...", "Применение...")
+              : pcieOptimal
+                ? t("Restore Moderate ASPM", "Вернуть умеренный ASPM")
+                : t("Turn OFF PCIe ASPM", "Отключить PCIe ASPM")}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

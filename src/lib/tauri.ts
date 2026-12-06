@@ -5,12 +5,14 @@ import type {
   AutoPurgeConfig,
   BackupSnapshot,
   BoostStatusReport,
+  BusPowerStatus,
   CpuTopology,
   CpuUsageSnapshot,
   GamingFeaturesStatus,
   InstalledGameInfo,
   LatencyBenchmarkReport,
   MemorySnapshot,
+  MmcssStatus,
   NetworkAdapterInfo,
   PciDeviceInfo,
   ProfileImportResult,
@@ -116,6 +118,14 @@ export const api = {
     }),
   optimizeNicAdapter: (registrySubkey: string) =>
     callBackend<RegistryActionOutcome>("optimize_nic_adapter", { registrySubkey }),
+  getMmcssStatus: () => callBackend<MmcssStatus>("get_mmcss_status"),
+  applyMmcssProfile: (enableGaming: boolean) =>
+    callBackend<RegistryActionOutcome>("apply_mmcss_profile", { enableGaming }),
+  getBusPowerStatus: () => callBackend<BusPowerStatus>("get_bus_power_status"),
+  setUsbSelectiveSuspend: (disable: boolean) =>
+    callBackend<RegistryActionOutcome>("set_usb_selective_suspend", { disable }),
+  setPcieAspm: (disableAspm: boolean) =>
+    callBackend<RegistryActionOutcome>("set_pcie_aspm", { disableAspm }),
 
   // RAM & System Timer
   getMemorySnapshot: () => callBackend<MemorySnapshot>("get_memory_snapshot"),

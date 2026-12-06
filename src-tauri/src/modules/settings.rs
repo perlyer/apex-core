@@ -32,6 +32,10 @@ fn default_language() -> String {
     "auto".to_string()
 }
 
+fn default_hotkey() -> String {
+    "Ctrl+Shift+B".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -46,6 +50,10 @@ pub struct AppSettings {
     pub power_plan_boost: bool,
     #[serde(default = "default_true")]
     pub global_hotkey_enabled: bool,
+    #[serde(default = "default_hotkey")]
+    pub global_hotkey: String,
+    #[serde(default)]
+    pub streamer_mode: bool,
     #[serde(default = "default_profile")]
     pub boost_profile: String,
     #[serde(default = "default_language")]
@@ -64,11 +72,81 @@ impl Default for AppSettings {
             smart_background_offload: true,
             power_plan_boost: true,
             global_hotkey_enabled: true,
+            global_hotkey: default_hotkey(),
+            streamer_mode: false,
             boost_profile: default_profile(),
             language: default_language(),
             offload_exclusions: Vec::new(),
         }
     }
+}
+
+pub fn parse_hotkey_combo(combo: &str) -> Option<(u32, u32, String)> {
+    const MOD_ALT_BIT: u32 = 0x0001;
+    const MOD_CONTROL_BIT: u32 = 0x0002;
+    const MOD_SHIFT_BIT: u32 = 0x0004;
+    const MOD_WIN_BIT: u32 = 0x0008;
+
+    let mut mods = 0u32;
+    let mut key: Option<(u32, String)> = None;
+
+    for raw_part in combo.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let upper = part.to_ascii_uppercase();
+        match upper.as_str() {
+            "CTRL" | "CONTROL" => mods |= MOD_CONTROL_BIT,
+            "ALT" => mods |= MOD_ALT_BIT,
+            "SHIFT" => mods |= MOD_SHIFT_BIT,
+            "WIN" | "SUPER" | "META" => mods |= MOD_WIN_BIT,
+            "INSERT" | "INS" => key = Some((0x2D, "Insert".to_string())),
+            "HOME" => key = Some((0x24, "Home".to_string())),
+            "END" => key = Some((0x23, "End".to_string())),
+            "PAUSE" => key = Some((0x13, "Pause".to_string())),
+            _ => {
+                if let Some(fnum_str) = upper.strip_prefix('F') {
+                    if let Ok(fnum) = fnum_str.parse::<u32>() {
+                        if (1..=12).contains(&fnum) {
+                            key = Some((0x70 + (fnum - 1), format!("F{fnum}")));
+                            continue;
+                        }
+                    }
+                }
+                if upper.len() == 1 {
+                    let b = upper.as_bytes()[0];
+                    if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                        key = Some((b as u32, upper));
+                        continue;
+                    }
+                }
+                return None;
+            }
+        }
+    }
+
+    if mods == 0 {
+        return None;
+    }
+    let (vk, key_label) = key?;
+
+    let mut parts = Vec::new();
+    if (mods & MOD_CONTROL_BIT) != 0 {
+        parts.push("Ctrl");
+    }
+    if (mods & MOD_ALT_BIT) != 0 {
+        parts.push("Alt");
+    }
+    if (mods & MOD_SHIFT_BIT) != 0 {
+        parts.push("Shift");
+    }
+    if (mods & MOD_WIN_BIT) != 0 {
+        parts.push("Win");
+    }
+    parts.push(&key_label);
+
+    Some((mods, vk, parts.join("+")))
 }
 
 #[cfg(windows)]
@@ -163,6 +241,10 @@ pub fn parse_and_validate_profile_json(raw: &str) -> Result<ApexCoreProfileBundl
         "ru" => "ru".to_string(),
         _ => "auto".to_string(),
     };
+
+    bundle.settings.global_hotkey = parse_hotkey_combo(&bundle.settings.global_hotkey)
+        .map(|(_, _, canon)| canon)
+        .unwrap_or_else(default_hotkey);
 
     bundle.settings.offload_exclusions = bundle
         .settings
@@ -873,5 +955,25 @@ mod tests {
         let bad_schema = raw.replace("\"schema_version\": 1", "\"schema_version\": 99");
         assert!(parse_and_validate_profile_json(&bad_schema).is_err());
         assert!(parse_and_validate_profile_json("{not json").is_err());
+    }
+
+    #[test]
+    fn hotkey_combo_parser_handles_valid_and_rejects_bare_letters() {
+        assert_eq!(
+            parse_hotkey_combo("ctrl+shift+b"),
+            Some((0x0002 | 0x0004, 0x42, "Ctrl+Shift+B".to_string()))
+        );
+        assert_eq!(
+            parse_hotkey_combo("Alt+Ctrl+F9"),
+            Some((0x0001 | 0x0002, 0x78, "Ctrl+Alt+F9".to_string()))
+        );
+        assert_eq!(
+            parse_hotkey_combo("Ctrl+Insert"),
+            Some((0x0002, 0x2D, "Ctrl+Insert".to_string()))
+        );
+        assert!(parse_hotkey_combo("B").is_none());
+        assert!(parse_hotkey_combo("F9").is_none());
+        assert!(parse_hotkey_combo("Ctrl+").is_none());
+        assert!(parse_hotkey_combo("").is_none());
     }
 }

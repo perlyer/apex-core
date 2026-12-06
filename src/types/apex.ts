@@ -17,6 +17,8 @@ export interface AppSettings {
   smart_background_offload: boolean;
   power_plan_boost: boolean;
   global_hotkey_enabled: boolean;
+  global_hotkey: string;
+  streamer_mode: boolean;
   boost_profile: "esports" | "laptop" | string;
   language: "auto" | "en" | "ru" | string;
   offload_exclusions: string[];
@@ -150,6 +152,22 @@ export interface NetworkAdapterInfo {
   component_id: string;
   net_cfg_instance_id: string;
   params: NicParamInfo[];
+}
+
+export interface MmcssStatus {
+  network_throttling_index: number | null;
+  system_responsiveness: number | null;
+  gpu_priority: number | null;
+  game_priority: number | null;
+  scheduling_category: string | null;
+  is_optimal: boolean;
+}
+
+export interface BusPowerStatus {
+  usb_selective_suspend_ac: number | null;
+  pcie_aspm_ac: number | null;
+  usb_optimal: boolean;
+  pcie_optimal: boolean;
 }
 
 export interface AuditLogEntry {

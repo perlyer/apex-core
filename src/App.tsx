@@ -20,10 +20,13 @@ import type {
   AutoPurgeConfig,
   BackupSnapshot,
   BoostStatusReport,
+  BusPowerStatus,
   CpuTopology,
   CpuUsageSnapshot,
   GamingFeaturesStatus,
+  InstalledGameInfo,
   MemorySnapshot,
+  MmcssStatus,
   NavTab,
   NetworkAdapterInfo,
   PciDeviceInfo,
@@ -62,6 +65,9 @@ export default function App() {
   const [processes, setProcesses] = useState<RunningProcessInfo[]>([]);
   const [pciDevices, setPciDevices] = useState<PciDeviceInfo[]>([]);
   const [nicAdapters, setNicAdapters] = useState<NetworkAdapterInfo[]>([]);
+  const [mmcssStatus, setMmcssStatus] = useState<MmcssStatus | null>(null);
+  const [busPowerStatus, setBusPowerStatus] = useState<BusPowerStatus | null>(null);
+  const [installedApps, setInstalledApps] = useState<InstalledGameInfo[]>([]);
   const [gamingFeatures, setGamingFeatures] = useState<GamingFeaturesStatus | null>(null);
   const [memory, setMemory] = useState<MemorySnapshot | null>(null);
   const [memoryHistory, setMemoryHistory] = useState<MemorySnapshot[]>([]);
@@ -109,6 +115,8 @@ export default function App() {
       procs,
       pci,
       nics,
+      mmcss,
+      busPwr,
       gf,
       mem,
       apCfg,
@@ -127,6 +135,8 @@ export default function App() {
       api.listRunningProcesses(),
       api.scanPciDevices(),
       api.scanNetworkAdapters().catch(() => []),
+      api.getMmcssStatus().catch(() => null),
+      api.getBusPowerStatus().catch(() => null),
       api.getGamingFeatures(),
       api.getMemorySnapshot(),
       api.getAutoPurgeConfig(),
@@ -145,6 +155,8 @@ export default function App() {
     setProcesses(procs);
     setPciDevices(pci);
     setNicAdapters(nics);
+    setMmcssStatus(mmcss);
+    setBusPowerStatus(busPwr);
     setGamingFeatures(gf);
     setMemory(mem);
     setMemoryHistory([mem]);
@@ -213,11 +225,20 @@ export default function App() {
     return () => window.clearInterval(id);
   }, []);
 
+  const refreshInstalledApps = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const list = await api.scanInstalledGames().catch(() => []);
+    setInstalledApps(list);
+  }, []);
+
   useEffect(() => {
     if (activeTab === "backups") {
       void refreshSafetyAndLogs();
+      if (installedApps.length === 0) {
+        void refreshInstalledApps();
+      }
     }
-  }, [activeTab, refreshSafetyAndLogs]);
+  }, [activeTab, installedApps.length, refreshInstalledApps, refreshSafetyAndLogs]);
 
   async function handleUpdateSettings(next: AppSettings) {
     const saved = await api.updateAppSettings(next);
@@ -337,15 +358,43 @@ export default function App() {
   }
 
   async function refreshGpuData() {
-    const [pci, nics, gf] = await Promise.all([
+    const [pci, nics, mmcss, busPwr, gf] = await Promise.all([
       api.scanPciDevices(),
       api.scanNetworkAdapters().catch(() => []),
+      api.getMmcssStatus().catch(() => null),
+      api.getBusPowerStatus().catch(() => null),
       api.getGamingFeatures(),
     ]);
     setPciDevices(pci);
     setNicAdapters(nics);
+    setMmcssStatus(mmcss);
+    setBusPowerStatus(busPwr);
     setGamingFeatures(gf);
     await refreshSafetyAndLogs();
+  }
+
+  async function handleApplyMmcss(enableGaming: boolean): Promise<RegistryActionOutcome> {
+    const out = await api.applyMmcssProfile(enableGaming);
+    await refreshGpuData();
+    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleSetUsbSuspend(disable: boolean): Promise<RegistryActionOutcome> {
+    const out = await api.setUsbSelectiveSuspend(disable);
+    await refreshGpuData();
+    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleSetPcieAspm(disableAspm: boolean): Promise<RegistryActionOutcome> {
+    const out = await api.setPcieAspm(disableAspm);
+    await refreshGpuData();
+    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
   }
 
   async function handleSetNicParam(
@@ -644,6 +693,8 @@ export default function App() {
                   <GpuInterruptsPage
                     devices={pciDevices}
                     nicAdapters={nicAdapters}
+                    mmcssStatus={mmcssStatus}
+                    busPowerStatus={busPowerStatus}
                     features={gamingFeatures}
                     topology={topology}
                     onRefresh={refreshGpuData}
@@ -652,6 +703,9 @@ export default function App() {
                     onToggleHags={handleToggleHags}
                     onSetNicParam={handleSetNicParam}
                     onOptimizeNic={handleOptimizeNic}
+                    onApplyMmcss={handleApplyMmcss}
+                    onSetUsbSuspend={handleSetUsbSuspend}
+                    onSetPcieAspm={handleSetPcieAspm}
                   />
                 )}
 
@@ -673,6 +727,8 @@ export default function App() {
                   <BackupsLogsPage
                     safety={safety}
                     settings={settings}
+                    installedApps={installedApps}
+                    onRefreshApps={refreshInstalledApps}
                     autostartEnabled={autostartEnabled}
                     snapshots={snapshots}
                     logs={logs}

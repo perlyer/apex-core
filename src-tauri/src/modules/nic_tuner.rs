@@ -12,6 +12,10 @@ use windows::Win32::System::Registry::{
 
 pub const NIC_CLASS_ROOT: &str =
     "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
+pub const MMCSS_PROFILE_SUBKEY: &str =
+    "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile";
+pub const MMCSS_GAMES_SUBKEY: &str =
+    "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games";
 
 const ALLOWED_NIC_PARAMS: &[&str] = &[
     "*InterruptModeration",
@@ -51,6 +55,16 @@ pub struct NetworkAdapterInfo {
     pub component_id: String,
     pub net_cfg_instance_id: String,
     pub params: Vec<NicParamInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MmcssStatus {
+    pub network_throttling_index: Option<u32>,
+    pub system_responsiveness: Option<u32>,
+    pub gpu_priority: Option<u32>,
+    pub game_priority: Option<u32>,
+    pub scheduling_category: Option<String>,
+    pub is_optimal: bool,
 }
 
 struct NicParamSpec {
@@ -376,6 +390,113 @@ pub fn optimize_nic_adapter(
     })
 }
 
+pub fn read_mmcss_status() -> MmcssStatus {
+    let network_throttling_index = read_reg_u32(MMCSS_PROFILE_SUBKEY, "NetworkThrottlingIndex");
+    let system_responsiveness = read_reg_u32(MMCSS_PROFILE_SUBKEY, "SystemResponsiveness");
+    let gpu_priority = read_reg_u32(MMCSS_GAMES_SUBKEY, "GPU Priority");
+    let game_priority = read_reg_u32(MMCSS_GAMES_SUBKEY, "Priority");
+    let scheduling_category =
+        read_reg_string(MMCSS_GAMES_SUBKEY, "Scheduling Category").map(|s| s.trim().to_string());
+
+    let is_optimal = network_throttling_index == Some(0xFFFF_FFFF)
+        && system_responsiveness.is_some_and(|v| v <= 10)
+        && gpu_priority == Some(8)
+        && game_priority == Some(6)
+        && scheduling_category
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("High"));
+
+    MmcssStatus {
+        network_throttling_index,
+        system_responsiveness,
+        gpu_priority,
+        game_priority,
+        scheduling_category,
+        is_optimal,
+    }
+}
+
+pub fn apply_mmcss_gaming_profile(
+    enable_gaming: bool,
+    safety: &SafetyVault,
+) -> Result<RegistryActionOutcome, String> {
+    let (net_idx, sys_resp, gpu_prio, game_prio, category) = if enable_gaming {
+        (0xFFFF_FFFFu32, 10u32, 8u32, 6u32, "High")
+    } else {
+        (10u32, 20u32, 8u32, 2u32, "Medium")
+    };
+
+    let dry_run = safety.write_registry_guarded(
+        "mmcss",
+        if enable_gaming {
+            "Disable NetworkThrottlingIndex"
+        } else {
+            "Restore NetworkThrottlingIndex"
+        },
+        RegistryHive::Hklm,
+        MMCSS_PROFILE_SUBKEY,
+        "NetworkThrottlingIndex",
+        RegistryValueData::Dword(net_idx),
+        "MMCSS network packet throttling policy",
+    )?;
+    safety.write_registry_guarded(
+        "mmcss",
+        "Set SystemResponsiveness",
+        RegistryHive::Hklm,
+        MMCSS_PROFILE_SUBKEY,
+        "SystemResponsiveness",
+        RegistryValueData::Dword(sys_resp),
+        "MMCSS background multimedia CPU reservation",
+    )?;
+    safety.write_registry_guarded(
+        "mmcss",
+        "Set Games GPU Priority",
+        RegistryHive::Hklm,
+        MMCSS_GAMES_SUBKEY,
+        "GPU Priority",
+        RegistryValueData::Dword(gpu_prio),
+        "MMCSS Games task GPU priority",
+    )?;
+    safety.write_registry_guarded(
+        "mmcss",
+        "Set Games Scheduling Priority",
+        RegistryHive::Hklm,
+        MMCSS_GAMES_SUBKEY,
+        "Priority",
+        RegistryValueData::Dword(game_prio),
+        "MMCSS Games task CPU priority",
+    )?;
+    safety.write_registry_guarded(
+        "mmcss",
+        "Set Games Scheduling Category",
+        RegistryHive::Hklm,
+        MMCSS_GAMES_SUBKEY,
+        "Scheduling Category",
+        RegistryValueData::String(category.to_string()),
+        "MMCSS Games scheduling category",
+    )?;
+
+    let message = if dry_run {
+        if enable_gaming {
+            "[SIMULATED] Would apply MMCSS Gaming Profile (NetworkThrottling=OFF, Games=High/Prio=6)."
+                .to_string()
+        } else {
+            "[SIMULATED] Would restore default Windows MMCSS profile.".to_string()
+        }
+    } else if enable_gaming {
+        "Applied MMCSS Gaming Profile (backed up to Safety Vault). Reboot recommended to apply across active streams."
+            .to_string()
+    } else {
+        "Restored Windows default MMCSS values (backed up to Safety Vault).".to_string()
+    };
+
+    Ok(RegistryActionOutcome {
+        dry_run,
+        reboot_required: !dry_run,
+        message,
+    })
+}
+
 fn enumerate_subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>, String> {
     let wide = to_wide_null(subkey);
     unsafe {
@@ -557,5 +678,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn live_mmcss_read_succeeds() {
+        let status = read_mmcss_status();
+        println!(
+            "MMCSS: net={:?} resp={:?} gpu={:?} prio={:?} cat={:?} optimal={}",
+            status.network_throttling_index,
+            status.system_responsiveness,
+            status.gpu_priority,
+            status.game_priority,
+            status.scheduling_category,
+            status.is_optimal
+        );
+        assert!(status.network_throttling_index.is_some());
     }
 }

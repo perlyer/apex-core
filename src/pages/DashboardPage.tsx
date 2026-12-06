@@ -151,6 +151,10 @@ export function DashboardPage({
 
   const goldenCount = topology?.cores.filter((c) => c.is_golden).length ?? 0;
   const activeProfile = settings?.boost_profile === "laptop" ? "laptop" : "esports";
+  const hotkeyLabel =
+    settings?.global_hotkey_enabled === false
+      ? t("1-Click Boost", "Запуск в 1 клик")
+      : settings?.global_hotkey || "Ctrl+Shift+B";
 
   useEffect(() => {
     if (optimizingPhase === null) return;
@@ -341,7 +345,7 @@ export function DashboardPage({
                     : t("0.500 ms · Max", "0.500 мс · Макс.")
                   : isSimulated
                     ? "Dry-Run"
-                    : "Ctrl+Shift+B"}
+                    : hotkeyLabel}
               </span>
             </motion.button>
           </div>
@@ -718,7 +722,8 @@ export function DashboardPage({
           </button>
 
           <span className="text-zinc-600 hidden sm:inline">
-            DPC {cpuUsage ? `${cpuUsage.avg_dpc_pct.toFixed(2)}%` : "0.00%"} · Ctrl+Shift+B
+            DPC {cpuUsage ? `${cpuUsage.avg_dpc_pct.toFixed(2)}%` : "0.00%"}
+            {(settings?.global_hotkey_enabled ?? true) ? ` · ${settings?.global_hotkey || "Ctrl+Shift+B"}` : ""}
           </span>
         </div>
       </div>

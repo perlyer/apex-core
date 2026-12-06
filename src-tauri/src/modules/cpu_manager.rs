@@ -100,6 +100,67 @@ const NON_GAME_FULLSCREEN_EXCLUSIONS: &[&str] = &[
     "mpv.exe",
 ];
 
+const STREAMER_PROTECTED_EXES: &[&str] = &[
+    "obs64.exe",
+    "obs32.exe",
+    "streamlabs obs.exe",
+    "xsplit.core.exe",
+    "nvidia broadcast.exe",
+    "discord.exe",
+    "discordptb.exe",
+    "discordcanary.exe",
+    "voicemeeter.exe",
+    "voicemeeterpro.exe",
+    "voicemeeter8.exe",
+    "voicemeeter8x64.exe",
+];
+
+pub fn is_streamer_protected_exe(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    STREAMER_PROTECTED_EXES.contains(&lower.as_str())
+}
+
+#[repr(C)]
+struct ProcessPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+const PROCESS_POWER_THROTTLING: u32 = 4;
+const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetProcessInformation(
+        h_process: HANDLE,
+        process_information_class: u32,
+        process_information: *const c_void,
+        process_information_size: u32,
+    ) -> i32;
+}
+
+pub fn set_process_power_throttling(handle: HANDLE, disable_throttling: bool) -> bool {
+    let state = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: if disable_throttling {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+        state_mask: 0,
+    };
+    unsafe {
+        SetProcessInformation(
+            handle,
+            PROCESS_POWER_THROTTLING,
+            &state as *const ProcessPowerThrottlingState as *const c_void,
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        ) != 0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct SmartActivitySnapshot {
     pub boosted_games: Vec<String>,
@@ -714,6 +775,7 @@ impl CpuManagerState {
         smart_game_detect: bool,
         smart_bg_offload: bool,
         offload_exclusions: &[String],
+        streamer_mode: bool,
         safety: &SafetyVault,
     ) -> SmartActivitySnapshot {
         let _ = self.tick_watchdog(safety);
@@ -813,7 +875,7 @@ impl CpuManagerState {
             }
 
             if smart_bg_offload && is_known_background_exe(&proc.name) {
-                if is_excluded_from_offload(&proc.name, offload_exclusions) {
+                if is_excluded_from_offload(&proc.name, offload_exclusions, streamer_mode) {
                     let was_offloaded = {
                         let mut mods = self.modified_pids.lock().expect("modified_pids mutex");
                         matches!(mods.get(&proc.pid), Some((_, false)))
@@ -1468,15 +1530,28 @@ pub fn apply_process_rule(
             handle,
             windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(priority.to_win32_flag()),
         );
+        let is_gaming_preset = matches!(
+            preset,
+            WatchdogPreset::PurePhysical | WatchdogPreset::GoldenCores { .. }
+        ) || matches!(
+            priority,
+            ProcessPriority::AboveNormal | ProcessPriority::High
+        );
+        let throttling_disabled = if is_gaming_preset {
+            set_process_power_throttling(handle, true)
+        } else {
+            false
+        };
         let _ = CloseHandle(handle);
 
         let success = cpu_set_ok || affinity_res.is_ok();
         let detail = format!(
-            "Preset '{}': SetProcessDefaultCpuSets={}, SetProcessAffinityMask={}, SetPriorityClass={}",
+            "Preset '{}': SetProcessDefaultCpuSets={}, SetProcessAffinityMask={}, SetPriorityClass={}, PowerThrottling={}",
             preset.label(),
             if cpu_set_ok { "OK" } else { "SKIP" },
             if affinity_res.is_ok() { "OK" } else { "ERR" },
             if priority_res.is_ok() { "OK" } else { "ERR" },
+            if throttling_disabled { "OFF" } else { "DEFAULT" },
         );
         safety.record_log(
             "cpu",
@@ -1494,7 +1569,14 @@ pub fn apply_process_rule(
     }
 }
 
-pub fn is_excluded_from_offload(exe_name: &str, exclusions: &[String]) -> bool {
+pub fn is_excluded_from_offload(
+    exe_name: &str,
+    exclusions: &[String],
+    streamer_mode: bool,
+) -> bool {
+    if streamer_mode && is_streamer_protected_exe(exe_name) {
+        return true;
+    }
     let norm = exe_name.trim().to_ascii_lowercase();
     exclusions.iter().any(|item| {
         let ex = item.trim().to_ascii_lowercase();
@@ -1533,6 +1615,7 @@ pub fn restore_process_defaults(
             handle,
             windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(NORMAL_PRIORITY_CLASS.0),
         );
+        let _ = set_process_power_throttling(handle, false);
         let _ = CloseHandle(handle);
     }
 
@@ -1894,8 +1977,31 @@ mod tests {
         assert!(!is_fullscreen_game_candidate("tiny.exe", 50.0));
 
         let excl = vec!["obs64.exe".to_string(), "discord".to_string()];
-        assert!(is_excluded_from_offload("OBS64.EXE", &excl));
-        assert!(is_excluded_from_offload("Discord.exe", &excl));
-        assert!(!is_excluded_from_offload("chrome.exe", &excl));
+        assert!(is_excluded_from_offload("OBS64.EXE", &excl, false));
+        assert!(is_excluded_from_offload("Discord.exe", &excl, false));
+        assert!(!is_excluded_from_offload("chrome.exe", &excl, false));
+    }
+
+    #[test]
+    fn streamer_mode_protects_obs_and_discord_automatically() {
+        let empty: Vec<String> = Vec::new();
+        assert!(!is_excluded_from_offload("obs64.exe", &empty, false));
+        assert!(!is_excluded_from_offload("Discord.exe", &empty, false));
+        assert!(is_excluded_from_offload("obs64.exe", &empty, true));
+        assert!(is_excluded_from_offload("Discord.exe", &empty, true));
+        assert!(is_excluded_from_offload(
+            "NVIDIA Broadcast.exe",
+            &empty,
+            true
+        ));
+        assert!(!is_excluded_from_offload("chrome.exe", &empty, true));
+    }
+
+    #[test]
+    fn power_throttling_disables_and_restores_on_current_process() {
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let me = unsafe { GetCurrentProcess() };
+        assert!(set_process_power_throttling(me, true));
+        assert!(set_process_power_throttling(me, false));
     }
 }

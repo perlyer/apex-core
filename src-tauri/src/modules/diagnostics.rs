@@ -1,6 +1,8 @@
 use crate::modules::cpu_manager::{is_known_background_exe, is_known_game_exe, WatchdogRule};
 use crate::modules::gpu_interrupts::{GamingFeaturesStatus, PciDeviceCategory, PciDeviceInfo};
 use crate::modules::memory_timer::TimerResolutionInfo;
+use crate::modules::nic_tuner::MmcssStatus;
+use crate::modules::power_plan::BusPowerStatus;
 use crate::modules::safety_vault::{read_registry_value_raw, RegistryHive, RegistryValueData};
 use image::{ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -240,6 +242,8 @@ pub fn build_system_audit(
     timer: &TimerResolutionInfo,
     active_power_guid: Option<&str>,
     active_power_name: Option<&str>,
+    mmcss: &MmcssStatus,
+    bus_power: &BusPowerStatus,
 ) -> SystemAuditReport {
     let mut items = Vec::new();
 
@@ -444,6 +448,65 @@ pub fn build_system_audit(
             Some("boost_power_plan".to_string())
         } else {
             None
+        },
+        fix_target: None,
+    });
+
+    // 7. MMCSS & Network Throttling Index
+    items.push(AuditCheckItem {
+        id: "mmcss".to_string(),
+        status: if mmcss.is_optimal { "ok" } else { "warn" }.to_string(),
+        title_en: "MMCSS & Network Throttling".to_string(),
+        title_ru: "MMCSS и сетевой троттлинг".to_string(),
+        detail_en: if mmcss.is_optimal {
+            "NetworkThrottlingIndex disabled · Games task High Priority (6)".to_string()
+        } else {
+            "Default Windows multimedia throttling — gaming optimization removes packet throttling"
+                .to_string()
+        },
+        detail_ru: if mmcss.is_optimal {
+            "NetworkThrottlingIndex отключён · Tasks\\Games High Priority (6)".to_string()
+        } else {
+            "Стандартный троттлинг мультимедиа ОС — оптимизация убирает паузы сетевых пакетов"
+                .to_string()
+        },
+        fix_action: if mmcss.is_optimal {
+            None
+        } else {
+            Some("optimize_mmcss".to_string())
+        },
+        fix_target: None,
+    });
+
+    // 8. USB Selective Suspend & PCIe ASPM
+    let bus_ok = bus_power.usb_optimal && bus_power.pcie_optimal;
+    items.push(AuditCheckItem {
+        id: "bus_power".to_string(),
+        status: if bus_ok { "ok" } else { "warn" }.to_string(),
+        title_en: "USB Suspend & PCIe ASPM".to_string(),
+        title_ru: "Энергосбережение USB и PCIe ASPM".to_string(),
+        detail_en: if bus_ok {
+            "USB Selective Suspend OFF · PCIe ASPM OFF (AC)".to_string()
+        } else {
+            format!(
+                "Power saving active (USB={}, ASPM={}) — can cause high-Hz mouse/PCIe micro-stutters",
+                if bus_power.usb_optimal { "OFF" } else { "ON" },
+                if bus_power.pcie_optimal { "OFF" } else { "ON" }
+            )
+        },
+        detail_ru: if bus_ok {
+            "USB Selective Suspend ВЫКЛ · PCIe ASPM ВЫКЛ (от сети)".to_string()
+        } else {
+            format!(
+                "Включено энергосбережение (USB={}, ASPM={}) — возможны микро-лаги 4K/8K мыши и PCIe",
+                if bus_power.usb_optimal { "ВЫКЛ" } else { "ВКЛ" },
+                if bus_power.pcie_optimal { "ВЫКЛ" } else { "ВКЛ" }
+            )
+        },
+        fix_action: if bus_ok {
+            None
+        } else {
+            Some("optimize_bus_power".to_string())
         },
         fix_target: None,
     });

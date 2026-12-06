@@ -1,10 +1,12 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
+  AppWindow,
   ArrowUpRight,
   BellOff,
   Bot,
+  Check,
   CheckCircle2,
   ChevronRight,
   Download,
@@ -17,6 +19,7 @@ import {
   Minimize2,
   Plus,
   Power,
+  Radio,
   RefreshCw,
   RotateCcw,
   Search,
@@ -40,6 +43,7 @@ import type {
   AppSettings,
   AuditLogEntry,
   BackupSnapshot,
+  InstalledGameInfo,
   ProfileImportResult,
   RegistryValueData,
   RevertReport,
@@ -51,6 +55,8 @@ import type {
 interface BackupsLogsPageProps {
   safety: SafetyStatus | null;
   settings: AppSettings | null;
+  installedApps: InstalledGameInfo[];
+  onRefreshApps: () => Promise<void>;
   autostartEnabled: boolean;
   snapshots: BackupSnapshot[];
   logs: AuditLogEntry[];
@@ -73,14 +79,71 @@ interface BackupsLogsPageProps {
 
 type LogFilter = "all" | "dry_run" | "live" | "errors";
 
-const COMMON_OFFLOAD_CANDIDATES = [
-  "obs64.exe",
-  "Discord.exe",
-  "chrome.exe",
-  "Telegram.exe",
-  "Spotify.exe",
-  "msedge.exe",
+interface FriendlyAppPreset {
+  exe: string;
+  label: string;
+}
+
+const COMMON_OFFLOAD_PRESETS: FriendlyAppPreset[] = [
+  { exe: "obs64.exe", label: "OBS Studio" },
+  { exe: "Discord.exe", label: "Discord" },
+  { exe: "chrome.exe", label: "Google Chrome" },
+  { exe: "Telegram.exe", label: "Telegram" },
+  { exe: "Spotify.exe", label: "Spotify" },
+  { exe: "msedge.exe", label: "Microsoft Edge" },
 ];
+
+const EXTRA_FRIENDLY_NAMES: Record<string, string> = {
+  "obs32.exe": "OBS Studio (32-bit)",
+  "streamlabs obs.exe": "Streamlabs Desktop",
+  "xsplit.core.exe": "XSplit Broadcaster",
+  "nvidia broadcast.exe": "NVIDIA Broadcast",
+  "firefox.exe": "Mozilla Firefox",
+  "opera.exe": "Opera",
+  "brave.exe": "Brave Browser",
+  "vlc.exe": "VLC Media Player",
+  "steamwebhelper.exe": "Steam Overlay",
+  "voicemeeter.exe": "Voicemeeter",
+  "voicemeeterpro.exe": "Voicemeeter Banana",
+  "voicemeeter8x64.exe": "Voicemeeter Potato",
+};
+
+function resolveFriendlyAppInfo(
+  exe: string,
+  installedApps: InstalledGameInfo[]
+): { label: string; iconUrl: string | null } {
+  const norm = exe.trim().toLowerCase();
+  const match = installedApps.find((a) => a.exe_name.toLowerCase() === norm);
+  const presetMatch = COMMON_OFFLOAD_PRESETS.find((p) => p.exe.toLowerCase() === norm);
+  const extraLabel = EXTRA_FRIENDLY_NAMES[norm];
+  const fallbackStem = exe.replace(/\.exe$/i, "");
+  return {
+    label: presetMatch?.label ?? extraLabel ?? match?.name ?? fallbackStem,
+    iconUrl: match?.icon_data_url ?? null,
+  };
+}
+
+function keyEventToCombo(e: KeyboardEvent): string | null {
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (mods.length === 0) return null;
+
+  const code = e.code;
+  let mainKey: string | null = null;
+  if (/^Key[A-Z]$/.test(code)) {
+    mainKey = code.slice(3);
+  } else if (/^Digit[0-9]$/.test(code)) {
+    mainKey = code.slice(5);
+  } else if (/^F([1-9]|1[0-2])$/.test(code)) {
+    mainKey = code;
+  } else if (code === "Insert" || code === "Home" || code === "End" || code === "Pause") {
+    mainKey = code;
+  }
+  if (!mainKey) return null;
+  return [...mods, mainKey].join("+");
+}
 
 function formatRegValue(val: RegistryValueData | null, missingLabel: string): string {
   if (!val) return missingLabel;
@@ -93,6 +156,8 @@ function formatRegValue(val: RegistryValueData | null, missingLabel: string): st
 export function BackupsLogsPage({
   safety,
   settings,
+  installedApps,
+  onRefreshApps,
   autostartEnabled,
   snapshots,
   logs,
@@ -124,9 +189,81 @@ export function BackupsLogsPage({
   const [profileStatus, setProfileStatus] = useState<{ tone: "emerald" | "amber" | "red"; text: string } | null>(null);
   const [busyProfile, setBusyProfile] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [exclInput, setExclInput] = useState("");
+  const [appPickerOpen, setAppPickerOpen] = useState(false);
+  const [appSearch, setAppSearch] = useState("");
+  const pickerRef = useRef<HTMLDivElement | null>(null);
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
 
   const exclusions = settings?.offload_exclusions ?? [];
+
+  useEffect(() => {
+    if (!recordingHotkey || !settings) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setRecordingHotkey(false);
+        return;
+      }
+      const combo = keyEventToCombo(e);
+      if (combo) {
+        setRecordingHotkey(false);
+        void onUpdateSettings({ ...settings, global_hotkey: combo });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [recordingHotkey, settings, onUpdateSettings]);
+
+  useEffect(() => {
+    if (!appPickerOpen) return;
+    if (installedApps.length === 0) {
+      void onRefreshApps();
+    }
+    const onMouseDown = (e: MouseEvent) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+        setAppPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [appPickerOpen, installedApps.length, onRefreshApps]);
+
+  const pickerCandidates = useMemo(() => {
+    const q = appSearch.trim().toLowerCase();
+    const byLower = new Map<string, { exe: string; label: string; iconUrl: string | null; isRunning: boolean }>();
+    for (const preset of COMMON_OFFLOAD_PRESETS) {
+      const info = resolveFriendlyAppInfo(preset.exe, installedApps);
+      const running = installedApps.some(
+        (a) => a.exe_name.toLowerCase() === preset.exe.toLowerCase() && a.is_running
+      );
+      byLower.set(preset.exe.toLowerCase(), {
+        exe: preset.exe,
+        label: info.label,
+        iconUrl: info.iconUrl,
+        isRunning: running,
+      });
+    }
+    for (const app of installedApps) {
+      const lower = app.exe_name.toLowerCase();
+      if (!byLower.has(lower)) {
+        const info = resolveFriendlyAppInfo(app.exe_name, installedApps);
+        byLower.set(lower, {
+          exe: app.exe_name,
+          label: info.label,
+          iconUrl: app.icon_data_url,
+          isRunning: app.is_running,
+        });
+      }
+    }
+    return Array.from(byLower.values())
+      .filter((item) => {
+        if (!q) return true;
+        return item.label.toLowerCase().includes(q) || item.exe.toLowerCase().includes(q);
+      })
+      .sort((a, b) => Number(b.isRunning) - Number(a.isRunning) || a.label.localeCompare(b.label))
+      .slice(0, 40);
+  }, [appSearch, installedApps]);
 
   async function toggleExclusion(exe: string) {
     if (!settings) return;
@@ -139,9 +276,8 @@ export function BackupsLogsPage({
     await onUpdateSettings({ ...settings, offload_exclusions: nextList });
   }
 
-  async function handleAddCustomExclusion(e: React.FormEvent) {
-    e.preventDefault();
-    const cleaned = exclInput.trim();
+  async function handleAddFallbackExe() {
+    const cleaned = appSearch.trim();
     if (!cleaned || !settings) return;
     const withExt = cleaned.toLowerCase().endsWith(".exe") ? cleaned : `${cleaned}.exe`;
     if (!exclusions.some((x) => x.toLowerCase() === withExt.toLowerCase())) {
@@ -150,7 +286,8 @@ export function BackupsLogsPage({
         offload_exclusions: [...exclusions, withExt],
       });
     }
-    setExclInput("");
+    setAppSearch("");
+    setAppPickerOpen(false);
   }
 
   async function handleCheckUpdates() {
@@ -577,7 +714,7 @@ export function BackupsLogsPage({
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
                 <Keyboard className="h-4 w-4 text-blue-400" />
-                {t("Hotkey Ctrl+Shift+B", "Хоткей Ctrl+Shift+B")}
+                {t("Global Hotkey", "Глобальный хоткей")}
               </span>
               <ToggleSwitch
                 checked={settings?.global_hotkey_enabled ?? true}
@@ -585,13 +722,82 @@ export function BackupsLogsPage({
                   settings && onUpdateSettings({ ...settings, global_hotkey_enabled: next })
                 }
                 accent="blue"
-                ariaLabel={t("Global Hotkey Ctrl+Shift+B", "Глобальный хоткей Ctrl+Shift+B")}
+                ariaLabel={t("Global Hotkey", "Глобальный хоткей")}
+              />
+            </div>
+            <div
+              className="mt-2 flex items-center gap-1.5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => setRecordingHotkey((prev) => !prev)}
+                className={`flex-1 rounded-md border px-2 py-1 text-[11px] font-mono text-left transition-colors ${
+                  recordingHotkey
+                    ? "border-amber-400 bg-amber-500/15 text-amber-200 animate-pulse"
+                    : "border-white/10 bg-[#090A0D] text-zinc-200 hover:border-blue-500/45"
+                }`}
+              >
+                {recordingHotkey
+                  ? t("Press keys (Esc cancel)...", "Нажмите клавиши (Esc — отмена)...")
+                  : settings?.global_hotkey || "Ctrl+Shift+B"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRecordingHotkey((prev) => !prev)}
+                className="rounded-md border border-blue-500/40 bg-blue-500/15 px-2 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/25"
+              >
+                {recordingHotkey ? t("Cancel", "Отмена") : t("Change", "Изм.")}
+              </button>
+              {(settings?.global_hotkey ?? "Ctrl+Shift+B") !== "Ctrl+Shift+B" && (
+                <button
+                  type="button"
+                  title={t("Reset to Ctrl+Shift+B", "Сбросить на Ctrl+Shift+B")}
+                  onClick={() =>
+                    settings && onUpdateSettings({ ...settings, global_hotkey: "Ctrl+Shift+B" })
+                  }
+                  className="rounded-md border border-white/10 bg-[#090A0D] p-1 text-zinc-400 hover:text-zinc-100"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </motion.div>
+
+          <motion.div
+            whileHover={{ y: -2 }}
+            transition={APEX_SPRING}
+            onClick={() =>
+              settings &&
+              onUpdateSettings({
+                ...settings,
+                streamer_mode: !settings.streamer_mode,
+              })
+            }
+            className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+              settings?.streamer_mode
+                ? "border-emerald-500/45 bg-emerald-500/10"
+                : "border-white/[0.08] bg-[#0b0c10] hover:border-white/[0.16]"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <Radio className="h-4 w-4 text-emerald-400" />
+                {t("Streamer Mode", "Режим стримера")}
+              </span>
+              <ToggleSwitch
+                checked={Boolean(settings?.streamer_mode)}
+                onChange={(next) =>
+                  settings && onUpdateSettings({ ...settings, streamer_mode: next })
+                }
+                accent="emerald"
+                ariaLabel={t("Streamer Mode", "Режим стримера")}
               />
             </div>
             <p className="mt-1.5 text-[11px] text-zinc-400">
               {t(
-                "Toggles Boost on/off anytime, even directly inside fullscreen games.",
-                "Включает и выключает Boost в любой момент прямо поверх полноэкранной игры."
+                "Auto-protects OBS Studio, Streamlabs, NVIDIA Broadcast, Discord & Voicemeeter from CPU offload.",
+                "Автоматически защищает OBS, Streamlabs, NVIDIA Broadcast, Discord и Voicemeeter от урезания CPU."
               )}
             </p>
           </motion.div>
@@ -600,52 +806,162 @@ export function BackupsLogsPage({
 
       {/* Background Offload Exclusions Card */}
       <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="apex-card-title text-sm text-zinc-100 flex items-center gap-2">
-              <ShieldCheck className="h-4 w-4 text-emerald-400" />
-              {t("Background Offload Exclusions", "Исключения разгрузки фона")}
-            </h2>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="apex-card-title text-sm text-zinc-100 flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-emerald-400" />
+                {t("Background Offload Exclusions", "Защищённые от разгрузки приложения")}
+              </h2>
+              {settings?.streamer_mode && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                  <Radio className="h-2.5 w-2.5" />
+                  {t("Streamer Auto-Protect ON", "Автозащита стрима ВКЛ")}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-zinc-400 mt-0.5">
               {t(
-                "Protected apps keep full CPU access during Boost (useful for OBS streaming or low-latency calls).",
-                "Защищённые приложения не ограничиваются во время Boost (полезно для стрима в OBS или звонков)."
+                "Pick apps from your PC below — protected programs keep full CPU access during Boost.",
+                "Выберите программы с вашего ПК — защищённые приложения сохраняют полный доступ к CPU во время Boost."
               )}
             </p>
           </div>
-          <form onSubmit={handleAddCustomExclusion} className="flex items-center gap-1.5">
-            <input
-              type="text"
-              value={exclInput}
-              onChange={(e) => setExclInput(e.target.value)}
-              placeholder={t("e.g. vlc.exe", "например vlc.exe")}
-              className="rounded-lg border border-zinc-700 bg-[#090A0D] px-2.5 py-1 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none w-36"
-            />
+
+          <div ref={pickerRef} className="relative">
             <button
-              type="submit"
-              className="inline-flex items-center gap-1 rounded-lg border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-xs font-medium text-blue-200 hover:bg-blue-500/25"
+              type="button"
+              onClick={() => setAppPickerOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/25"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>{t("Protect", "Добавить")}</span>
+              <span>{t("Choose App", "Выбрать программу")}</span>
             </button>
-          </form>
+
+            <AnimatePresence>
+              {appPickerOpen && (
+                <motion.div
+                  initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                  transition={{ duration: 0.14 }}
+                  className="absolute right-0 mt-2 w-80 rounded-xl border border-white/15 bg-[#0e1015] shadow-2xl z-30 p-2.5 space-y-2"
+                >
+                  <div className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#090A0D] px-2.5 py-1.5">
+                    <Search className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                    <input
+                      type="text"
+                      autoFocus
+                      value={appSearch}
+                      onChange={(e) => setAppSearch(e.target.value)}
+                      placeholder={t("Search running or installed apps...", "Поиск по названию программы...")}
+                      className="w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+                    />
+                    {appSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setAppSearch("")}
+                        className="text-zinc-500 hover:text-zinc-200"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="max-h-60 overflow-y-auto space-y-1 pr-0.5">
+                    {pickerCandidates.map((item) => {
+                      const active = exclusions.some(
+                        (x) => x.toLowerCase() === item.exe.toLowerCase()
+                      );
+                      return (
+                        <button
+                          key={item.exe}
+                          type="button"
+                          onClick={() => void toggleExclusion(item.exe)}
+                          className={`w-full flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                            active
+                              ? "bg-emerald-500/15 text-emerald-100"
+                              : "hover:bg-white/[0.06] text-zinc-200"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            {item.iconUrl ? (
+                              <img
+                                src={item.iconUrl}
+                                alt=""
+                                className="h-5 w-5 rounded shrink-0 object-contain"
+                              />
+                            ) : (
+                              <AppWindow className="h-5 w-5 text-zinc-400 shrink-0" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 text-xs font-medium truncate">
+                                <span className="truncate">{item.label}</span>
+                                {item.isRunning && (
+                                  <span
+                                    title={t("Running now", "Запущено")}
+                                    className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"
+                                  />
+                                )}
+                              </div>
+                              <div className="text-[10px] font-mono text-zinc-500 truncate">
+                                {item.exe}
+                              </div>
+                            </div>
+                          </div>
+                          {active && <Check className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
+                        </button>
+                      );
+                    })}
+
+                    {appSearch.trim().length > 0 &&
+                      !pickerCandidates.some(
+                        (c) =>
+                          c.exe.toLowerCase() ===
+                          (appSearch.trim().toLowerCase().endsWith(".exe")
+                            ? appSearch.trim().toLowerCase()
+                            : `${appSearch.trim().toLowerCase()}.exe`)
+                      ) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleAddFallbackExe()}
+                          className="w-full flex items-center gap-2 rounded-lg border border-dashed border-blue-500/40 bg-blue-500/10 px-2.5 py-2 text-xs text-blue-200 hover:bg-blue-500/20"
+                        >
+                          <Plus className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">
+                            {t(`Protect custom: ${appSearch.trim()}`, `Добавить вручную: ${appSearch.trim()}`)}
+                          </span>
+                        </button>
+                      )}
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {COMMON_OFFLOAD_CANDIDATES.map((exe) => {
-            const active = exclusions.some((x) => x.toLowerCase() === exe.toLowerCase());
+        <div className="flex flex-wrap items-center gap-2">
+          {COMMON_OFFLOAD_PRESETS.map((preset) => {
+            const active = exclusions.some((x) => x.toLowerCase() === preset.exe.toLowerCase());
+            const info = resolveFriendlyAppInfo(preset.exe, installedApps);
             return (
               <button
-                key={exe}
+                key={preset.exe}
                 type="button"
-                onClick={() => void toggleExclusion(exe)}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-mono transition-colors ${
+                title={preset.exe}
+                onClick={() => void toggleExclusion(preset.exe)}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
                   active
-                    ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200"
+                    ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-100"
                     : "border-white/10 bg-[#0b0c10] text-zinc-400 hover:text-zinc-200 hover:border-white/20"
                 }`}
               >
-                <span>{exe}</span>
+                {info.iconUrl ? (
+                  <img src={info.iconUrl} alt="" className="h-4 w-4 rounded-sm object-contain" />
+                ) : (
+                  <AppWindow className="h-3.5 w-3.5 opacity-70" />
+                )}
+                <span>{info.label}</span>
                 {active && <X className="h-3 w-3 text-emerald-300" />}
               </button>
             );
@@ -654,19 +970,28 @@ export function BackupsLogsPage({
           {exclusions
             .filter(
               (custom) =>
-                !COMMON_OFFLOAD_CANDIDATES.some((c) => c.toLowerCase() === custom.toLowerCase())
+                !COMMON_OFFLOAD_PRESETS.some((p) => p.exe.toLowerCase() === custom.toLowerCase())
             )
-            .map((custom) => (
-              <button
-                key={custom}
-                type="button"
-                onClick={() => void toggleExclusion(custom)}
-                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-mono text-emerald-200"
-              >
-                <span>{custom}</span>
-                <X className="h-3 w-3 text-emerald-300" />
-              </button>
-            ))}
+            .map((custom) => {
+              const info = resolveFriendlyAppInfo(custom, installedApps);
+              return (
+                <button
+                  key={custom}
+                  type="button"
+                  title={custom}
+                  onClick={() => void toggleExclusion(custom)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-100"
+                >
+                  {info.iconUrl ? (
+                    <img src={info.iconUrl} alt="" className="h-4 w-4 rounded-sm object-contain" />
+                  ) : (
+                    <AppWindow className="h-3.5 w-3.5 text-emerald-300" />
+                  )}
+                  <span>{info.label}</span>
+                  <X className="h-3 w-3 text-emerald-300" />
+                </button>
+              );
+            })}
         </div>
       </div>
 

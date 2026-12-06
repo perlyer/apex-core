@@ -18,23 +18,26 @@ use modules::memory_timer::{
     AutoPurgeConfig, MemorySnapshot, MemoryTimerState, PurgeMode, PurgeResult, TimerResolutionInfo,
 };
 use modules::nic_tuner::{
-    optimize_nic_adapter as optimize_nic_adapter_impl,
-    scan_network_adapters as scan_network_adapters_impl,
-    set_nic_parameter as set_nic_parameter_impl, NetworkAdapterInfo,
+    apply_mmcss_gaming_profile, optimize_nic_adapter as optimize_nic_adapter_impl,
+    read_mmcss_status, scan_network_adapters as scan_network_adapters_impl,
+    set_nic_parameter as set_nic_parameter_impl, MmcssStatus, NetworkAdapterInfo,
 };
-use modules::power_plan::PowerPlanState;
+use modules::power_plan::{
+    query_bus_power_status, set_pcie_aspm as set_pcie_aspm_impl,
+    set_usb_selective_suspend as set_usb_selective_suspend_impl, BusPowerStatus, PowerPlanState,
+};
 use modules::safety_vault::{
     get_autostart_enabled, open_external_url, relaunch_as_admin, try_acquire_single_instance,
     AuditLogEntry, BackupSnapshot, RevertReport, SafetyStatus, SafetyVault,
 };
 use modules::settings::{
     check_github_updates, download_and_install_update as download_and_install_update_impl,
-    parse_and_validate_profile_json, resolve_is_english, ApexCoreProfileBundle, AppSettings,
-    ProfileImportResult, SettingsState, UpdateCheckResult, UpdateInstallResult, GITHUB_REPO_URL,
-    PROFILE_SCHEMA_VERSION,
+    parse_and_validate_profile_json, parse_hotkey_combo, resolve_is_english, ApexCoreProfileBundle,
+    AppSettings, ProfileImportResult, SettingsState, UpdateCheckResult, UpdateInstallResult,
+    GITHUB_REPO_URL, PROFILE_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
@@ -84,6 +87,7 @@ pub struct AppState {
     pub gaming_mode_active: Arc<Mutex<bool>>,
     pub boost_started_at_unix: Mutex<Option<i64>>,
     pub allow_quit: Arc<AtomicBool>,
+    pub hotkey_thread_id: Arc<AtomicU32>,
     pub started_minimized: bool,
     pub initial_show_skipped: AtomicBool,
     pub tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
@@ -504,6 +508,7 @@ fn import_profile_json(
     }
 
     let saved_settings = state.settings.update(bundle.settings)?;
+    notify_hotkey_reload(&state);
     let saved_rules = state
         .cpu
         .replace_all_rules(bundle.watchdog_rules, &state.safety)?;
@@ -570,11 +575,17 @@ fn get_app_settings(state: State<'_, AppState>) -> AppSettings {
 
 #[tauri::command]
 fn update_app_settings(
-    settings: AppSettings,
+    mut settings: AppSettings,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, String> {
+    if let Some((_, _, canonical)) = parse_hotkey_combo(&settings.global_hotkey) {
+        settings.global_hotkey = canonical;
+    } else {
+        settings.global_hotkey = state.settings.get().global_hotkey;
+    }
     let saved = state.settings.update(settings)?;
+    notify_hotkey_reload(&state);
     state.safety.record_log(
         "settings",
         "Updated App Settings",
@@ -582,8 +593,13 @@ fn update_app_settings(
         state.safety.is_dry_run(),
         true,
         format!(
-            "auto_boost={}, silent_mode={}, minimize_to_tray={}, language={}",
-            saved.auto_boost_enabled, saved.silent_mode, saved.minimize_to_tray, saved.language
+            "auto_boost={}, silent_mode={}, minimize_to_tray={}, hotkey={}, streamer={}, lang={}",
+            saved.auto_boost_enabled,
+            saved.silent_mode,
+            saved.minimize_to_tray,
+            saved.global_hotkey,
+            saved.streamer_mode,
+            saved.language
         ),
     );
     let is_en = resolve_is_english(&saved.language, state.lang_override.as_deref());
@@ -731,6 +747,40 @@ fn optimize_nic_adapter(
     optimize_nic_adapter_impl(&registry_subkey, &state.safety)
 }
 
+#[tauri::command]
+fn get_mmcss_status() -> MmcssStatus {
+    read_mmcss_status()
+}
+
+#[tauri::command]
+fn apply_mmcss_profile(
+    enable_gaming: bool,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    apply_mmcss_gaming_profile(enable_gaming, &state.safety)
+}
+
+#[tauri::command]
+fn get_bus_power_status() -> BusPowerStatus {
+    query_bus_power_status()
+}
+
+#[tauri::command]
+fn set_usb_selective_suspend(
+    disable: bool,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    set_usb_selective_suspend_impl(disable, &state.safety)
+}
+
+#[tauri::command]
+fn set_pcie_aspm(
+    disable_aspm: bool,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    set_pcie_aspm_impl(disable_aspm, &state.safety)
+}
+
 // --- RAM & System Timer Commands ---
 
 #[tauri::command]
@@ -830,7 +880,11 @@ fn run_system_audit(state: State<'_, AppState>) -> Result<SystemAuditReport, Str
         Some((g, n)) => (Some(g.as_str()), Some(n.as_str())),
         None => (None, None),
     };
-    Ok(build_system_audit(&devices, &features, &timer, guid, name))
+    let mmcss = read_mmcss_status();
+    let bus_power = query_bus_power_status();
+    Ok(build_system_audit(
+        &devices, &features, &timer, guid, name, &mmcss, &bus_power,
+    ))
 }
 
 #[tauri::command]
@@ -890,6 +944,16 @@ fn apply_audit_fix(
                 dry_run,
                 reboot_required: false,
                 message: status.detail,
+            })
+        }
+        "optimize_mmcss" => apply_mmcss_gaming_profile(true, &state.safety),
+        "optimize_bus_power" => {
+            let u = set_usb_selective_suspend_impl(true, &state.safety)?;
+            let p = set_pcie_aspm_impl(true, &state.safety)?;
+            Ok(RegistryActionOutcome {
+                dry_run: u.dry_run || p.dry_run,
+                reboot_required: false,
+                message: format!("{} {}", u.message, p.message),
             })
         }
         _ => Err(format!("Unsupported audit fix action: {action}")),
@@ -1138,6 +1202,7 @@ pub fn apply_gaming_mode_state(
                 cfg.smart_game_detect,
                 cfg.smart_background_offload,
                 &cfg.offload_exclusions,
+                cfg.streamer_mode,
                 &state.safety,
             )
         } else {
@@ -1355,25 +1420,54 @@ pub fn apply_gaming_mode_state(
     report
 }
 
+const WM_APEX_RELOAD_HOTKEY: u32 = 0x8001; // WM_APP + 1
+
+fn notify_hotkey_reload(state: &AppState) {
+    let tid = state.hotkey_thread_id.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                tid,
+                WM_APEX_RELOAD_HOTKEY,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+
 fn spawn_global_hotkey_listener(app: AppHandle) {
     std::thread::spawn(move || {
         use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+            RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
         };
         use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
-        unsafe {
-            // Ctrl + Shift + B (0x42)
-            let ok = RegisterHotKey(
+        let register_current = || unsafe {
+            let (mods, vk) = app
+                .try_state::<AppState>()
+                .and_then(|st| {
+                    parse_hotkey_combo(&st.settings.get().global_hotkey).map(|(m, v, _)| (m, v))
+                })
+                .unwrap_or((0x0002 | 0x0004, 0x42));
+            RegisterHotKey(
                 HWND::default(),
                 1,
-                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                0x42,
-            );
-            if ok.is_err() {
-                return;
+                HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0),
+                vk,
+            )
+            .is_ok()
+        };
+
+        unsafe {
+            if let Some(st) = app.try_state::<AppState>() {
+                st.hotkey_thread_id
+                    .store(GetCurrentThreadId(), Ordering::SeqCst);
             }
+            let _ = register_current();
+
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 if msg.message == WM_HOTKEY && msg.wParam.0 == 1 {
@@ -1383,6 +1477,9 @@ fn spawn_global_hotkey_listener(app: AppHandle) {
                             apply_gaming_mode_state(&app, &st, next);
                         }
                     }
+                } else if msg.message == WM_APEX_RELOAD_HOTKEY {
+                    let _ = UnregisterHotKey(HWND::default(), 1);
+                    let _ = register_current();
                 }
             }
             let _ = UnregisterHotKey(HWND::default(), 1);
@@ -1442,6 +1539,7 @@ pub fn run() {
         gaming_mode_active: Arc::new(Mutex::new(false)),
         boost_started_at_unix: Mutex::new(None),
         allow_quit: Arc::new(AtomicBool::new(false)),
+        hotkey_thread_id: Arc::new(AtomicU32::new(0)),
         started_minimized,
         initial_show_skipped: AtomicBool::new(false),
         tray_status_item: Mutex::new(None),
@@ -1532,6 +1630,7 @@ pub fn run() {
                             cfg.smart_game_detect,
                             cfg.smart_background_offload,
                             &cfg.offload_exclusions,
+                            cfg.streamer_mode,
                             &safety_bg,
                         );
                         if let Some(st) = app_bg.try_state::<AppState>() {
@@ -1788,6 +1887,11 @@ pub fn run() {
             scan_network_adapters,
             set_nic_parameter,
             optimize_nic_adapter,
+            get_mmcss_status,
+            apply_mmcss_profile,
+            get_bus_power_status,
+            set_usb_selective_suspend,
+            set_pcie_aspm,
             get_memory_snapshot,
             purge_memory,
             get_auto_purge_config,
