@@ -104,6 +104,52 @@ export interface UpdateCheckResult {
   update_available: boolean;
   release_url: string;
   message: string;
+  asset_name: string | null;
+  download_url: string | null;
+  expected_sha256: string | null;
+  asset_size_bytes: number | null;
+}
+
+export interface UpdateInstallResult {
+  dry_run: boolean;
+  verified_sha256: boolean;
+  computed_sha256: string;
+  installer_path: string;
+  launched: boolean;
+  message: string;
+}
+
+export interface ProfileImportResult {
+  dry_run: boolean;
+  rules_imported: number;
+  exclusions_imported: number;
+  message: string;
+}
+
+export interface NicParamOption {
+  value: string;
+  label: string;
+}
+
+export interface NicParamInfo {
+  key_name: string;
+  label_en: string;
+  label_ru: string;
+  description_en: string;
+  description_ru: string;
+  current_value: string;
+  recommended_value: string;
+  is_optimal: boolean;
+  options: NicParamOption[];
+}
+
+export interface NetworkAdapterInfo {
+  index_key: string;
+  registry_subkey: string;
+  name: string;
+  component_id: string;
+  net_cfg_instance_id: string;
+  params: NicParamInfo[];
 }
 
 export interface AuditLogEntry {

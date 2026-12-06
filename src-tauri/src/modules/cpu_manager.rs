@@ -582,6 +582,53 @@ impl CpuManagerState {
         Ok(rules.clone())
     }
 
+    pub fn replace_all_rules(
+        &self,
+        incoming: Vec<WatchdogRule>,
+        safety: &SafetyVault,
+    ) -> Result<Vec<WatchdogRule>, String> {
+        let mut seen = HashSet::new();
+        let mut sanitized = Vec::new();
+        for mut rule in incoming {
+            let trimmed = rule.exe_name.trim().to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                continue;
+            }
+            rule.exe_name = trimmed;
+            if rule.id.trim().is_empty() {
+                rule.id = format!("rule-{}-{}", lower.replace(' ', "_"), sanitized.len() + 1);
+            }
+            rule.last_applied = None;
+            rule.last_pid = None;
+            sanitized.push(rule);
+        }
+
+        let mut rules = self.rules.lock().expect("rules mutex");
+        *rules = sanitized.clone();
+        self.save_rules_locked(&rules)?;
+        self.applied_pids
+            .lock()
+            .expect("applied_pids mutex")
+            .clear();
+
+        safety.record_log(
+            "cpu",
+            "Imported Watchdog Rules",
+            "watchdog_rules.json",
+            safety.is_dry_run(),
+            true,
+            format!(
+                "Loaded {} rule(s) from imported profile bundle",
+                rules.len()
+            ),
+        );
+        Ok(sanitized)
+    }
+
     fn save_rules_locked(&self, rules: &[WatchdogRule]) -> Result<(), String> {
         if let Some(parent) = self.rules_path.parent() {
             let _ = fs::create_dir_all(parent);

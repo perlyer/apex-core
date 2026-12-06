@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronRight,
   Download,
+  FileJson,
   FolderOpen,
   Gamepad2,
   History,
@@ -21,6 +22,7 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  Upload,
   X,
   Zap,
 } from "lucide-react";
@@ -38,10 +40,12 @@ import type {
   AppSettings,
   AuditLogEntry,
   BackupSnapshot,
+  ProfileImportResult,
   RegistryValueData,
   RevertReport,
   SafetyStatus,
   UpdateCheckResult,
+  UpdateInstallResult,
 } from "../types/apex";
 
 interface BackupsLogsPageProps {
@@ -55,6 +59,13 @@ interface BackupsLogsPageProps {
   onToggleAutostart: (next: boolean) => Promise<void>;
   onOpenGithub: (url?: string) => Promise<void>;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
+  onInstallUpdate: (
+    downloadUrl: string,
+    assetName: string,
+    expectedSha256: string | null
+  ) => Promise<UpdateInstallResult>;
+  onExportProfile: () => Promise<string>;
+  onImportProfile: (json: string) => Promise<ProfileImportResult>;
   onRevertAll: () => Promise<RevertReport>;
   onRestoreSnapshot: (filename: string) => Promise<RevertReport>;
   onClearLogs: () => Promise<void>;
@@ -90,6 +101,9 @@ export function BackupsLogsPage({
   onToggleAutostart,
   onOpenGithub,
   onCheckUpdates,
+  onInstallUpdate,
+  onExportProfile,
+  onImportProfile,
   onRevertAll,
   onRestoreSnapshot,
   onClearLogs,
@@ -103,7 +117,13 @@ export function BackupsLogsPage({
   const [searchQuery, setSearchQuery] = useState("");
   const [refreshSpin, setRefreshSpin] = useState(0);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateInstallStatus, setUpdateInstallStatus] = useState<UpdateInstallResult | null>(null);
+  const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
+  const [profileStatus, setProfileStatus] = useState<{ tone: "emerald" | "amber" | "red"; text: string } | null>(null);
+  const [busyProfile, setBusyProfile] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [exclInput, setExclInput] = useState("");
 
   const exclusions = settings?.offload_exclusions ?? [];
@@ -135,6 +155,8 @@ export function BackupsLogsPage({
 
   async function handleCheckUpdates() {
     setCheckingUpdates(true);
+    setUpdateInstallStatus(null);
+    setUpdateInstallError(null);
     try {
       const res = await onCheckUpdates();
       setUpdateInfo(res);
@@ -142,6 +164,74 @@ export function BackupsLogsPage({
       setErrorMsg(String(err));
     } finally {
       setCheckingUpdates(false);
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (!updateInfo?.download_url || !updateInfo.asset_name) return;
+    setInstallingUpdate(true);
+    setUpdateInstallStatus(null);
+    setUpdateInstallError(null);
+    try {
+      const res = await onInstallUpdate(
+        updateInfo.download_url,
+        updateInfo.asset_name,
+        updateInfo.expected_sha256
+      );
+      setUpdateInstallStatus(res);
+    } catch (err) {
+      setUpdateInstallError(String(err));
+    } finally {
+      setInstallingUpdate(false);
+    }
+  }
+
+  async function handleExportJson() {
+    setBusyProfile(true);
+    setProfileStatus(null);
+    try {
+      const json = await onExportProfile();
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const dateStr = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `apexcore-profile-${dateStr}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setProfileStatus({
+        tone: "emerald",
+        text: t(
+          `Downloaded apexcore-profile-${dateStr}.json`,
+          `Скачан файл apexcore-profile-${dateStr}.json`
+        ),
+      });
+    } catch (err) {
+      setProfileStatus({ tone: "red", text: String(err) });
+    } finally {
+      setBusyProfile(false);
+    }
+  }
+
+  async function handleImportFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setBusyProfile(true);
+    setProfileStatus(null);
+    try {
+      const text = await file.text();
+      const res = await onImportProfile(text);
+      setProfileStatus({
+        tone: res.dry_run ? "amber" : "emerald",
+        text: res.message,
+      });
+    } catch (err) {
+      setProfileStatus({ tone: "red", text: String(err) });
+    } finally {
+      setBusyProfile(false);
     }
   }
 
@@ -580,6 +670,85 @@ export function BackupsLogsPage({
         </div>
       </div>
 
+      {/* Profile Export / Import Card */}
+      <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <FileJson className="h-4 w-4 text-blue-400" />
+              <h2 className="apex-card-title text-sm text-zinc-100">
+                {t("Profile Export / Import (JSON)", "Экспорт и импорт профиля (JSON)")}
+              </h2>
+            </div>
+            <p className="text-xs text-zinc-400">
+              {t(
+                "Portable backup of Settings, Watchdog Rules, Auto-Purge thresholds & Exclusions.",
+                "Портативная копия настроек, правил Watchdog, порогов Auto-Purge и исключений."
+              )}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => void handleImportFile(e)}
+              className="hidden"
+            />
+            <motion.button
+              type="button"
+              whileHover={{ y: -1 }}
+              whileTap={{ scale: 0.96 }}
+              disabled={busyProfile}
+              onClick={() => void handleExportJson()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3.5 py-2 text-xs font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>{t("Export JSON", "Экспорт JSON")}</span>
+            </motion.button>
+
+            <motion.button
+              type="button"
+              whileHover={{ y: -1 }}
+              whileTap={{ scale: 0.96 }}
+              disabled={busyProfile}
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0b0c10] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-blue-500/45 hover:text-white disabled:opacity-50"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span>{t("Import JSON", "Импорт JSON")}</span>
+            </motion.button>
+          </div>
+        </div>
+
+        <AnimatePresence>
+          {profileStatus && (
+            <motion.div
+              initial={{ opacity: 0, y: -4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              className={`rounded-lg border px-3 py-2 text-xs font-mono flex items-center justify-between gap-2 ${
+                profileStatus.tone === "emerald"
+                  ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                  : profileStatus.tone === "amber"
+                    ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                    : "border-red-500/35 bg-red-500/10 text-red-200"
+              }`}
+            >
+              <span>{profileStatus.text}</span>
+              <button
+                type="button"
+                onClick={() => setProfileStatus(null)}
+                className="text-[11px] underline shrink-0"
+              >
+                {t("Hide", "Скрыть")}
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+
       {/* About, GitHub & Releases Card */}
       <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-1 min-w-0">
@@ -602,24 +771,45 @@ export function BackupsLogsPage({
                 initial={{ opacity: 0, y: -4 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -4 }}
-                className="flex flex-wrap items-center gap-2 pt-1 text-xs"
+                className="space-y-1.5 pt-1 text-xs"
               >
-                <span
-                  className={`font-mono ${
-                    updateInfo.update_available ? "text-emerald-300" : "text-zinc-300"
-                  }`}
-                >
-                  {updateInfo.message}
-                </span>
-                {updateInfo.update_available && (
-                  <button
-                    type="button"
-                    onClick={() => void onOpenGithub(updateInfo.release_url)}
-                    className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25"
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`font-mono ${
+                      updateInfo.update_available ? "text-emerald-300" : "text-zinc-300"
+                    }`}
                   >
-                    <Download className="h-3 w-3" />
-                    {t("Download Release", "Скачать релиз")}
-                  </button>
+                    {updateInfo.message}
+                  </span>
+                  {updateInfo.update_available && (
+                    <button
+                      type="button"
+                      onClick={() => void onOpenGithub(updateInfo.release_url)}
+                      className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#0b0c10] px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:border-blue-500/45"
+                    >
+                      <ArrowUpRight className="h-3 w-3" />
+                      {t("Release Notes", "Страница релиза")}
+                    </button>
+                  )}
+                </div>
+
+                {updateInstallStatus && (
+                  <div
+                    className={`rounded-md border px-2.5 py-1.5 font-mono text-[11px] ${
+                      updateInstallStatus.dry_run
+                        ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                        : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                    }`}
+                  >
+                    {updateInstallStatus.verified_sha256 ? "SHA-256 ✓ · " : ""}
+                    {updateInstallStatus.message}
+                  </div>
+                )}
+
+                {updateInstallError && (
+                  <div className="rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 font-mono text-[11px] text-red-200">
+                    {updateInstallError}
+                  </div>
                 )}
               </motion.div>
             )}
@@ -627,12 +817,33 @@ export function BackupsLogsPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {updateInfo?.update_available && updateInfo.download_url && updateInfo.asset_name && (
+            <motion.button
+              type="button"
+              whileHover={{ y: -1 }}
+              whileTap={{ scale: 0.96 }}
+              onClick={() => void handleInstallUpdate()}
+              disabled={installingUpdate}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+            >
+              <Download className={`h-3.5 w-3.5 ${installingUpdate ? "animate-bounce" : ""}`} />
+              <span>
+                {installingUpdate
+                  ? t("Downloading & Verifying...", "Загрузка и проверка...")
+                  : t(
+                      `Install Update (SHA-256)${updateInfo.asset_size_bytes ? ` · ${(updateInfo.asset_size_bytes / (1024 * 1024)).toFixed(1)} MiB` : ""}`,
+                      `Установить (SHA-256)${updateInfo.asset_size_bytes ? ` · ${(updateInfo.asset_size_bytes / (1024 * 1024)).toFixed(1)} МиБ` : ""}`
+                    )}
+              </span>
+            </motion.button>
+          )}
+
           <motion.button
             type="button"
             whileHover={{ y: -1 }}
             whileTap={{ scale: 0.96 }}
             onClick={() => void handleCheckUpdates()}
-            disabled={checkingUpdates}
+            disabled={checkingUpdates || installingUpdate}
             className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3.5 py-2 text-xs font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />

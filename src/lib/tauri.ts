@@ -11,7 +11,9 @@ import type {
   InstalledGameInfo,
   LatencyBenchmarkReport,
   MemorySnapshot,
+  NetworkAdapterInfo,
   PciDeviceInfo,
+  ProfileImportResult,
   PurgeMode,
   PurgeResult,
   RegistryActionOutcome,
@@ -21,6 +23,7 @@ import type {
   SystemAuditReport,
   TimerResolutionInfo,
   UpdateCheckResult,
+  UpdateInstallResult,
   WatchdogPreset,
   WatchdogRule,
   WatchdogStateSnapshot,
@@ -44,6 +47,19 @@ export const api = {
   getAutostart: () => callBackend<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => callBackend<boolean>("set_autostart", { enabled }),
   checkForUpdates: () => callBackend<UpdateCheckResult>("check_for_updates"),
+  downloadAndInstallUpdate: (
+    downloadUrl: string,
+    assetName: string,
+    expectedSha256: string | null
+  ) =>
+    callBackend<UpdateInstallResult>("download_and_install_update", {
+      downloadUrl,
+      assetName,
+      expectedSha256,
+    }),
+  exportProfileJson: () => callBackend<string>("export_profile_json"),
+  importProfileJson: (json: string) =>
+    callBackend<ProfileImportResult>("import_profile_json", { json }),
   getAppSettings: () => callBackend<AppSettings>("get_app_settings"),
   updateAppSettings: (settings: AppSettings) =>
     callBackend<AppSettings>("update_app_settings", { settings }),
@@ -91,6 +107,15 @@ export const api = {
     }),
   toggleHags: (enable: boolean) =>
     callBackend<RegistryActionOutcome>("toggle_hags", { enable }),
+  scanNetworkAdapters: () => callBackend<NetworkAdapterInfo[]>("scan_network_adapters"),
+  setNicParameter: (registrySubkey: string, paramName: string, value: string) =>
+    callBackend<RegistryActionOutcome>("set_nic_parameter", {
+      registrySubkey,
+      paramName,
+      value,
+    }),
+  optimizeNicAdapter: (registrySubkey: string) =>
+    callBackend<RegistryActionOutcome>("optimize_nic_adapter", { registrySubkey }),
 
   // RAM & System Timer
   getMemorySnapshot: () => callBackend<MemorySnapshot>("get_memory_snapshot"),

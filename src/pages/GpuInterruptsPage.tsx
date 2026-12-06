@@ -19,6 +19,7 @@ import { useLang } from "../lib/i18n";
 import type {
   CpuTopology,
   GamingFeaturesStatus,
+  NetworkAdapterInfo,
   PciDeviceCategory,
   PciDeviceInfo,
   RegistryActionOutcome,
@@ -26,6 +27,7 @@ import type {
 
 interface GpuInterruptsPageProps {
   devices: PciDeviceInfo[];
+  nicAdapters: NetworkAdapterInfo[];
   features: GamingFeaturesStatus | null;
   topology: CpuTopology | null;
   onRefresh: () => void;
@@ -36,6 +38,12 @@ interface GpuInterruptsPageProps {
     resetDefault: boolean
   ) => Promise<RegistryActionOutcome>;
   onToggleHags: (enable: boolean) => Promise<RegistryActionOutcome>;
+  onSetNicParam: (
+    registrySubkey: string,
+    paramName: string,
+    value: string
+  ) => Promise<RegistryActionOutcome>;
+  onOptimizeNic: (registrySubkey: string) => Promise<RegistryActionOutcome>;
 }
 
 const CATEGORY_TABS: Array<{ id: "all" | PciDeviceCategory; labelEn: string; labelRu: string }> = [
@@ -43,7 +51,7 @@ const CATEGORY_TABS: Array<{ id: "all" | PciDeviceCategory; labelEn: string; lab
   { id: "gpu", labelEn: "GPUs", labelRu: "Видеокарты" },
   { id: "storage", labelEn: "Storage / NVMe", labelRu: "Накопители / NVMe" },
   { id: "audio", labelEn: "Audio", labelRu: "Аудио" },
-  { id: "network", labelEn: "Network", labelRu: "Сеть" },
+  { id: "network", labelEn: "Network · NIC", labelRu: "Сеть · NIC" },
   { id: "usb", labelEn: "USB xHCI", labelRu: "USB xHCI" },
 ];
 
@@ -109,12 +117,15 @@ function formatDevicePolicy(policy: number | null, isEn: boolean): string {
 
 export function GpuInterruptsPage({
   devices,
+  nicAdapters,
   features,
   topology,
   onRefresh,
   onSetMsiMode,
   onSetAffinity,
   onToggleHags,
+  onSetNicParam,
+  onOptimizeNic,
 }: GpuInterruptsPageProps) {
   const { isEn, t } = useLang();
   const [filterCat, setFilterCat] = useState<"all" | PciDeviceCategory>("all");
@@ -123,6 +134,37 @@ export function GpuInterruptsPage({
   const [banner, setBanner] = useState<RegistryActionOutcome | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [rescanSpin, setRescanSpin] = useState(0);
+  const [busyNicKey, setBusyNicKey] = useState<string | null>(null);
+
+  async function handleNicParamChange(
+    registrySubkey: string,
+    paramName: string,
+    value: string
+  ) {
+    setErrorMsg(null);
+    setBusyNicKey(`${registrySubkey}\\${paramName}`);
+    try {
+      const outcome = await onSetNicParam(registrySubkey, paramName, value);
+      setBanner(outcome);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyNicKey(null);
+    }
+  }
+
+  async function handleOptimizeNicClick(registrySubkey: string) {
+    setErrorMsg(null);
+    setBusyNicKey(registrySubkey);
+    try {
+      const outcome = await onOptimizeNic(registrySubkey);
+      setBanner(outcome);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyNicKey(null);
+    }
+  }
 
   const filteredDevices = useMemo(() => {
     if (filterCat === "all") return devices;
@@ -404,6 +446,18 @@ export function GpuInterruptsPage({
         </motion.button>
       </div>
 
+      {/* Network Adapter (NIC) Low-Latency Section (when Network tab active) */}
+      {filterCat === "network" && (
+        <NicTuningSection
+          nicAdapters={nicAdapters}
+          busyNicKey={busyNicKey}
+          isEn={isEn}
+          t={t}
+          onParamChange={handleNicParamChange}
+          onOptimize={handleOptimizeNicClick}
+        />
+      )}
+
       {/* PCIe Devices Grid */}
       <div className="space-y-3">
         {filteredDevices.map((dev, index) => {
@@ -553,6 +607,18 @@ export function GpuInterruptsPage({
         })}
       </div>
 
+      {/* Network Adapter (NIC) Low-Latency Section (below PCIe in All Devices tab) */}
+      {filterCat === "all" && nicAdapters.length > 0 && (
+        <NicTuningSection
+          nicAdapters={nicAdapters}
+          busyNicKey={busyNicKey}
+          isEn={isEn}
+          t={t}
+          onParamChange={handleNicParamChange}
+          onOptimize={handleOptimizeNicClick}
+        />
+      )}
+
       {/* Animated Interrupt Affinity Modal */}
       <AnimatedModal
         open={Boolean(editingDevice)}
@@ -690,6 +756,214 @@ export function GpuInterruptsPage({
           </div>
         )}
       </AnimatedModal>
+    </div>
+  );
+}
+
+interface NicTuningSectionProps {
+  nicAdapters: NetworkAdapterInfo[];
+  busyNicKey: string | null;
+  isEn: boolean;
+  t: (en: string, ru: string) => string;
+  onParamChange: (registrySubkey: string, paramName: string, value: string) => Promise<void>;
+  onOptimize: (registrySubkey: string) => Promise<void>;
+}
+
+function NicTuningSection({
+  nicAdapters,
+  busyNicKey,
+  isEn,
+  t,
+  onParamChange,
+  onOptimize,
+}: NicTuningSectionProps) {
+  return (
+    <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <Network className="h-4 w-4 text-indigo-400" />
+            <h2 className="apex-card-title text-sm text-zinc-100">
+              {t("Network Adapter (NIC) Low-Latency Tuning", "Тонкая настройка сетевого адаптера (NIC)")}
+            </h2>
+            <span className="apex-micro-badge text-indigo-300">SAFETY VAULT</span>
+          </div>
+          <p className="text-xs text-zinc-400 mt-0.5">
+            {t(
+              "Changes are automatically backed up in Safety Vault and take effect after reconnecting the adapter or restarting Windows.",
+              "Изменения сохраняются в Safety Vault и вступают в силу после переподключения адаптера или перезагрузки Windows."
+            )}
+          </p>
+        </div>
+      </div>
+
+      {nicAdapters.length === 0 ? (
+        <div className="rounded-lg border border-white/[0.06] bg-[#0b0c10] px-4 py-3 text-xs text-zinc-500">
+          {t("No physical network adapters detected.", "Физические сетевые адаптеры не обнаружены.")}
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {nicAdapters.map((adapter) => {
+            const nonOptimalCount = adapter.params.filter((p) => !p.is_optimal).length;
+            const adapterBusy = busyNicKey === adapter.registry_subkey;
+
+            return (
+              <div
+                key={adapter.registry_subkey}
+                className="rounded-xl border border-white/[0.08] bg-[#0b0c10] p-4 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-semibold text-zinc-100">{adapter.name}</span>
+                      <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400">
+                        {adapter.index_key}
+                      </span>
+                      {adapter.params.length > 0 && nonOptimalCount === 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                          <CheckCircle2 className="h-3 w-3" />
+                          {t("Optimal", "Оптимально")}
+                        </span>
+                      )}
+                    </div>
+                    {adapter.component_id && (
+                      <div className="text-[11px] font-mono text-zinc-500 truncate mt-0.5">
+                        {adapter.component_id}
+                      </div>
+                    )}
+                  </div>
+
+                  {adapter.params.length > 0 && nonOptimalCount > 0 && (
+                    <motion.button
+                      type="button"
+                      whileHover={{ y: -1 }}
+                      whileTap={{ scale: 0.96 }}
+                      disabled={adapterBusy}
+                      onClick={() => void onOptimize(adapter.registry_subkey)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>
+                        {adapterBusy
+                          ? t("Applying...", "Применение...")
+                          : t(`Optimize NIC (${nonOptimalCount})`, `Оптимизировать NIC (${nonOptimalCount})`)}
+                      </span>
+                    </motion.button>
+                  )}
+                </div>
+
+                {adapter.params.length === 0 ? (
+                  <div className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.06] bg-[#101116] px-2.5 py-1 text-[11px] text-zinc-500">
+                    {t(
+                      "Driver exposes no Ethernet interrupt moderation or EEE power-saving keys.",
+                      "Драйвер не предоставляет Ethernet-параметров модерации прерываний и EEE."
+                    )}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+                    {adapter.params.map((param) => {
+                      const paramBusy = busyNicKey === `${adapter.registry_subkey}\\${param.key_name}`;
+                      const label = isEn ? param.label_en : param.label_ru;
+                      const desc = isEn ? param.description_en : param.description_ru;
+
+                      return (
+                        <div
+                          key={param.key_name}
+                          className={`rounded-lg border p-3 flex flex-col justify-between gap-2.5 ${
+                            param.is_optimal
+                              ? "border-emerald-500/25 bg-emerald-500/[0.04]"
+                              : "border-white/[0.08] bg-[#101116]"
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs font-semibold text-zinc-100 truncate">
+                                  {label}
+                                </span>
+                                <TechInfoTooltip
+                                  spec={{
+                                    title: `${label} (${param.key_name})`,
+                                    mechanism: desc,
+                                    apiOrKey: `HKLM\\${adapter.registry_subkey}\\${param.key_name}`,
+                                    safetyNote: t(
+                                      "Backed up in Safety Vault; 1-click revert restores default.",
+                                      "Бэкап в Safety Vault; откат возвращает исходное значение."
+                                    ),
+                                  }}
+                                />
+                              </div>
+                              <div className="text-[10px] font-mono text-zinc-500">
+                                {param.key_name}
+                              </div>
+                            </div>
+
+                            <span
+                              className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                                param.is_optimal
+                                  ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                                  : "border-amber-500/35 bg-amber-500/10 text-amber-300"
+                              }`}
+                            >
+                              {param.is_optimal
+                                ? t("Low-Latency", "Низк. задерж.")
+                                : t("Default", "Стандарт")}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <select
+                              value={param.current_value}
+                              disabled={paramBusy || adapterBusy}
+                              onChange={(e) =>
+                                void onParamChange(
+                                  adapter.registry_subkey,
+                                  param.key_name,
+                                  e.target.value
+                                )
+                              }
+                              className="flex-1 min-w-0 rounded-md border border-zinc-700 bg-[#090A0D] px-2 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                            >
+                              {!param.options.some((o) => o.value === param.current_value) &&
+                                param.current_value !== "" && (
+                                  <option value={param.current_value}>
+                                    {param.current_value}
+                                  </option>
+                                )}
+                              {param.options.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label} ({opt.value})
+                                </option>
+                              ))}
+                            </select>
+
+                            {!param.is_optimal && (
+                              <button
+                                type="button"
+                                disabled={paramBusy || adapterBusy}
+                                onClick={() =>
+                                  void onParamChange(
+                                    adapter.registry_subkey,
+                                    param.key_name,
+                                    param.recommended_value
+                                  )
+                                }
+                                className="shrink-0 rounded-md border border-blue-500/40 bg-blue-500/15 px-2 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
+                              >
+                                {t("Set Optimal", "Оптим.")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

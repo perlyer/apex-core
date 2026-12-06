@@ -17,14 +17,21 @@ use modules::gpu_interrupts::{
 use modules::memory_timer::{
     AutoPurgeConfig, MemorySnapshot, MemoryTimerState, PurgeMode, PurgeResult, TimerResolutionInfo,
 };
+use modules::nic_tuner::{
+    optimize_nic_adapter as optimize_nic_adapter_impl,
+    scan_network_adapters as scan_network_adapters_impl,
+    set_nic_parameter as set_nic_parameter_impl, NetworkAdapterInfo,
+};
 use modules::power_plan::PowerPlanState;
 use modules::safety_vault::{
     get_autostart_enabled, open_external_url, relaunch_as_admin, try_acquire_single_instance,
     AuditLogEntry, BackupSnapshot, RevertReport, SafetyStatus, SafetyVault,
 };
 use modules::settings::{
-    check_github_updates, resolve_is_english, AppSettings, SettingsState, UpdateCheckResult,
-    GITHUB_REPO_URL,
+    check_github_updates, download_and_install_update as download_and_install_update_impl,
+    parse_and_validate_profile_json, resolve_is_english, ApexCoreProfileBundle, AppSettings,
+    ProfileImportResult, SettingsState, UpdateCheckResult, UpdateInstallResult, GITHUB_REPO_URL,
+    PROFILE_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -396,8 +403,160 @@ async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckResu
                 } else {
                     "Не удалось проверить обновления".to_string()
                 },
+                asset_name: None,
+                download_url: None,
+                expected_sha256: None,
+                asset_size_bytes: None,
             }),
     )
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    download_url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<UpdateInstallResult, String> {
+    let safety = Arc::clone(&state.safety);
+    let is_en = state_is_english(&state);
+    tokio::task::spawn_blocking(move || {
+        download_and_install_update_impl(
+            &download_url,
+            &asset_name,
+            expected_sha256.as_deref(),
+            &safety,
+            is_en,
+        )
+    })
+    .await
+    .map_err(|e| format!("Update worker panicked: {e}"))?
+}
+
+#[tauri::command]
+fn export_profile_json(state: State<'_, AppState>) -> Result<String, String> {
+    let settings = state.settings.get();
+    let watchdog_rules = state.cpu.get_watchdog_state().rules;
+    let auto_purge = state.memory.get_auto_purge_config();
+    let bundle = ApexCoreProfileBundle {
+        schema_version: PROFILE_SCHEMA_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        exported_at: chrono::Local::now().to_rfc3339(),
+        settings,
+        watchdog_rules,
+        auto_purge,
+    };
+    let json = serde_json::to_string_pretty(&bundle)
+        .map_err(|e| format!("Failed to serialize profile bundle: {e}"))?;
+    state.safety.record_log(
+        "settings",
+        "Exported Profile Bundle",
+        "apexcore-profile.json",
+        state.safety.is_dry_run(),
+        true,
+        format!(
+            "Exported {} watchdog rule(s) and {} exclusion(s)",
+            bundle.watchdog_rules.len(),
+            bundle.settings.offload_exclusions.len()
+        ),
+    );
+    Ok(json)
+}
+
+#[tauri::command]
+fn import_profile_json(
+    json: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ProfileImportResult, String> {
+    let bundle = parse_and_validate_profile_json(&json)?;
+    let dry_run = state.safety.is_dry_run();
+    let is_en = state_is_english(&state);
+    let rules_count = bundle.watchdog_rules.len();
+    let excl_count = bundle.settings.offload_exclusions.len();
+
+    if dry_run {
+        let msg = if is_en {
+            format!(
+                "[SIMULATED] Would import {} Watchdog rule(s) and {} exclusion(s).",
+                rules_count, excl_count
+            )
+        } else {
+            format!(
+                "[СИМУЛЯЦИЯ] Импорт {} правил Watchdog и {} исключений.",
+                rules_count, excl_count
+            )
+        };
+        state.safety.record_log(
+            "settings",
+            "Import Profile Bundle (Dry-Run)",
+            "apexcore-profile.json",
+            true,
+            true,
+            msg.clone(),
+        );
+        return Ok(ProfileImportResult {
+            dry_run: true,
+            rules_imported: rules_count,
+            exclusions_imported: excl_count,
+            message: msg,
+        });
+    }
+
+    let saved_settings = state.settings.update(bundle.settings)?;
+    let saved_rules = state
+        .cpu
+        .replace_all_rules(bundle.watchdog_rules, &state.safety)?;
+    let _ = state
+        .memory
+        .set_auto_purge_config(bundle.auto_purge, &state.safety)?;
+
+    let new_is_en = resolve_is_english(&saved_settings.language, state.lang_override.as_deref());
+    let active = *state.gaming_mode_active.lock().expect("gaming_mode mutex");
+    if active {
+        apply_gaming_mode_state(&app, &state, true);
+    } else {
+        let mut rep = state.last_boost_report.lock().expect("boost_report mutex");
+        rep.active_profile = saved_settings.boost_profile.clone();
+        rep.summary = if new_is_en {
+            "Ready to engage Boost".to_string()
+        } else {
+            "Ожидание активации Boost".to_string()
+        };
+        let snapshot = rep.clone();
+        drop(rep);
+        sync_tray_visuals(&app, &snapshot, new_is_en);
+        let _ = app.emit("boost-status-changed", &snapshot);
+    }
+
+    let msg = if new_is_en {
+        format!(
+            "Imported settings, {} Watchdog rule(s), and {} exclusion(s).",
+            saved_rules.len(),
+            saved_settings.offload_exclusions.len()
+        )
+    } else {
+        format!(
+            "Импортированы настройки, {} правил Watchdog и {} исключений.",
+            saved_rules.len(),
+            saved_settings.offload_exclusions.len()
+        )
+    };
+    state.safety.record_log(
+        "settings",
+        "Imported Profile Bundle",
+        "apexcore-profile.json",
+        false,
+        true,
+        msg.clone(),
+    );
+
+    Ok(ProfileImportResult {
+        dry_run: false,
+        rules_imported: saved_rules.len(),
+        exclusions_imported: saved_settings.offload_exclusions.len(),
+        message: msg,
+    })
 }
 
 #[tauri::command]
@@ -547,6 +706,29 @@ fn set_device_interrupt_affinity(
 #[tauri::command]
 fn toggle_hags(enable: bool, state: State<'_, AppState>) -> Result<RegistryActionOutcome, String> {
     toggle_hags_impl(enable, &state.safety)
+}
+
+#[tauri::command]
+fn scan_network_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
+    scan_network_adapters_impl()
+}
+
+#[tauri::command]
+fn set_nic_parameter(
+    registry_subkey: String,
+    param_name: String,
+    value: String,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    set_nic_parameter_impl(&registry_subkey, &param_name, &value, &state.safety)
+}
+
+#[tauri::command]
+fn optimize_nic_adapter(
+    registry_subkey: String,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    optimize_nic_adapter_impl(&registry_subkey, &state.safety)
 }
 
 // --- RAM & System Timer Commands ---
@@ -1584,6 +1766,9 @@ pub fn run() {
             get_autostart,
             set_autostart,
             check_for_updates,
+            download_and_install_update,
+            export_profile_json,
+            import_profile_json,
             get_app_settings,
             update_app_settings,
             get_cpu_topology,
@@ -1600,6 +1785,9 @@ pub fn run() {
             set_device_msi_mode,
             set_device_interrupt_affinity,
             toggle_hags,
+            scan_network_adapters,
+            set_nic_parameter,
+            optimize_nic_adapter,
             get_memory_snapshot,
             purge_memory,
             get_auto_purge_config,

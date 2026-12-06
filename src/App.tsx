@@ -25,7 +25,9 @@ import type {
   GamingFeaturesStatus,
   MemorySnapshot,
   NavTab,
+  NetworkAdapterInfo,
   PciDeviceInfo,
+  ProfileImportResult,
   PurgeMode,
   PurgeResult,
   RegistryActionOutcome,
@@ -34,6 +36,7 @@ import type {
   SafetyStatus,
   SystemAuditReport,
   TimerResolutionInfo,
+  UpdateInstallResult,
   WatchdogPreset,
   WatchdogRule,
   WatchdogStateSnapshot,
@@ -58,6 +61,7 @@ export default function App() {
   const [watchdog, setWatchdog] = useState<WatchdogStateSnapshot | null>(null);
   const [processes, setProcesses] = useState<RunningProcessInfo[]>([]);
   const [pciDevices, setPciDevices] = useState<PciDeviceInfo[]>([]);
+  const [nicAdapters, setNicAdapters] = useState<NetworkAdapterInfo[]>([]);
   const [gamingFeatures, setGamingFeatures] = useState<GamingFeaturesStatus | null>(null);
   const [memory, setMemory] = useState<MemorySnapshot | null>(null);
   const [memoryHistory, setMemoryHistory] = useState<MemorySnapshot[]>([]);
@@ -104,6 +108,7 @@ export default function App() {
       wd,
       procs,
       pci,
+      nics,
       gf,
       mem,
       apCfg,
@@ -121,6 +126,7 @@ export default function App() {
       api.getWatchdogState(),
       api.listRunningProcesses(),
       api.scanPciDevices(),
+      api.scanNetworkAdapters().catch(() => []),
       api.getGamingFeatures(),
       api.getMemorySnapshot(),
       api.getAutoPurgeConfig(),
@@ -138,6 +144,7 @@ export default function App() {
     setWatchdog(wd);
     setProcesses(procs);
     setPciDevices(pci);
+    setNicAdapters(nics);
     setGamingFeatures(gf);
     setMemory(mem);
     setMemoryHistory([mem]);
@@ -330,10 +337,65 @@ export default function App() {
   }
 
   async function refreshGpuData() {
-    const [pci, gf] = await Promise.all([api.scanPciDevices(), api.getGamingFeatures()]);
+    const [pci, nics, gf] = await Promise.all([
+      api.scanPciDevices(),
+      api.scanNetworkAdapters().catch(() => []),
+      api.getGamingFeatures(),
+    ]);
     setPciDevices(pci);
+    setNicAdapters(nics);
     setGamingFeatures(gf);
     await refreshSafetyAndLogs();
+  }
+
+  async function handleSetNicParam(
+    registrySubkey: string,
+    paramName: string,
+    value: string
+  ): Promise<RegistryActionOutcome> {
+    const out = await api.setNicParameter(registrySubkey, paramName, value);
+    await refreshGpuData();
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleOptimizeNic(registrySubkey: string): Promise<RegistryActionOutcome> {
+    const out = await api.optimizeNicAdapter(registrySubkey);
+    await refreshGpuData();
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleInstallUpdate(
+    downloadUrl: string,
+    assetName: string,
+    expectedSha256: string | null
+  ): Promise<UpdateInstallResult> {
+    const res = await api.downloadAndInstallUpdate(downloadUrl, assetName, expectedSha256);
+    await refreshSafetyAndLogs();
+    pushToast(res.dry_run ? "amber" : "green", res.message);
+    return res;
+  }
+
+  async function handleExportProfile(): Promise<string> {
+    const json = await api.exportProfileJson();
+    await refreshSafetyAndLogs();
+    pushToast(
+      safety?.dry_run ? "amber" : "green",
+      tr("Profile exported to JSON", "Профиль экспортирован в JSON")
+    );
+    return json;
+  }
+
+  async function handleImportProfile(json: string): Promise<ProfileImportResult> {
+    const res = await api.importProfileJson(json);
+    if (!res.dry_run) {
+      await loadCoreData();
+    } else {
+      await refreshSafetyAndLogs();
+    }
+    pushToast(res.dry_run ? "amber" : "green", res.message);
+    return res;
   }
 
   async function handleSetMsiMode(
@@ -581,12 +643,15 @@ export default function App() {
                 {activeTab === "gpu" && (
                   <GpuInterruptsPage
                     devices={pciDevices}
+                    nicAdapters={nicAdapters}
                     features={gamingFeatures}
                     topology={topology}
                     onRefresh={refreshGpuData}
                     onSetMsiMode={handleSetMsiMode}
                     onSetAffinity={handleSetAffinity}
                     onToggleHags={handleToggleHags}
+                    onSetNicParam={handleSetNicParam}
+                    onOptimizeNic={handleOptimizeNic}
                   />
                 )}
 
@@ -616,6 +681,9 @@ export default function App() {
                     onToggleAutostart={handleToggleAutostart}
                     onOpenGithub={handleOpenGithub}
                     onCheckUpdates={() => api.checkForUpdates()}
+                    onInstallUpdate={handleInstallUpdate}
+                    onExportProfile={handleExportProfile}
+                    onImportProfile={handleImportProfile}
                     onRevertAll={handleRevertAll}
                     onRestoreSnapshot={handleRestoreSnapshot}
                     onClearLogs={handleClearLogs}
