@@ -43,6 +43,9 @@ interface GpuInterruptsPageProps {
     resetDefault: boolean
   ) => Promise<RegistryActionOutcome>;
   onToggleHags: (enable: boolean) => Promise<RegistryActionOutcome>;
+  onToggleGameMode: (enable: boolean) => Promise<RegistryActionOutcome>;
+  onToggleMpo: (disableMpo: boolean) => Promise<RegistryActionOutcome>;
+  onToggleGameDvr: (enableDvr: boolean) => Promise<RegistryActionOutcome>;
   onSetNicParam: (
     registrySubkey: string,
     paramName: string,
@@ -52,6 +55,7 @@ interface GpuInterruptsPageProps {
   onApplyMmcss: (enableGaming: boolean) => Promise<RegistryActionOutcome>;
   onSetUsbSuspend: (disable: boolean) => Promise<RegistryActionOutcome>;
   onSetPcieAspm: (disableAspm: boolean) => Promise<RegistryActionOutcome>;
+  onSetCoreParking: (disableParking: boolean) => Promise<RegistryActionOutcome>;
 }
 
 const CATEGORY_TABS: Array<{ id: "all" | PciDeviceCategory; labelEn: string; labelRu: string }> = [
@@ -134,11 +138,15 @@ export function GpuInterruptsPage({
   onSetMsiMode,
   onSetAffinity,
   onToggleHags,
+  onToggleGameMode,
+  onToggleMpo,
+  onToggleGameDvr,
   onSetNicParam,
   onOptimizeNic,
   onApplyMmcss,
   onSetUsbSuspend,
   onSetPcieAspm,
+  onSetCoreParking,
 }: GpuInterruptsPageProps) {
   const { isEn, t } = useLang();
   const [filterCat, setFilterCat] = useState<"all" | PciDeviceCategory>("all");
@@ -259,6 +267,17 @@ export function GpuInterruptsPage({
     }
   }
 
+  async function handleToggleGameModeClick() {
+    if (!features) return;
+    setErrorMsg(null);
+    try {
+      const outcome = await onToggleGameMode(!(features.game_mode_enabled ?? false));
+      setBanner(outcome);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
   return (
     <div className="space-y-6">
       {/* Gaming Features Strip */}
@@ -350,21 +369,33 @@ export function GpuInterruptsPage({
                   "Повышает приоритет потоков активной игры и подавляет фоновые задачи Windows Update во время сессии."
                 ),
                 apiOrKey: "HKCU\\Software\\Microsoft\\GameBar\\AutoGameModeEnabled",
-                safetyNote: t("Read-only GameBar policy inspection.", "Чтение политики GameBar текущего пользователя."),
+                safetyNote: t(
+                  "Standard Windows GameBar user policy; backed up to Safety Vault.",
+                  "Штатный параметр GameBar пользователя; сохраняется в Safety Vault."
+                ),
               }}
             />
           </div>
-          <div className="mt-2">
-            <span
-              className={`text-sm font-semibold ${
-                features?.game_mode_enabled ? "text-emerald-400" : "text-zinc-400"
-              }`}
-            >
-              {features?.game_mode_enabled ? t("Enabled", "Включён") : t("Disabled", "Выключен")}
-            </span>
-            <div className="text-[11px] text-zinc-500 mt-0.5">
-              {t("OS foreground focus priority", "Приоритет активного окна ОС")}
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <div>
+              <span
+                className={`text-sm font-semibold ${
+                  features?.game_mode_enabled ? "text-emerald-400" : "text-zinc-400"
+                }`}
+              >
+                {features?.game_mode_enabled ? t("Enabled", "Включён") : t("Disabled", "Выключен")}
+              </span>
+              <div className="text-[11px] text-zinc-500 mt-0.5">
+                {t("OS foreground focus priority", "Приоритет активного окна ОС")}
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => void handleToggleGameModeClick()}
+              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-blue-500/50"
+            >
+              {t("Toggle", "Перекл.")}
+            </button>
           </div>
         </div>
 
@@ -479,14 +510,24 @@ export function GpuInterruptsPage({
           <MmcssAndBusPowerSection
             mmcss={mmcssStatus}
             busPower={busPowerStatus}
+            features={features}
             busyKey={busyPowerKey}
             t={t}
             onApplyMmcss={(en) => void handlePowerTuningAction("mmcss", () => onApplyMmcss(en))}
+            onSetCoreParking={(dis) =>
+              void handlePowerTuningAction("parking", () => onSetCoreParking(dis))
+            }
             onSetUsbSuspend={(dis) =>
               void handlePowerTuningAction("usb", () => onSetUsbSuspend(dis))
             }
             onSetPcieAspm={(dis) =>
               void handlePowerTuningAction("pcie", () => onSetPcieAspm(dis))
+            }
+            onToggleGameDvr={(en) =>
+              void handlePowerTuningAction("dvr", () => onToggleGameDvr(en))
+            }
+            onToggleMpo={(dis) =>
+              void handlePowerTuningAction("mpo", () => onToggleMpo(dis))
             }
           />
           <NicTuningSection
@@ -655,14 +696,24 @@ export function GpuInterruptsPage({
           <MmcssAndBusPowerSection
             mmcss={mmcssStatus}
             busPower={busPowerStatus}
+            features={features}
             busyKey={busyPowerKey}
             t={t}
             onApplyMmcss={(en) => void handlePowerTuningAction("mmcss", () => onApplyMmcss(en))}
+            onSetCoreParking={(dis) =>
+              void handlePowerTuningAction("parking", () => onSetCoreParking(dis))
+            }
             onSetUsbSuspend={(dis) =>
               void handlePowerTuningAction("usb", () => onSetUsbSuspend(dis))
             }
             onSetPcieAspm={(dis) =>
               void handlePowerTuningAction("pcie", () => onSetPcieAspm(dis))
+            }
+            onToggleGameDvr={(en) =>
+              void handlePowerTuningAction("dvr", () => onToggleGameDvr(en))
+            }
+            onToggleMpo={(dis) =>
+              void handlePowerTuningAction("mpo", () => onToggleMpo(dis))
             }
           />
           {nicAdapters.length > 0 && (
@@ -822,25 +873,36 @@ export function GpuInterruptsPage({
 interface MmcssAndBusPowerSectionProps {
   mmcss: MmcssStatus | null;
   busPower: BusPowerStatus | null;
+  features: GamingFeaturesStatus | null;
   busyKey: string | null;
   t: (en: string, ru: string) => string;
   onApplyMmcss: (enableGaming: boolean) => void;
+  onSetCoreParking: (disableParking: boolean) => void;
   onSetUsbSuspend: (disable: boolean) => void;
   onSetPcieAspm: (disableAspm: boolean) => void;
+  onToggleGameDvr: (enableDvr: boolean) => void;
+  onToggleMpo: (disableMpo: boolean) => void;
 }
 
 function MmcssAndBusPowerSection({
   mmcss,
   busPower,
+  features,
   busyKey,
   t,
   onApplyMmcss,
+  onSetCoreParking,
   onSetUsbSuspend,
   onSetPcieAspm,
+  onToggleGameDvr,
+  onToggleMpo,
 }: MmcssAndBusPowerSectionProps) {
   const mmcssOptimal = Boolean(mmcss?.is_optimal);
+  const parkingOptimal = Boolean(busPower?.core_parking_optimal);
   const usbOptimal = Boolean(busPower?.usb_optimal);
   const pcieOptimal = Boolean(busPower?.pcie_optimal);
+  const dvrDisabled = !features?.game_dvr_enabled;
+  const mpoDisabled = Boolean(features?.mpo_disabled);
 
   return (
     <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3.5">
@@ -849,21 +911,21 @@ function MmcssAndBusPowerSection({
           <Gauge className="h-4 w-4 text-emerald-400" />
           <h2 className="apex-card-title text-sm text-zinc-100">
             {t(
-              "MMCSS, Network Throttling & Low-Latency Power",
-              "MMCSS, сетевой троттлинг и питание шин"
+              "MMCSS, Core Parking, Display & Low-Latency Power",
+              "MMCSS, парковка ядер, дисплей и питание шин"
             )}
           </h2>
           <span className="apex-micro-badge text-emerald-300">WINDOWS 10/11</span>
         </div>
         <p className="text-xs text-zinc-400">
           {t(
-            "Eliminates multimedia network throttling and USB/PCIe micro-sleep latency.",
-            "Убирает искусственный лимит сетевых пакетов и микро-сон портов USB/PCIe."
+            "Eliminates multimedia throttling, core/USB/PCIe micro-sleep, and background capture lag.",
+            "Убирает лимит сетевых пакетов, парковку ядер, сон USB/PCIe и фоновую запись GameDVR."
           )}
         </p>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
         {/* MMCSS Card */}
         <div
           className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
@@ -1063,6 +1125,191 @@ function MmcssAndBusPowerSection({
               : pcieOptimal
                 ? t("Restore Moderate ASPM", "Вернуть умеренный ASPM")
                 : t("Turn OFF PCIe ASPM", "Отключить PCIe ASPM")}
+          </button>
+        </div>
+
+        {/* CPU Core Parking Card */}
+        <div
+          className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
+            parkingOptimal ? "border-emerald-500/30 bg-emerald-500/[0.04]" : "border-white/[0.08] bg-[#0b0c10]"
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-100">
+                  {t("CPU Core Parking (AC)", "Парковка ядер CPU (сеть)")}
+                </span>
+                <TechInfoTooltip
+                  spec={{
+                    title: "CPU Core Parking (CPMINCORES)",
+                    mechanism: t(
+                      "Sets minimum unparked logical processors to 100% on AC power so sudden game bursts do not stall waking parked cores.",
+                      "Удерживает 100% ядер активными (без парковки) при питании от сети, убирая микрофризы пробуждения ядер."
+                    ),
+                    apiOrKey:
+                      "powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR CPMINCORES 100",
+                    safetyNote: t(
+                      "Standard Windows powercfg setting; takes effect immediately.",
+                      "Штатная настройка powercfg Windows; применяется мгновенно."
+                    ),
+                  }}
+                />
+              </div>
+              <div className="text-[11px] font-mono text-zinc-400 mt-1">
+                {busPower?.core_parking_min_cores_ac !== null &&
+                busPower?.core_parking_min_cores_ac !== undefined
+                  ? `${t("Min Unparked:", "Мин. активных:")} ${busPower.core_parking_min_cores_ac}%`
+                  : t("Unknown", "Не определено")}
+              </div>
+            </div>
+            <span
+              className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                parkingOptimal
+                  ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                  : "border-amber-500/35 bg-amber-500/10 text-amber-300"
+              }`}
+            >
+              {parkingOptimal ? t("100% · Optimal", "100% · Оптим.") : t("Parking", "Парковка")}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={busyKey === "parking"}
+            onClick={() => onSetCoreParking(!parkingOptimal)}
+            className={`w-full rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+              parkingOptimal
+                ? "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
+                : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
+            }`}
+          >
+            {busyKey === "parking"
+              ? t("Applying...", "Применение...")
+              : parkingOptimal
+                ? t("Allow Parking (10%)", "Разрешить парковку (10%)")
+                : t("Unpark All Cores (100%)", "Разбудить все ядра (100%)")}
+          </button>
+        </div>
+
+        {/* GameDVR Background Recording Card */}
+        <div
+          className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
+            dvrDisabled ? "border-emerald-500/30 bg-emerald-500/[0.04]" : "border-white/[0.08] bg-[#0b0c10]"
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-100">
+                  {t("GameDVR Background Capture", "Фоновая запись GameDVR")}
+                </span>
+                <TechInfoTooltip
+                  spec={{
+                    title: "Windows GameDVR / AppCapture",
+                    mechanism: t(
+                      "Disables silent Xbox Game Bar background frame capture so it stops consuming 3-8% GPU and VRAM bandwidth.",
+                      "Отключает скрытую фоновую запись Xbox Game Bar, освобождая 3-8% ресурсов GPU и убирая лишнюю задержку вывода."
+                    ),
+                    apiOrKey:
+                      "HKCU\\System\\GameConfigStore\\GameDVR_Enabled + HKCU\\...\\GameDVR\\AppCaptureEnabled",
+                    safetyNote: t(
+                      "Backed up to Safety Vault; 1-click revert restores original setting.",
+                      "Бэкап в Safety Vault; откат возвращает исходное значение."
+                    ),
+                  }}
+                />
+              </div>
+              <div className="text-[11px] font-mono text-zinc-400 mt-1">
+                {dvrDisabled
+                  ? t("Disabled (Zero GPU Overhead)", "Выкл. (без нагрузки GPU)")
+                  : t("Active (Recording Ready)", "Вкл. (фоновый захват)")}
+              </div>
+            </div>
+            <span
+              className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                dvrDisabled
+                  ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                  : "border-amber-500/35 bg-amber-500/10 text-amber-300"
+              }`}
+            >
+              {dvrDisabled ? t("OFF · Optimal", "ВЫКЛ · Оптим.") : t("ON", "ВКЛ")}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={busyKey === "dvr"}
+            onClick={() => onToggleGameDvr(!dvrDisabled)}
+            className={`w-full rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+              dvrDisabled
+                ? "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
+                : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
+            }`}
+          >
+            {busyKey === "dvr"
+              ? t("Applying...", "Применение...")
+              : dvrDisabled
+                ? t("Re-enable GameDVR", "Включить GameDVR")
+                : t("Disable GameDVR", "Отключить GameDVR")}
+          </button>
+        </div>
+
+        {/* Windows MPO (Multi-Plane Overlay) Card */}
+        <div
+          className={`rounded-xl border p-3.5 flex flex-col justify-between gap-2.5 ${
+            mpoDisabled ? "border-blue-500/30 bg-blue-500/[0.04]" : "border-white/[0.08] bg-[#0b0c10]"
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs font-semibold text-zinc-100">
+                  {t("Windows MPO (DWM Overlay)", "Windows MPO (Оверлей DWM)")}
+                </span>
+                <TechInfoTooltip
+                  spec={{
+                    title: "Multi-Plane Overlay (OverlayTestMode=5)",
+                    mechanism: t(
+                      "Optional NVIDIA/AMD workaround: disables DWM Multi-Plane Overlay to cure black flashes, alt-tab lag, or borderless stutters on multi-monitor setups.",
+                      "Опционально для NVIDIA/AMD: отключает Multi-Plane Overlay (DWM), убирая статтеры в окне без рамки и при разных герцовках мониторов."
+                    ),
+                    apiOrKey: "HKLM\\SOFTWARE\\Microsoft\\Windows\\DWM\\OverlayTestMode = 5",
+                    safetyNote: t(
+                      "Backed up in Safety Vault. Requires Windows reboot to toggle.",
+                      "Сохраняется в Safety Vault. Изменение требует перезагрузки Windows."
+                    ),
+                  }}
+                />
+              </div>
+              <div className="text-[11px] font-mono text-zinc-400 mt-1">
+                {mpoDisabled
+                  ? t("Disabled (OverlayTestMode=5)", "Откл. (OverlayTestMode=5)")
+                  : t("OS Default (Active)", "Стандарт ОС (Активен)")}
+              </div>
+            </div>
+            <span
+              className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                mpoDisabled
+                  ? "border-blue-500/35 bg-blue-500/15 text-blue-300"
+                  : "border-zinc-700 bg-zinc-900 text-zinc-400"
+              }`}
+            >
+              {mpoDisabled ? t("MPO OFF", "MPO ВЫКЛ") : t("Optional", "Опционально")}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            disabled={busyKey === "mpo"}
+            onClick={() => onToggleMpo(!mpoDisabled)}
+            className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-blue-500/50 disabled:opacity-50"
+          >
+            {busyKey === "mpo"
+              ? t("Applying...", "Применение...")
+              : mpoDisabled
+                ? t("Restore Default MPO", "Вернуть стандартный MPO")
+                : t("Disable MPO (Reboot)", "Отключить MPO (Рестарт)")}
           </button>
         </div>
       </div>

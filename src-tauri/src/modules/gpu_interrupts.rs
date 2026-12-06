@@ -12,7 +12,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -58,6 +59,8 @@ pub struct GamingFeaturesStatus {
     pub resizable_bar_enabled: Option<bool>,
     pub resizable_bar_gpu: Option<String>,
     pub resizable_bar_mb: Option<u64>,
+    pub mpo_disabled: bool,
+    pub game_dvr_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +72,10 @@ pub struct RegistryActionOutcome {
 
 const PCI_ENUM_ROOT: &str = "SYSTEM\\CurrentControlSet\\Enum\\PCI";
 const HAGS_SUBKEY: &str = "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers";
+const DWM_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\DWM";
 const GAME_BAR_SUBKEY: &str = "Software\\Microsoft\\GameBar";
+const GAME_CONFIG_STORE_SUBKEY: &str = "System\\GameConfigStore";
+const GAME_DVR_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR";
 const DIRECTX_PREFS_SUBKEY: &str = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
 
 pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
@@ -221,6 +227,15 @@ pub fn read_gaming_features(devices: &[PciDeviceInfo]) -> GamingFeaturesStatus {
             (true, "Windows 11 default (Flip Model active)".into())
         };
 
+    let mpo_disabled = read_reg_u32(HKEY_LOCAL_MACHINE, DWM_SUBKEY, "OverlayTestMode") == Some(5);
+    let dvr_store = read_reg_u32(
+        HKEY_CURRENT_USER,
+        GAME_CONFIG_STORE_SUBKEY,
+        "GameDVR_Enabled",
+    );
+    let app_capture = read_reg_u32(HKEY_CURRENT_USER, GAME_DVR_SUBKEY, "AppCaptureEnabled");
+    let game_dvr_enabled = dvr_store == Some(1) || app_capture == Some(1);
+
     let primary_gpu = devices.iter().find(|d| d.is_discrete_gpu).or_else(|| {
         devices
             .iter()
@@ -236,6 +251,8 @@ pub fn read_gaming_features(devices: &[PciDeviceInfo]) -> GamingFeaturesStatus {
         resizable_bar_enabled: primary_gpu.and_then(|g| g.resizable_bar_enabled),
         resizable_bar_gpu: primary_gpu.map(|g| g.name.clone()),
         resizable_bar_mb: primary_gpu.and_then(|g| g.largest_bar_mb),
+        mpo_disabled,
+        game_dvr_enabled,
     }
 }
 
@@ -394,6 +411,137 @@ pub fn toggle_hags(enable: bool, safety: &SafetyVault) -> Result<RegistryActionO
             format!("[Dry-Run] Simulated HwSchMode={}", val)
         } else {
             format!("Set HwSchMode={} (reboot required)", val)
+        },
+    })
+}
+
+pub fn toggle_game_mode(
+    enable: bool,
+    safety: &SafetyVault,
+) -> Result<RegistryActionOutcome, String> {
+    let val = if enable { 1u32 } else { 0u32 };
+    let action = if enable {
+        "Enable Windows Game Mode"
+    } else {
+        "Disable Windows Game Mode"
+    };
+    let dry_run = safety.write_registry_guarded(
+        "gpu",
+        action,
+        RegistryHive::Hkcu,
+        GAME_BAR_SUBKEY,
+        "AutoGameModeEnabled",
+        RegistryValueData::Dword(val),
+        "Windows Auto Game Mode",
+    )?;
+    safety.write_registry_guarded(
+        "gpu",
+        action,
+        RegistryHive::Hkcu,
+        GAME_BAR_SUBKEY,
+        "AllowAutoGameMode",
+        RegistryValueData::Dword(val),
+        "Windows Allow Auto Game Mode",
+    )?;
+
+    Ok(RegistryActionOutcome {
+        dry_run,
+        reboot_required: false,
+        message: if dry_run {
+            format!("[Dry-Run] Simulated AutoGameModeEnabled={}", val)
+        } else if enable {
+            "Windows Game Mode enabled (backed up to Safety Vault).".to_string()
+        } else {
+            "Windows Game Mode disabled (backed up to Safety Vault).".to_string()
+        },
+    })
+}
+
+pub fn toggle_mpo_disabled(
+    disable_mpo: bool,
+    safety: &SafetyVault,
+) -> Result<RegistryActionOutcome, String> {
+    if disable_mpo {
+        let dry_run = safety.write_registry_guarded(
+            "gpu",
+            "Disable Windows MPO (OverlayTestMode=5)",
+            RegistryHive::Hklm,
+            DWM_SUBKEY,
+            "OverlayTestMode",
+            RegistryValueData::Dword(5),
+            "Disable DWM Multi-Plane Overlay (MPO) to prevent multi-monitor / borderless stutters",
+        )?;
+        Ok(RegistryActionOutcome {
+            dry_run,
+            reboot_required: !dry_run,
+            message: if dry_run {
+                "[Dry-Run] Simulated DWM OverlayTestMode=5 (disable MPO).".to_string()
+            } else {
+                "Disabled Windows MPO (OverlayTestMode=5, backed up to Safety Vault). Reboot required."
+                    .to_string()
+            },
+        })
+    } else {
+        let dry_run = safety.delete_registry_guarded(
+            "gpu",
+            "Restore Windows MPO Default",
+            RegistryHive::Hklm,
+            DWM_SUBKEY,
+            "OverlayTestMode",
+            "Restore Windows default DWM Multi-Plane Overlay (MPO)",
+        )?;
+        Ok(RegistryActionOutcome {
+            dry_run,
+            reboot_required: !dry_run,
+            message: if dry_run {
+                "[Dry-Run] Simulated deleting DWM OverlayTestMode (restore MPO default)."
+                    .to_string()
+            } else {
+                "Restored Windows default MPO (deleted OverlayTestMode). Reboot required."
+                    .to_string()
+            },
+        })
+    }
+}
+
+pub fn toggle_game_dvr(
+    enable_dvr: bool,
+    safety: &SafetyVault,
+) -> Result<RegistryActionOutcome, String> {
+    let val = if enable_dvr { 1u32 } else { 0u32 };
+    let action = if enable_dvr {
+        "Enable Windows GameDVR"
+    } else {
+        "Disable Windows GameDVR Background Recording"
+    };
+    let dry_run = safety.write_registry_guarded(
+        "gpu",
+        action,
+        RegistryHive::Hkcu,
+        GAME_CONFIG_STORE_SUBKEY,
+        "GameDVR_Enabled",
+        RegistryValueData::Dword(val),
+        "Windows GameDVR background capture",
+    )?;
+    safety.write_registry_guarded(
+        "gpu",
+        action,
+        RegistryHive::Hkcu,
+        GAME_DVR_SUBKEY,
+        "AppCaptureEnabled",
+        RegistryValueData::Dword(val),
+        "Windows Xbox Game Bar AppCaptureEnabled",
+    )?;
+
+    Ok(RegistryActionOutcome {
+        dry_run,
+        reboot_required: false,
+        message: if dry_run {
+            format!("[Dry-Run] Simulated GameDVR_Enabled={}", val)
+        } else if enable_dvr {
+            "Re-enabled Windows GameDVR (backed up to Safety Vault).".to_string()
+        } else {
+            "Disabled Windows GameDVR background recording (backed up to Safety Vault).".to_string()
         },
     })
 }

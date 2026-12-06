@@ -389,7 +389,11 @@ pub fn build_system_audit(
         } else {
             "Отключён в параметрах Windows".to_string()
         },
-        fix_action: None,
+        fix_action: if gm_ok {
+            None
+        } else {
+            Some("enable_game_mode".to_string())
+        },
         fix_target: None,
     });
 
@@ -478,35 +482,78 @@ pub fn build_system_audit(
         fix_target: None,
     });
 
-    // 8. USB Selective Suspend & PCIe ASPM
-    let bus_ok = bus_power.usb_optimal && bus_power.pcie_optimal;
+    // 8. USB Selective Suspend, PCIe ASPM & CPU Core Parking
+    let bus_ok = bus_power.usb_optimal && bus_power.pcie_optimal && bus_power.core_parking_optimal;
     items.push(AuditCheckItem {
         id: "bus_power".to_string(),
         status: if bus_ok { "ok" } else { "warn" }.to_string(),
-        title_en: "USB Suspend & PCIe ASPM".to_string(),
-        title_ru: "Энергосбережение USB и PCIe ASPM".to_string(),
+        title_en: "CPU Core Parking, USB & PCIe Power".to_string(),
+        title_ru: "Парковка ядер, USB и PCIe ASPM".to_string(),
         detail_en: if bus_ok {
-            "USB Selective Suspend OFF · PCIe ASPM OFF (AC)".to_string()
+            "Core Parking 100% Unparked · USB Suspend OFF · PCIe ASPM OFF (AC)".to_string()
         } else {
             format!(
-                "Power saving active (USB={}, ASPM={}) — can cause high-Hz mouse/PCIe micro-stutters",
+                "Power saving active (CorePark={}, USB={}, ASPM={}) — causes wakeup & IRQ micro-stutters",
+                if bus_power.core_parking_optimal {
+                    "OFF"
+                } else {
+                    "ON"
+                },
                 if bus_power.usb_optimal { "OFF" } else { "ON" },
                 if bus_power.pcie_optimal { "OFF" } else { "ON" }
             )
         },
         detail_ru: if bus_ok {
-            "USB Selective Suspend ВЫКЛ · PCIe ASPM ВЫКЛ (от сети)".to_string()
+            "Парковка ядер 100% откл. · USB ВЫКЛ · PCIe ASPM ВЫКЛ (от сети)".to_string()
         } else {
             format!(
-                "Включено энергосбережение (USB={}, ASPM={}) — возможны микро-лаги 4K/8K мыши и PCIe",
-                if bus_power.usb_optimal { "ВЫКЛ" } else { "ВКЛ" },
-                if bus_power.pcie_optimal { "ВЫКЛ" } else { "ВКЛ" }
+                "Активно энергосбережение (Ядра={}, USB={}, ASPM={}) — вызывает микро-лаги пробуждения",
+                if bus_power.core_parking_optimal {
+                    "100%"
+                } else {
+                    "Парк."
+                },
+                if bus_power.usb_optimal {
+                    "ВЫКЛ"
+                } else {
+                    "ВКЛ"
+                },
+                if bus_power.pcie_optimal {
+                    "ВЫКЛ"
+                } else {
+                    "ВКЛ"
+                }
             )
         },
         fix_action: if bus_ok {
             None
         } else {
             Some("optimize_bus_power".to_string())
+        },
+        fix_target: None,
+    });
+
+    // 9. Windows GameDVR Background Recording
+    let dvr_off = !features.game_dvr_enabled;
+    items.push(AuditCheckItem {
+        id: "game_dvr".to_string(),
+        status: if dvr_off { "ok" } else { "warn" }.to_string(),
+        title_en: "GameDVR Background Recording".to_string(),
+        title_ru: "Фоновая запись GameDVR".to_string(),
+        detail_en: if dvr_off {
+            "Disabled — zero background Xbox Game Bar GPU/capture overhead".to_string()
+        } else {
+            "Enabled — background capture can consume 3-8% GPU and add input lag".to_string()
+        },
+        detail_ru: if dvr_off {
+            "Отключена — нет фоновой нагрузки Xbox Game Bar на GPU".to_string()
+        } else {
+            "Включена — фоновая запись отъедает 3-8% GPU и добавляет инпут-лаг".to_string()
+        },
+        fix_action: if dvr_off {
+            None
+        } else {
+            Some("disable_game_dvr".to_string())
         },
         fix_target: None,
     });

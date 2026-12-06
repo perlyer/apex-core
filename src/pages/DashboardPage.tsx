@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   Sparkles,
   Wrench,
+  X,
   Zap,
 } from "lucide-react";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
@@ -29,6 +30,7 @@ import type {
   BoostStatusReport,
   CpuTopology,
   CpuUsageSnapshot,
+  LastSessionSummary,
   LatencyBenchmarkReport,
   MemorySnapshot,
   NavTab,
@@ -48,6 +50,8 @@ interface DashboardPageProps {
   dryRun: boolean;
   boostReport: BoostStatusReport | null;
   systemAudit: SystemAuditReport | null;
+  lastSession: LastSessionSummary | null;
+  onDismissLastSession: () => void;
   onToggleGamingMode: () => Promise<void>;
   onSwitchToLiveAndBoost: () => Promise<void>;
   onChangeProfile: (profile: "esports" | "laptop") => Promise<void>;
@@ -93,6 +97,8 @@ export function DashboardPage({
   dryRun,
   boostReport,
   systemAudit,
+  lastSession,
+  onDismissLastSession,
   onToggleGamingMode,
   onSwitchToLiveAndBoost,
   onChangeProfile,
@@ -600,6 +606,47 @@ export function DashboardPage({
           </div>
         </div>
       </div>
+
+      {/* Dismissible Last Gaming Session Summary (shown after Boost ends) */}
+      <AnimatePresence>
+        {!gamingModeActive && lastSession && (
+          <motion.div
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-3 font-mono text-zinc-200">
+              <span className="inline-flex items-center gap-1.5 font-sans font-semibold text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                {t("Last Boost Session", "Итоги последней сессии")}
+              </span>
+              <span>⏱ {formatDurationMMSS(lastSession.durationSecs)}</span>
+              <span>
+                🎮 {lastSession.gamesCount} {t("games", "игр")}
+                {lastSession.gamesBoosted.length > 0
+                  ? ` (${lastSession.gamesBoosted.slice(0, 2).join(", ")})`
+                  : ""}
+              </span>
+              <span>
+                ⚡ DPC {t("Avg", "Ср.")} {lastSession.avgDpcPct.toFixed(2)}% · {t("Peak", "Пик")}{" "}
+                {lastSession.peakDpcPct.toFixed(2)}%
+              </span>
+              <span>
+                🧠 Standby {lastSession.standbyReclaimedMb} {t("MB", "МБ")}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onDismissLastSession}
+              aria-label={t("Dismiss summary", "Скрыть сводку")}
+              className="text-zinc-400 hover:text-zinc-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* 3 Compact Live Telemetry Pills */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">

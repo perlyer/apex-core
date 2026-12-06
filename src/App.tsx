@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { listen } from "@tauri-apps/api/event";
 import { AlertCircle } from "lucide-react";
@@ -25,6 +25,7 @@ import type {
   CpuUsageSnapshot,
   GamingFeaturesStatus,
   InstalledGameInfo,
+  LastSessionSummary,
   MemorySnapshot,
   MmcssStatus,
   NavTab,
@@ -78,6 +79,18 @@ export default function App() {
   const [gamingMode, setGamingMode] = useState(false);
   const [boostReport, setBoostReport] = useState<BoostStatusReport | null>(null);
   const [systemAudit, setSystemAudit] = useState<SystemAuditReport | null>(null);
+  const [dpcHistory, setDpcHistory] = useState<number[]>([]);
+  const [lastSession, setLastSession] = useState<LastSessionSummary | null>(null);
+  const sessionAccRef = useRef({
+    active: false,
+    startedAtUnix: 0,
+    dpcSum: 0,
+    dpcCount: 0,
+    peakDpc: 0,
+    games: new Set<string>(),
+    reclaimedMb: 0,
+    dryRun: false,
+  });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const pushToast = useCallback(
@@ -215,6 +228,15 @@ export default function App() {
           api.getTimerResolution(),
         ]);
         setCpuUsage(sample);
+        setDpcHistory((prev) => [...prev.slice(-59), sample.avg_dpc_pct]);
+        if (sessionAccRef.current.active && !sessionAccRef.current.dryRun) {
+          sessionAccRef.current.dpcSum += sample.avg_dpc_pct;
+          sessionAccRef.current.dpcCount += 1;
+          sessionAccRef.current.peakDpc = Math.max(
+            sessionAccRef.current.peakDpc,
+            sample.avg_dpc_pct
+          );
+        }
         setMemory(mem);
         setMemoryHistory((prev) => [...prev.slice(-59), mem]);
         setTimerInfo(tmr);
@@ -230,6 +252,55 @@ export default function App() {
     const list = await api.scanInstalledGames().catch(() => []);
     setInstalledApps(list);
   }, []);
+
+  useEffect(() => {
+    const acc = sessionAccRef.current;
+    if (gamingMode) {
+      if (!acc.active) {
+        acc.active = true;
+        acc.startedAtUnix =
+          boostReport?.session_stats?.boost_started_at_unix ?? Math.floor(Date.now() / 1000);
+        acc.dpcSum = 0;
+        acc.dpcCount = 0;
+        acc.peakDpc = 0;
+        acc.games = new Set(boostReport?.boosted_games ?? []);
+        acc.reclaimedMb = boostReport?.session_stats?.standby_reclaimed_mb ?? 0;
+        acc.dryRun = Boolean(boostReport?.dry_run ?? safety?.dry_run);
+      } else {
+        for (const g of boostReport?.boosted_games ?? []) {
+          acc.games.add(g);
+        }
+        acc.reclaimedMb = Math.max(
+          acc.reclaimedMb,
+          boostReport?.session_stats?.standby_reclaimed_mb ?? 0
+        );
+        acc.dryRun = Boolean(boostReport?.dry_run ?? safety?.dry_run);
+      }
+    } else if (acc.active) {
+      const durationSecs = Math.max(0, Math.floor(Date.now() / 1000) - acc.startedAtUnix);
+      const gamesBoosted = Array.from(acc.games);
+      const gamesCount = Math.max(
+        gamesBoosted.length,
+        boostReport?.session_stats?.games_boosted_count ?? 0
+      );
+      const avgDpcPct = acc.dpcCount > 0 ? acc.dpcSum / acc.dpcCount : 0;
+      const peakDpcPct = acc.peakDpc;
+      const standbyReclaimedMb = acc.reclaimedMb;
+      const wasDry = acc.dryRun;
+      acc.active = false;
+      if (!wasDry && durationSecs >= 2) {
+        setLastSession({
+          durationSecs,
+          gamesBoosted,
+          gamesCount,
+          peakDpcPct,
+          avgDpcPct,
+          standbyReclaimedMb,
+          endedAt: new Date().toLocaleTimeString(),
+        });
+      }
+    }
+  }, [gamingMode, boostReport, safety?.dry_run]);
 
   useEffect(() => {
     if (activeTab === "backups") {
@@ -475,6 +546,37 @@ export default function App() {
     return out;
   }
 
+  async function handleToggleGameMode(enable: boolean): Promise<RegistryActionOutcome> {
+    const out = await api.toggleGameMode(enable);
+    await refreshGpuData();
+    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleToggleMpo(disableMpo: boolean): Promise<RegistryActionOutcome> {
+    const out = await api.toggleMpoDisabled(disableMpo);
+    await refreshGpuData();
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleToggleGameDvr(enableDvr: boolean): Promise<RegistryActionOutcome> {
+    const out = await api.toggleGameDvr(enableDvr);
+    await refreshGpuData();
+    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleSetCoreParking(disableParking: boolean): Promise<RegistryActionOutcome> {
+    const out = await api.setCoreParkingDisabled(disableParking);
+    await refreshGpuData();
+    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
   async function handlePurgeMemory(mode: PurgeMode): Promise<PurgeResult> {
     const res = await api.purgeMemory(mode);
     setMemory(await api.getMemorySnapshot());
@@ -660,6 +762,8 @@ export default function App() {
                     dryRun={safety?.dry_run ?? false}
                     boostReport={boostReport}
                     systemAudit={systemAudit}
+                    lastSession={lastSession}
+                    onDismissLastSession={() => setLastSession(null)}
                     onToggleGamingMode={handleToggleGamingMode}
                     onSwitchToLiveAndBoost={handleSwitchToLiveAndBoost}
                     onChangeProfile={handleChangeProfile}
@@ -677,6 +781,7 @@ export default function App() {
                   <CpuCoresPage
                     topology={topology}
                     usage={cpuUsage}
+                    dpcHistory={dpcHistory}
                     watchdog={watchdog}
                     processes={processes}
                     onRefreshTopology={async () => setTopology(await api.refreshCpuTopology())}
@@ -701,11 +806,15 @@ export default function App() {
                     onSetMsiMode={handleSetMsiMode}
                     onSetAffinity={handleSetAffinity}
                     onToggleHags={handleToggleHags}
+                    onToggleGameMode={handleToggleGameMode}
+                    onToggleMpo={handleToggleMpo}
+                    onToggleGameDvr={handleToggleGameDvr}
                     onSetNicParam={handleSetNicParam}
                     onOptimizeNic={handleOptimizeNic}
                     onApplyMmcss={handleApplyMmcss}
                     onSetUsbSuspend={handleSetUsbSuspend}
                     onSetPcieAspm={handleSetPcieAspm}
+                    onSetCoreParking={handleSetCoreParking}
                   />
                 )}
 

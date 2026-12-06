@@ -56,6 +56,9 @@ jobs:
             $sums += "$hash  $($_.Name)"
           }
           $sums | Out-File -Encoding ascii "release-artifacts/SHA256SUMS.txt"
+          if ((Get-Item "release-artifacts/SHA256SUMS.txt").Length -lt 64) {
+            throw "SHA256SUMS.txt is empty"
+          }
           Get-ChildItem release-artifacts
 
       - name: Create Draft Release with Installers & Checksums
@@ -72,7 +75,7 @@ jobs:
             Anti-cheat-safe user-mode Windows 10/11 performance optimizer (`Zero Ring-0`).
 
             ### Included Artifacts
-            - `ApexCore_*_x64-setup.exe` — NSIS Installer (recommended, ~2.7 MiB)
+            - `ApexCore_*_x64-setup.exe` — NSIS Installer (recommended, ~2.9 MiB)
             - `ApexCore_*_x64_en-US.msi` — Windows Installer package
             - `ApexCore-portable-x64.exe` — Standalone portable executable
             - `SHA256SUMS.txt` & `.sha256` — Integrity checksums

@@ -11,7 +11,9 @@ use modules::diagnostics::{
 };
 use modules::gpu_interrupts::{
     read_gaming_features, scan_pci_devices as scan_pci_devices_impl, set_interrupt_affinity,
-    set_msi_mode, toggle_hags as toggle_hags_impl, GamingFeaturesStatus, PciDeviceInfo,
+    set_msi_mode, toggle_game_dvr as toggle_game_dvr_impl,
+    toggle_game_mode as toggle_game_mode_impl, toggle_hags as toggle_hags_impl,
+    toggle_mpo_disabled as toggle_mpo_disabled_impl, GamingFeaturesStatus, PciDeviceInfo,
     RegistryActionOutcome,
 };
 use modules::memory_timer::{
@@ -23,7 +25,8 @@ use modules::nic_tuner::{
     set_nic_parameter as set_nic_parameter_impl, MmcssStatus, NetworkAdapterInfo,
 };
 use modules::power_plan::{
-    query_bus_power_status, set_pcie_aspm as set_pcie_aspm_impl,
+    query_bus_power_status, set_core_parking_disabled as set_core_parking_disabled_impl,
+    set_pcie_aspm as set_pcie_aspm_impl,
     set_usb_selective_suspend as set_usb_selective_suspend_impl, BusPowerStatus, PowerPlanState,
 };
 use modules::safety_vault::{
@@ -725,6 +728,38 @@ fn toggle_hags(enable: bool, state: State<'_, AppState>) -> Result<RegistryActio
 }
 
 #[tauri::command]
+fn toggle_game_mode(
+    enable: bool,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    toggle_game_mode_impl(enable, &state.safety)
+}
+
+#[tauri::command]
+fn toggle_mpo_disabled(
+    disable_mpo: bool,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    toggle_mpo_disabled_impl(disable_mpo, &state.safety)
+}
+
+#[tauri::command]
+fn toggle_game_dvr(
+    enable_dvr: bool,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    toggle_game_dvr_impl(enable_dvr, &state.safety)
+}
+
+#[tauri::command]
+fn set_core_parking_disabled(
+    disable_parking: bool,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    set_core_parking_disabled_impl(disable_parking, &state.safety)
+}
+
+#[tauri::command]
 fn scan_network_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
     scan_network_adapters_impl()
 }
@@ -946,14 +981,17 @@ fn apply_audit_fix(
                 message: status.detail,
             })
         }
+        "enable_game_mode" => toggle_game_mode_impl(true, &state.safety),
+        "disable_game_dvr" => toggle_game_dvr_impl(false, &state.safety),
         "optimize_mmcss" => apply_mmcss_gaming_profile(true, &state.safety),
         "optimize_bus_power" => {
+            let c = set_core_parking_disabled_impl(true, &state.safety)?;
             let u = set_usb_selective_suspend_impl(true, &state.safety)?;
             let p = set_pcie_aspm_impl(true, &state.safety)?;
             Ok(RegistryActionOutcome {
-                dry_run: u.dry_run || p.dry_run,
+                dry_run: c.dry_run || u.dry_run || p.dry_run,
                 reboot_required: false,
-                message: format!("{} {}", u.message, p.message),
+                message: format!("{} {} {}", c.message, u.message, p.message),
             })
         }
         _ => Err(format!("Unsupported audit fix action: {action}")),
@@ -1884,6 +1922,9 @@ pub fn run() {
             set_device_msi_mode,
             set_device_interrupt_affinity,
             toggle_hags,
+            toggle_game_mode,
+            toggle_mpo_disabled,
+            toggle_game_dvr,
             scan_network_adapters,
             set_nic_parameter,
             optimize_nic_adapter,
@@ -1892,6 +1933,7 @@ pub fn run() {
             get_bus_power_status,
             set_usb_selective_suspend,
             set_pcie_aspm,
+            set_core_parking_disabled,
             get_memory_snapshot,
             purge_memory,
             get_auto_purge_config,

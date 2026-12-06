@@ -34,6 +34,7 @@ type AppFilterTab = "all" | "games" | "running" | "added";
 interface CpuCoresPageProps {
   topology: CpuTopology | null;
   usage: CpuUsageSnapshot | null;
+  dpcHistory: number[];
   watchdog: WatchdogStateSnapshot | null;
   processes: RunningProcessInfo[];
   onRefreshTopology: () => void;
@@ -63,6 +64,7 @@ function formatPreset(preset: WatchdogPreset, isEn: boolean): string {
 export function CpuCoresPage({
   topology,
   usage,
+  dpcHistory,
   watchdog,
   processes,
   onRefreshTopology,
@@ -418,6 +420,33 @@ export function CpuCoresPage({
               style={{ width: `${Math.min(100, usage?.total_usage_pct ?? 0)}%` }}
             />
           </div>
+          {dpcHistory.length >= 2 && (() => {
+            const peak = Math.max(0.5, ...dpcHistory);
+            const pts = dpcHistory
+              .map((v, idx) => {
+                const x = (idx / Math.max(1, dpcHistory.length - 1)) * 120;
+                const y = 22 - Math.min(1, v / peak) * 19;
+                return `${x.toFixed(1)},${y.toFixed(1)}`;
+              })
+              .join(" ");
+            return (
+              <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2">
+                <span className="text-[10px] font-mono text-zinc-500">
+                  {t("60s DPC", "DPC 60с")} · Peak {Math.max(...dpcHistory).toFixed(2)}%
+                </span>
+                <svg viewBox="0 0 120 24" className="w-28 h-5 overflow-visible">
+                  <polyline
+                    fill="none"
+                    stroke="#34d399"
+                    strokeWidth="1.5"
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                    points={pts}
+                  />
+                </svg>
+              </div>
+            );
+          })()}
         </div>
 
         <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">

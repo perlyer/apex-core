@@ -109,6 +109,12 @@ export const api = {
     }),
   toggleHags: (enable: boolean) =>
     callBackend<RegistryActionOutcome>("toggle_hags", { enable }),
+  toggleGameMode: (enable: boolean) =>
+    callBackend<RegistryActionOutcome>("toggle_game_mode", { enable }),
+  toggleMpoDisabled: (disableMpo: boolean) =>
+    callBackend<RegistryActionOutcome>("toggle_mpo_disabled", { disableMpo }),
+  toggleGameDvr: (enableDvr: boolean) =>
+    callBackend<RegistryActionOutcome>("toggle_game_dvr", { enableDvr }),
   scanNetworkAdapters: () => callBackend<NetworkAdapterInfo[]>("scan_network_adapters"),
   setNicParameter: (registrySubkey: string, paramName: string, value: string) =>
     callBackend<RegistryActionOutcome>("set_nic_parameter", {
@@ -126,6 +132,8 @@ export const api = {
     callBackend<RegistryActionOutcome>("set_usb_selective_suspend", { disable }),
   setPcieAspm: (disableAspm: boolean) =>
     callBackend<RegistryActionOutcome>("set_pcie_aspm", { disableAspm }),
+  setCoreParkingDisabled: (disableParking: boolean) =>
+    callBackend<RegistryActionOutcome>("set_core_parking_disabled", { disableParking }),
 
   // RAM & System Timer
   getMemorySnapshot: () => callBackend<MemorySnapshot>("get_memory_snapshot"),

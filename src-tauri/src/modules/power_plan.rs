@@ -12,13 +12,17 @@ const SUB_USB: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
 const SETTING_USB_SUSPEND: &str = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
 const SUB_PCIE: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
 const SETTING_PCIE_ASPM: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
+const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
+const SETTING_CPMINCORES: &str = "0cc5b647-c1df-4637-891a-dec35c318583";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BusPowerStatus {
     pub usb_selective_suspend_ac: Option<u32>,
     pub pcie_aspm_ac: Option<u32>,
+    pub core_parking_min_cores_ac: Option<u32>,
     pub usb_optimal: bool,
     pub pcie_optimal: bool,
+    pub core_parking_optimal: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -328,6 +332,7 @@ pub fn parse_powercfg_line(line: &str) -> Option<(String, String)> {
 }
 
 pub fn parse_powercfg_ac_index(output: &str) -> Option<u32> {
+    let mut vals = Vec::new();
     for line in output.lines() {
         for token in line.split_whitespace() {
             let clean = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -337,18 +342,23 @@ pub fn parse_powercfg_ac_index(output: &str) -> Option<u32> {
             {
                 if !hex.is_empty() && hex.len() <= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                     if let Ok(val) = u32::from_str_radix(hex, 16) {
-                        return Some(val);
+                        vals.push(val);
                     }
                 }
             }
         }
     }
-    None
+    // In `powercfg /qh`, the final two hex tokens on both enum and range settings are AC and DC indices.
+    if vals.len() >= 2 {
+        Some(vals[vals.len() - 2])
+    } else {
+        vals.first().copied()
+    }
 }
 
 fn query_power_setting_ac(sub_guid: &str, setting_guid: &str) -> Option<u32> {
     let out = Command::new("powercfg.exe")
-        .args(["/q", "SCHEME_CURRENT", sub_guid, setting_guid])
+        .args(["/qh", "SCHEME_CURRENT", sub_guid, setting_guid])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()?;
@@ -362,11 +372,14 @@ fn query_power_setting_ac(sub_guid: &str, setting_guid: &str) -> Option<u32> {
 pub fn query_bus_power_status() -> BusPowerStatus {
     let usb_selective_suspend_ac = query_power_setting_ac(SUB_USB, SETTING_USB_SUSPEND);
     let pcie_aspm_ac = query_power_setting_ac(SUB_PCIE, SETTING_PCIE_ASPM);
+    let core_parking_min_cores_ac = query_power_setting_ac(SUB_PROCESSOR, SETTING_CPMINCORES);
     BusPowerStatus {
         usb_selective_suspend_ac,
         pcie_aspm_ac,
+        core_parking_min_cores_ac,
         usb_optimal: usb_selective_suspend_ac == Some(0),
         pcie_optimal: pcie_aspm_ac == Some(0),
+        core_parking_optimal: core_parking_min_cores_ac == Some(100),
     }
 }
 
@@ -503,6 +516,36 @@ pub fn set_pcie_aspm(
     )
 }
 
+pub fn set_core_parking_disabled(
+    disable_parking: bool,
+    safety: &SafetyVault,
+) -> Result<RegistryActionOutcome, String> {
+    let index = if disable_parking { 100 } else { 10 };
+    let sim = if disable_parking {
+        "[SIMULATED] Would set CPU Core Parking Minimum Cores (CPMINCORES) to 100% on AC power."
+    } else {
+        "[SIMULATED] Would restore CPU Core Parking Minimum Cores (CPMINCORES) to 10% on AC power."
+    };
+    let ok = if disable_parking {
+        "Disabled CPU Core Parking (CPMINCORES = 100%) on active AC power scheme (immediate)."
+    } else {
+        "Restored Windows default CPU Core Parking (CPMINCORES = 10%) on active AC power scheme."
+    };
+    apply_powercfg_ac_value(
+        if disable_parking {
+            "Disable CPU Core Parking (100%)"
+        } else {
+            "Restore CPU Core Parking (10%)"
+        },
+        SUB_PROCESSOR,
+        SETTING_CPMINCORES,
+        index,
+        safety,
+        ok.to_string(),
+        sim.to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +591,16 @@ Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c (High performance)\n\
     Current AC Power Setting Index: 0x00000000\n\
     Current DC Power Setting Index: 0x00000002\n";
         assert_eq!(parse_powercfg_ac_index(en_out), Some(0));
+
+        let cpm_ru_out = "\
+GUID схемы питания: efca0581-b76c-4218-87e5-fab31627998c (Максимальная производительность)\n\
+  GUID подгруппы: 54533251-82be-4824-96c1-47b60b740d00\n\
+    GUID настройки питания: 0cc5b647-c1df-4637-891a-dec35c318583\n\
+      Минимальная возможная настройка: 0x00000000\n\
+      Максимальная возможная настройка: 0x00000064\n\
+      Инкремент возможных настроек: 0x00000001\n\
+    Текущий индекс настройки питания от сети: 0x00000064\n\
+    Текущий индекс настройки питания от батарей: 0x0000000a\n";
+        assert_eq!(parse_powercfg_ac_index(cpm_ru_out), Some(100));
     }
 }

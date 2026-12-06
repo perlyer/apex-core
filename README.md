@@ -5,13 +5,13 @@
 # ApexCore
 
 **Anti-cheat-safe user-mode system optimizer for Windows 10/11**  
-Up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention — in a tiny **2.88 MiB** installer.
+Up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention — in a tiny **2.89 MiB** installer.
 
 [![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#core-architecture)
 [![Safety](https://img.shields.io/badge/Kernel%20Drivers-Zero%20Ring--0-10B981?style=flat-square)](#safety--rollback)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.88%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.89%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [English](README.md) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
@@ -51,7 +51,7 @@ Measured locally across **3 trials (median)** on a real desktop PC running **Win
 | **0.1% Low FPS / Stutter Floor (16-thread load)** | `29.4 FPS` | `117.5 FPS` | **4.00× higher** |
 | **Max Frame Spike (16-thread load)** | `33.97 ms` | `8.51 ms` | **3.99× lower** |
 | **Core Throughput (SMT Sibling Contention vs Pure Physical)** | `741.9 FPS` | `1110.5 FPS` | **+49.7% faster** |
-| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `2.88 MiB` | **Zero background bloat** |
+| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `2.89 MiB` | **Zero background bloat** |
 
 ### Reproduce on Your PC
 
@@ -68,9 +68,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 ## Core Architecture
 
 - **Zero-Config 1-Click Boost & Custom Global Hotkey (`Ctrl+Shift+B`)** — Automatically detects ~40 popular games and fullscreen 3D titles, promotes them to `Pure Physical` cores + `High Priority` + disables Windows 11 `EcoQoS` Power Throttling (`SetProcessInformation`), offloads background apps onto tail threads (with searchable icon-backed App Exclusions & 1-click **Streamer Mode**), switches `Desktop (0.5 ms + High Perf)` / `Laptop (1.0 ms)` profiles, supports custom user-recorded global hotkeys, and cleanly restores every process, timer, and power plan on disable/exit.
-- **Built-In Latency Test & 8-Point Readiness Audit** — Includes a live 2-second before/after `Sleep(1)` scheduler benchmark (`P99`, `Avg`, `Jitter`) and an 8-point Windows gaming audit (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, `Power Plan`, `MMCSS`, `USB/PCIe ASPM`) with 1-click fixes.
+- **Built-In Latency Test, Session Summary & 9-Point Audit** — Includes a live 2-second before/after `Sleep(1)` scheduler benchmark (`P99`, `Avg`, `Jitter`), a 60s DPC sparkline & post-session summary, and a 9-point Windows gaming audit (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, `Power Plan`, `MMCSS`, `Core Parking / USB / PCIe ASPM`, `GameDVR`) with 1-click fixes.
 - **CPU Topology, Native App/Game Scanner & Watchdog** — Queries `GetSystemCpuSetInformation` and `GetLogicalProcessorInformationEx` directly from Windows to map CCD/L3 domains and CPPC2 preferred cores, plus auto-scans Steam/Epic/Riot installs and running user apps with native `.exe` icons and a 1-click `+ Add ▾` preset menu.
-- **GPU MSI Mode, MMCSS, USB/PCIe Power & NIC Tuning** — Scans PCIe devices via `SetupDi*` / `CfgMgr32`, inspects Resizable BAR (>256 MB), HAGS (`HwSchMode`), and Flip Model DXGI optimizations, moves GPU interrupts off `CPU 0`, optimizes Windows MMCSS & `NetworkThrottlingIndex`, toggles USB Selective Suspend & PCIe ASPM (`powercfg`), and tunes physical NIC registry flags (`*InterruptModeration`, `*EEE`, `PowerSavingMode`, `*FlowControl`, Green Ethernet) via `SafetyVault`.
+- **GPU MSI Mode, Core Parking, MPO, GameDVR, MMCSS & NIC Tuning** — Scans PCIe devices via `SetupDi*` / `CfgMgr32`, inspects Resizable BAR (>256 MB), HAGS (`HwSchMode`), Game Mode, and Flip Model DXGI optimizations, moves GPU interrupts off `CPU 0`, unparks CPU cores (`CPMINCORES = 100%`), disables background `GameDVR` & optional `MPO`, optimizes Windows MMCSS & `NetworkThrottlingIndex`, toggles USB Selective Suspend & PCIe ASPM (`powercfg`), and tunes physical NIC registry flags (`*InterruptModeration`, `*EEE`, `PowerSavingMode`, `*FlowControl`, Green Ethernet) via `SafetyVault`.
 - **Standby RAM Guard & NTAPI Timer** — Monitors locale-independent English PDH memory page lists (`Standby`, `Modified`, `Free & Zero`) and only purges stale Standby pages when *both* dual thresholds (`Standby > X` AND `Free < Y`) trigger. Always releases the timer handle on shutdown (`RunEvent::Exit`).
 - **Bilingual EN / RU UI, Portable Profiles & SHA-256 Updater** — Instant `EN / RU` switcher (`--lang=en` / `--lang=ru`), clean minimize-to-tray (`WM_CLOSE`) with Green/Amber/Red status dot, Win32 Named Mutex single-instance guard, optional `--minimized` autostart, 1-click JSON profile export/import, and an in-app GitHub Release updater with SHA-256 verification.
 
@@ -103,8 +103,8 @@ npm run tauri build
 ```
 
 Outputs:
-- `src-tauri/target/release/ApexCore.exe` (`11.20 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.88 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`11.24 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.89 MiB`)
 - `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.50 MiB`)
 
 ## License

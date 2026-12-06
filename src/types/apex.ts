@@ -166,8 +166,20 @@ export interface MmcssStatus {
 export interface BusPowerStatus {
   usb_selective_suspend_ac: number | null;
   pcie_aspm_ac: number | null;
+  core_parking_min_cores_ac: number | null;
   usb_optimal: boolean;
   pcie_optimal: boolean;
+  core_parking_optimal: boolean;
+}
+
+export interface LastSessionSummary {
+  durationSecs: number;
+  gamesBoosted: string[];
+  gamesCount: number;
+  peakDpcPct: number;
+  avgDpcPct: number;
+  standbyReclaimedMb: number;
+  endedAt: string;
 }
 
 export interface AuditLogEntry {
@@ -354,6 +366,8 @@ export interface GamingFeaturesStatus {
   resizable_bar_enabled: boolean | null;
   resizable_bar_gpu: string | null;
   resizable_bar_mb: number | null;
+  mpo_disabled: boolean;
+  game_dvr_enabled: boolean;
 }
 
 export interface RegistryActionOutcome {
