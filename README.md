@@ -5,13 +5,13 @@
 # ApexCore
 
 **Anti-cheat-safe user-mode system optimizer for Windows 10/11**  
-Up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention — in a tiny **2.82 MiB** installer.
+Up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention — in a tiny **2.81 MiB** installer.
 
 [![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#core-architecture)
 [![Safety](https://img.shields.io/badge/Kernel%20Drivers-Zero%20Ring--0-10B981?style=flat-square)](#safety--rollback)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.82%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.81%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [English](README.md) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
@@ -51,7 +51,7 @@ Measured locally across **3 trials (median)** on a real desktop PC running **Win
 | **0.1% Low FPS / Stutter Floor (16-thread load)** | `29.4 FPS` | `117.5 FPS` | **4.00× higher** |
 | **Max Frame Spike (16-thread load)** | `33.97 ms` | `8.51 ms` | **3.99× lower** |
 | **Core Throughput (SMT Sibling Contention vs Pure Physical)** | `741.9 FPS` | `1110.5 FPS` | **+49.7% faster** |
-| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `2.82 MiB` | **Zero background bloat** |
+| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `2.81 MiB` | **Zero background bloat** |
 
 ### Reproduce on Your PC
 
@@ -104,7 +104,7 @@ npm run tauri build
 
 Outputs:
 - `src-tauri/target/release/ApexCore.exe` (`10.92 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.82 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.81 MiB`)
 - `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.40 MiB`)
 
 ## License

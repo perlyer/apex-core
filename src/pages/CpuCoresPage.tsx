@@ -8,12 +8,12 @@ import {
   Crown,
   Gamepad2,
   Layers,
-  Play,
   Plus,
   RefreshCw,
   Search,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
 import { APEX_EASE, APEX_SPRING, AnimatedBanner, ToggleSwitch } from "../components/UiMotion";
@@ -30,6 +30,7 @@ import type {
   WatchdogStateSnapshot,
 } from "../types/apex";
 
+type AppFilterTab = "all" | "games" | "running" | "added";
 interface CpuCoresPageProps {
   topology: CpuTopology | null;
   usage: CpuUsageSnapshot | null;
@@ -80,11 +81,10 @@ export function CpuCoresPage({
   const [customThreads, setCustomThreads] = useState<number[]>([0, 2, 4, 6]);
   const [customPriority, setCustomPriority] = useState<ProcessPriority>("high");
   const [triggerTimer, setTriggerTimer] = useState(true);
-  const [procFilter, setProcFilter] = useState("");
   const [appFilter, setAppFilter] = useState("");
+  const [appTab, setAppTab] = useState<AppFilterTab>("all");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [rescanSpin, setRescanSpin] = useState(0);
-  const [procSpin, setProcSpin] = useState(0);
   const [installedGames, setInstalledGames] = useState<InstalledGameInfo[] | null>(null);
   const [scanningGames, setScanningGames] = useState(false);
   const [openMenuExe, setOpenMenuExe] = useState<string | null>(null);
@@ -95,6 +95,7 @@ export function CpuCoresPage({
       const list = await onScanInstalledGames();
       setInstalledGames(list);
       if (!silent) {
+        onRefreshProcesses();
         setFeedback(
           t(
             `Detected ${list.length} games & apps with native icons`,
@@ -138,12 +139,88 @@ export function CpuCoresPage({
     return map;
   }, [watchdog]);
 
+  const iconByExe = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of installedGames ?? []) {
+      if (g.icon_data_url) {
+        map.set(g.exe_name.toLowerCase(), g.icon_data_url);
+      }
+    }
+    return map;
+  }, [installedGames]);
+
+  const runningMetaByExe = useMemo(() => {
+    const map = new Map<string, { pid: number; memoryMb: number }>();
+    for (const p of processes) {
+      const key = p.name.toLowerCase();
+      const prev = map.get(key);
+      if (prev) {
+        prev.memoryMb += p.memory_mb;
+      } else {
+        map.set(key, { pid: p.pid, memoryMb: p.memory_mb });
+      }
+    }
+    return map;
+  }, [processes]);
+
+  const mergedAppCatalog = useMemo(() => {
+    const list: InstalledGameInfo[] = [...(installedGames ?? [])];
+    const seen = new Set(list.map((g) => g.exe_name.toLowerCase()));
+    const q = appFilter.trim().toLowerCase();
+    if (q) {
+      for (const p of processes) {
+        const lower = p.name.toLowerCase();
+        if (seen.has(lower)) continue;
+        if (lower.includes(q) || String(p.pid).includes(q)) {
+          seen.add(lower);
+          list.push({
+            name: p.name.replace(/\.exe$/i, ""),
+            exe_name: p.name,
+            launcher: "App",
+            install_dir: "",
+            auto_recognized: false,
+            has_watchdog_rule: ruleByExe.has(lower),
+            icon_data_url: null,
+            is_running: true,
+          });
+        }
+      }
+    }
+    return list;
+  }, [installedGames, processes, appFilter, ruleByExe]);
+
+  const appCounts = useMemo(() => {
+    const base = installedGames ?? [];
+    return {
+      all: base.length,
+      games: base.filter((g) => g.launcher !== "App" || g.auto_recognized).length,
+      running: base.filter((g) => g.is_running || runningMetaByExe.has(g.exe_name.toLowerCase()))
+        .length,
+      added: base.filter((g) => ruleByExe.has(g.exe_name.toLowerCase())).length,
+    };
+  }, [installedGames, runningMetaByExe, ruleByExe]);
+
   const filteredApps = useMemo(() => {
     const q = appFilter.trim().toLowerCase();
-    return (installedGames ?? []).filter(
-      (g) => !q || g.name.toLowerCase().includes(q) || g.exe_name.toLowerCase().includes(q)
-    );
-  }, [installedGames, appFilter]);
+    return mergedAppCatalog.filter((g) => {
+      const lower = g.exe_name.toLowerCase();
+      const meta = runningMetaByExe.get(lower);
+      const isLive = g.is_running || Boolean(meta);
+      const isGame = g.launcher !== "App" || g.auto_recognized;
+      const isAdded = ruleByExe.has(lower);
+
+      if (appTab === "games" && !isGame) return false;
+      if (appTab === "running" && !isLive) return false;
+      if (appTab === "added" && !isAdded) return false;
+
+      if (!q) return true;
+      return (
+        g.name.toLowerCase().includes(q) ||
+        lower.includes(q) ||
+        (meta !== undefined && String(meta.pid).includes(q))
+      );
+    });
+  }, [mergedAppCatalog, appFilter, appTab, runningMetaByExe, ruleByExe]);
 
   async function handleAssignPresetForExe(
     exeName: string,
@@ -161,6 +238,10 @@ export function CpuCoresPage({
       last_applied: existing?.last_applied ?? null,
       last_pid: existing?.last_pid ?? null,
     });
+    const liveMeta = runningMetaByExe.get(exeName.toLowerCase());
+    if (liveMeta) {
+      await onApplyPresetToPid(liveMeta.pid, exeName, preset).catch(() => null);
+    }
     setOpenMenuExe(null);
     setFeedback(
       t(
@@ -193,13 +274,6 @@ export function CpuCoresPage({
     return map;
   }, [topology]);
 
-  const filteredProcesses = useMemo(() => {
-    const q = procFilter.trim().toLowerCase();
-    return processes
-      .filter((p) => !q || p.name.toLowerCase().includes(q) || String(p.pid).includes(q))
-      .slice(0, 45);
-  }, [processes, procFilter]);
-
   function buildCurrentPreset(): WatchdogPreset {
     if (presetType === "pure_physical") return { type: "pure_physical" };
     if (presetType === "golden_cores") return { type: "golden_cores", top_n: goldenTopN };
@@ -228,15 +302,6 @@ export function CpuCoresPage({
       t(`Watchdog rule saved for ${rule.exe_name}`, `Правило Watchdog для ${rule.exe_name} сохранено`)
     );
     setExeInput("");
-  }
-
-  async function handleApplyNow(pid: number, exeName: string, preset: WatchdogPreset) {
-    try {
-      const res = await onApplyPresetToPid(pid, exeName, preset);
-      setFeedback(res);
-    } catch (err) {
-      setFeedback(t(`Error: ${String(err)}`, `Ошибка: ${String(err)}`));
-    }
   }
 
   function toggleCustomThread(idx: number) {
@@ -643,203 +708,97 @@ export function CpuCoresPage({
         </div>
       </div>
 
-      {/* Process Watchdog Rule Builder + Running Processes */}
+      {/* Saved Watchdog Rules (with icons) + Spacious Games & Apps Scanner */}
       <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
-        {/* Rule Builder & Saved Rules */}
+        {/* Left Column: Added / Saved Rules + Custom Rule Form */}
         <div className="xl:col-span-2 rounded-xl border border-white/[0.08] bg-[#101116] p-4 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold text-zinc-100">{t("Watchdog Rules", "Правила Watchdog")}</h3>
+              <h3 className="text-sm font-semibold text-zinc-100">
+                {t("Added Rules (Watchdog)", "Добавленные правила")}
+              </h3>
               <p className="text-xs text-zinc-400">
                 {t(
-                  "Auto-detected games & apps — pick a scheduling preset in 1 click",
-                  "Найденные игры и программы — выберите режим в 1 клик"
+                  "Active rules applied automatically when processes start",
+                  "Активные правила, применяемые автоматически при запуске"
                 )}
               </p>
             </div>
-            <button
-              type="button"
-              disabled={scanningGames}
-              onClick={() => void handleScanLibraries(false)}
-              className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-blue-500/35 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/20 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${scanningGames ? "animate-spin" : ""}`} />
-              <span>
-                {scanningGames
-                  ? t("Scanning...", "Поиск...")
-                  : t("Rescan", "Обновить")}
-              </span>
-            </button>
+            <span className="px-2 py-0.5 rounded bg-white/[0.06] text-[11px] font-mono text-zinc-300">
+              {watchdog?.rules.length ?? 0}
+            </span>
           </div>
 
-          {/* Detected Apps & Games with Native Icons + Preset Dropdown */}
-          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-2.5 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-zinc-400">
-                {installedGames === null
-                  ? t("Scanning installed games & apps...", "Поиск игр и программ...")
-                  : t(
-                      `Detected Apps & Games (${filteredApps.length})`,
-                      `Игры и программы (${filteredApps.length})`
-                    )}
-              </span>
-              <div className="relative">
-                <Search className="h-3 w-3 text-zinc-500 absolute left-2 top-1.5" />
-                <input
-                  type="text"
-                  value={appFilter}
-                  onChange={(e) => setAppFilter(e.target.value)}
-                  placeholder={t("Filter...", "Фильтр...")}
-                  className="w-32 rounded border border-zinc-800 bg-[#090A0D] pl-6 pr-2 py-0.5 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            {installedGames !== null && filteredApps.length === 0 ? (
-              <div className="text-[11px] text-zinc-500 py-3 text-center">
+          {/* Saved Rules List with Native Icons */}
+          <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+            {(watchdog?.rules ?? []).length === 0 ? (
+              <div className="text-xs text-zinc-500 text-center py-5 border border-dashed border-white/[0.08] rounded-lg">
                 {t(
-                  "No matching apps found — enter an .exe below or pick a running process on the right.",
-                  "Ничего не найдено — введите .exe ниже или выберите процесс справа."
+                  "No rules yet — choose any game or app on the right.",
+                  "Правил пока нет — выберите игру или программу справа."
                 )}
               </div>
             ) : (
-              <div className="max-h-56 overflow-y-auto space-y-1 pr-1">
-                {filteredApps.map((g) => {
-                  const existingRule = ruleByExe.get(g.exe_name.toLowerCase());
-                  const menuOpen = openMenuExe === g.exe_name;
+              <AnimatePresence initial={false}>
+                {watchdog?.rules.map((rule) => {
+                  const iconUrl = iconByExe.get(rule.exe_name.toLowerCase());
                   return (
-                    <div
-                      key={`${g.launcher}-${g.exe_name}`}
-                      className="relative flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#101116] px-2.5 py-1.5 text-[11px]"
+                    <motion.div
+                      key={rule.id}
+                      layout
+                      initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, x: -16, scale: 0.97 }}
+                      transition={APEX_SPRING}
+                      className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-2.5 flex items-center justify-between gap-2.5"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="h-6 w-6 rounded bg-[#090A0D] border border-white/[0.08] flex items-center justify-center shrink-0 overflow-hidden">
-                          {g.icon_data_url ? (
+                        <div className="h-7 w-7 rounded-md bg-[#090A0D] border border-white/[0.08] flex items-center justify-center shrink-0 overflow-hidden">
+                          {iconUrl ? (
                             <img
-                              src={g.icon_data_url}
-                              alt={g.name}
+                              src={iconUrl}
+                              alt={rule.exe_name}
                               className="h-5 w-5 object-contain"
                             />
-                          ) : g.launcher !== "App" ? (
+                          ) : rule.trigger_gaming_timer ? (
                             <Gamepad2 className="h-3.5 w-3.5 text-blue-400" />
                           ) : (
                             <AppWindow className="h-3.5 w-3.5 text-zinc-400" />
                           )}
                         </div>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            {g.is_running && (
-                              <span
-                                className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"
-                                title={t("Currently running", "Сейчас запущено")}
-                              />
-                            )}
-                            <span className="text-zinc-100 font-medium truncate">{g.name}</span>
-                            <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[9.5px] font-mono text-zinc-400 shrink-0">
-                              {g.launcher}
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-mono font-semibold text-zinc-100 truncate">
+                              {rule.exe_name}
                             </span>
-                            {g.auto_recognized && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-[9.5px] font-mono text-emerald-300 shrink-0">
-                                Auto
+                            {rule.trigger_gaming_timer && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 shrink-0">
+                                {t("0.5ms", "0.5мс")}
                               </span>
                             )}
                           </div>
-                          <div className="font-mono text-[10px] text-zinc-500 truncate">
-                            {g.exe_name}
-                            {existingRule ? ` · ${formatPreset(existingRule.preset, isEn)}` : ""}
+                          <div className="text-[11px] text-zinc-400 truncate">
+                            {formatPreset(rule.preset, isEn)}
                           </div>
+                          {rule.last_applied && (
+                            <div className="text-[10px] font-mono text-emerald-400 mt-0.5">
+                              {t("Applied:", "Применено:")} {rule.last_applied} (PID {rule.last_pid})
+                            </div>
+                          )}
                         </div>
                       </div>
-
-                      <div
-                        className="relative shrink-0"
-                        onMouseDown={(e) => e.stopPropagation()}
+                      <button
+                        type="button"
+                        onClick={() => onDeleteRule(rule.id)}
+                        className="p-1.5 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 shrink-0"
+                        title={t("Delete rule", "Удалить правило")}
                       >
-                        <button
-                          type="button"
-                          onClick={() => setOpenMenuExe(menuOpen ? null : g.exe_name)}
-                          className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[10.5px] border transition-colors ${
-                            existingRule
-                              ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20"
-                              : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
-                          }`}
-                        >
-                          {existingRule ? (
-                            <Check className="h-3 w-3 text-emerald-400" />
-                          ) : (
-                            <Plus className="h-3 w-3 text-blue-300" />
-                          )}
-                          <span>
-                            {existingRule ? t("Added", "Добавлено") : t("Add", "Добавить")}
-                          </span>
-                          <ChevronDown className="h-3 w-3 opacity-80" />
-                        </button>
-
-                        {menuOpen && (
-                          <div className="absolute right-0 top-7 z-40 w-52 rounded-lg border border-zinc-700 bg-[#15161d] p-1 shadow-xl shadow-black/80 text-left">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleAssignPresetForExe(
-                                  g.exe_name,
-                                  g.name,
-                                  { type: "pure_physical" },
-                                  true
-                                )
-                              }
-                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-blue-500/20 hover:text-white flex items-center justify-between"
-                            >
-                              <span>Pure Physical</span>
-                              <span className="text-[9.5px] font-mono text-zinc-400">High · No SMT</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleAssignPresetForExe(
-                                  g.exe_name,
-                                  g.name,
-                                  { type: "golden_cores", top_n: 4 },
-                                  true
-                                )
-                              }
-                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-amber-500/20 hover:text-amber-200 flex items-center justify-between"
-                            >
-                              <span>{t("Golden Cores (Top 4)", "Golden Cores (Топ-4)")}</span>
-                              <span className="text-[9.5px] font-mono text-amber-400/80">CPPC2</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleAssignPresetForExe(
-                                  g.exe_name,
-                                  g.name,
-                                  { type: "background_offload" },
-                                  false
-                                )
-                              }
-                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800 flex items-center justify-between"
-                            >
-                              <span>{t("Background Offload", "Разгрузка фона")}</span>
-                              <span className="text-[9.5px] font-mono text-zinc-400">E-Cores</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setExeInput(g.exe_name);
-                                setPresetType("custom");
-                                setOpenMenuExe(null);
-                              }}
-                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-zinc-800 border-t border-white/[0.06] mt-0.5 pt-1.5"
-                            >
-                              {t("Custom thread mask...", "Своя маска потоков...")}
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </motion.div>
                   );
                 })}
-              </div>
+              </AnimatePresence>
             )}
           </div>
 
@@ -847,6 +806,9 @@ export function CpuCoresPage({
             onSubmit={handleAddRule}
             className="space-y-3 border border-white/[0.08] rounded-lg p-3 bg-[#0b0c10]"
           >
+            <div className="text-[11px] font-medium text-zinc-300">
+              {t("Manual / Custom Mask Rule", "Ручное правило / своя маска")}
+            </div>
             <div>
               <label className="block text-[11px] text-zinc-400 mb-1">
                 {t("Executable (.exe)", "Исполняемый файл (.exe)")}
@@ -949,191 +911,262 @@ export function CpuCoresPage({
               <span>{t("Save Rule", "Сохранить правило")}</span>
             </button>
           </form>
-
-          <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-            {(watchdog?.rules ?? []).length === 0 ? (
-              <div className="text-xs text-zinc-500 text-center py-4 border border-dashed border-white/[0.08] rounded-lg">
-                {t(
-                  "No rules yet — pick a preset above or a process on the right.",
-                  "Правил пока нет — выберите пресет игры выше или процесс справа."
-                )}
-              </div>
-            ) : (
-              <AnimatePresence initial={false}>
-                {watchdog?.rules.map((rule) => (
-                  <motion.div
-                    key={rule.id}
-                    layout
-                    initial={{ opacity: 0, y: 6, scale: 0.98 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, x: -16, scale: 0.97 }}
-                    transition={APEX_SPRING}
-                    className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-2.5 flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-mono font-semibold text-zinc-100 truncate">
-                          {rule.exe_name}
-                        </span>
-                        {rule.trigger_gaming_timer && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300">
-                            {t("0.5ms", "0.5мс")}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-zinc-400 truncate">
-                        {formatPreset(rule.preset, isEn)}
-                      </div>
-                      {rule.last_applied && (
-                        <div className="text-[10px] font-mono text-emerald-400 mt-0.5">
-                          {t("Applied:", "Применено:")} {rule.last_applied} (PID {rule.last_pid})
-                        </div>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteRule(rule.id)}
-                      className="p-1.5 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10"
-                      title={t("Delete rule", "Удалить правило")}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </motion.div>
-                ))}
-              </AnimatePresence>
-            )}
-          </div>
         </div>
 
-        {/* Live Running Processes Table */}
+        {/* Right Column: Spacious Games & Running Apps Picker with Icons + Search + Filters */}
         <div className="xl:col-span-3 rounded-xl border border-white/[0.08] bg-[#101116] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-zinc-100">
-                {t("Running Processes", "Запущенные процессы")}
+                {t("Games & Applications", "Игры и приложения")}
               </h3>
               <p className="text-xs text-zinc-400">
                 {t(
-                  "Apply CPU Sets / Affinity immediately or populate a Watchdog rule",
-                  "Мгновенное применение CPU Sets / Affinity или выбор для правила"
+                  "Installed Steam/Epic/Riot titles & live user apps with native icons — pick a preset or apply live",
+                  "Игры Steam/Epic/Riot и запущенные программы с иконками — выбор режима в 1 клик"
                 )}
               </p>
             </div>
-            <div className="flex items-center gap-2">
-              <div className="relative">
-                <Search className="h-3.5 w-3.5 text-zinc-500 absolute left-2.5 top-2" />
-                <input
-                  type="text"
-                  value={procFilter}
-                  onChange={(e) => setProcFilter(e.target.value)}
-                  placeholder={t("Filter process or PID...", "Поиск процесса или PID...")}
-                  className="rounded-lg border border-zinc-700 bg-[#090A0D] pl-8 pr-3 py-1 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
-                />
-              </div>
-              <motion.button
-                type="button"
-                whileHover={{ y: -1 }}
-                whileTap={{ scale: 0.95 }}
-                onClick={() => {
-                  setProcSpin((n) => n + 1);
-                  onRefreshProcesses();
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-600"
-              >
-                <motion.span
-                  key={procSpin}
-                  initial={{ rotate: 0 }}
-                  animate={{ rotate: procSpin > 0 ? 360 : 0 }}
-                  transition={{ duration: 0.45, ease: APEX_EASE }}
-                  className="inline-flex"
+            <button
+              type="button"
+              disabled={scanningGames}
+              onClick={() => void handleScanLibraries(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:border-blue-500/45 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${scanningGames ? "animate-spin" : ""}`} />
+              <span>{scanningGames ? t("Scanning...", "Поиск...") : t("Refresh", "Обновить")}</span>
+            </button>
+          </div>
+
+          {/* Search Input + Quick Filter Pills */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="relative flex-1 min-w-[220px]">
+              <Search className="h-3.5 w-3.5 text-zinc-500 absolute left-3 top-2" />
+              <input
+                type="text"
+                value={appFilter}
+                onChange={(e) => setAppFilter(e.target.value)}
+                placeholder={t(
+                  "Search by name, .exe, or PID...",
+                  "Поиск по названию, .exe или PID..."
+                )}
+                className="w-full rounded-lg border border-zinc-700 bg-[#090A0D] pl-8 pr-8 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
+              />
+              {appFilter && (
+                <button
+                  type="button"
+                  onClick={() => setAppFilter("")}
+                  className="absolute right-2.5 top-2 text-zinc-500 hover:text-zinc-200"
+                  title={t("Clear search", "Очистить поиск")}
                 >
-                  <RefreshCw className="h-3 w-3" />
-                </motion.span>
-                <span>{t("Refresh", "Обновить")}</span>
-              </motion.button>
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-[#090A0D] p-0.5 text-[11px]">
+              {(
+                [
+                  { id: "all", label: t("All", "Все"), count: appCounts.all },
+                  { id: "games", label: t("Games", "Игры"), count: appCounts.games },
+                  { id: "running", label: t("Running", "Активные"), count: appCounts.running },
+                  { id: "added", label: t("Added", "В списке"), count: appCounts.added },
+                ] as const
+              ).map((tab) => {
+                const active = appTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setAppTab(tab.id)}
+                    className={`relative px-2.5 py-1 rounded-md transition-colors flex items-center gap-1.5 ${
+                      active ? "text-zinc-100 font-semibold" : "text-zinc-500 hover:text-zinc-300"
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="app-filter-pill"
+                        transition={APEX_SPRING}
+                        className="absolute inset-0 rounded-md bg-white/10"
+                      />
+                    )}
+                    <span className="relative z-10">{tab.label}</span>
+                    <span className="relative z-10 font-mono text-[10px] opacity-70">
+                      {tab.count}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          <div className="overflow-x-auto max-h-96 overflow-y-auto rounded-lg border border-white/[0.08]">
-            <table className="w-full text-left text-xs">
-              <thead className="sticky top-0 bg-[#16161c] text-[11px] text-zinc-400 border-b border-white/[0.08]">
-                <tr>
-                  <th className="py-2 px-3 font-medium">{t("Process", "Процесс")}</th>
-                  <th className="py-2 px-2 font-medium">PID</th>
-                  <th className="py-2 px-2 font-medium">{t("RAM", "ОЗУ")}</th>
-                  <th className="py-2 px-2 font-medium">{t("Priority", "Приоритет")}</th>
-                  <th className="py-2 px-2 font-medium">{t("Mask", "Маска")}</th>
-                  <th className="py-2 px-3 font-medium text-right">{t("Actions", "Действия")}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-800/70">
-                {filteredProcesses.map((proc) => (
-                  <tr key={proc.pid} className="hover:bg-zinc-900/60">
-                    <td className="py-2 px-3 font-mono text-zinc-100 max-w-[180px] truncate">
-                      <button
-                        type="button"
-                        onClick={() => setExeInput(proc.name)}
-                        className="hover:text-blue-300 text-left truncate"
-                        title={t(
-                          "Click to prefill Watchdog rule input",
-                          "Нажмите, чтобы подставить в правило Watchdog"
+          {/* Spacious Cards List */}
+          <div className="max-h-[470px] overflow-y-auto space-y-1.5 pr-1">
+            {installedGames === null ? (
+              <div className="py-10 text-center text-xs text-zinc-500">
+                {t("Scanning installed games & live processes...", "Сканирование игр и процессов...")}
+              </div>
+            ) : filteredApps.length === 0 ? (
+              <div className="py-10 text-center text-xs text-zinc-500 border border-dashed border-white/[0.08] rounded-lg">
+                {t(
+                  "No matching games or apps — try clearing filters or type a PID / .exe.",
+                  "Ничего не найдено — сбросьте фильтр или введите .exe / PID."
+                )}
+              </div>
+            ) : (
+              filteredApps.map((g, idx) => {
+                const lower = g.exe_name.toLowerCase();
+                const existingRule = ruleByExe.get(lower);
+                const liveMeta = runningMetaByExe.get(lower);
+                const isLive = g.is_running || Boolean(liveMeta);
+                const menuOpen = openMenuExe === g.exe_name;
+                const openUpward = filteredApps.length > 3 && idx >= filteredApps.length - 2;
+
+                return (
+                  <div
+                    key={`${g.launcher}-${g.exe_name}`}
+                    className="relative flex items-center justify-between gap-3 rounded-lg border border-white/[0.07] bg-[#0b0c10] hover:border-white/[0.15] px-3 py-2 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="h-8 w-8 rounded-lg bg-[#090A0D] border border-white/[0.08] flex items-center justify-center shrink-0 overflow-hidden">
+                        {g.icon_data_url ? (
+                          <img
+                            src={g.icon_data_url}
+                            alt={g.name}
+                            className="h-6 w-6 object-contain"
+                          />
+                        ) : g.launcher !== "App" ? (
+                          <Gamepad2 className="h-4 w-4 text-blue-400" />
+                        ) : (
+                          <AppWindow className="h-4 w-4 text-zinc-400" />
                         )}
-                      >
-                        {proc.name}
-                      </button>
-                    </td>
-                    <td className="py-2 px-2 font-mono text-zinc-400 tabular-nums">{proc.pid}</td>
-                    <td className="py-2 px-2 font-mono text-zinc-300 tabular-nums">
-                      {proc.memory_mb.toFixed(0)} {t("MB", "МБ")}
-                    </td>
-                    <td className="py-2 px-2 text-zinc-300">{proc.priority_label}</td>
-                    <td className="py-2 px-2 font-mono text-zinc-400">
-                      {proc.affinity_mask !== null
-                        ? `0x${proc.affinity_mask.toString(16).toUpperCase()}`
-                        : t("Protected", "Защищён")}
-                    </td>
-                    <td className="py-2 px-3 text-right whitespace-nowrap space-x-1">
+                      </div>
+
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {isLive && (
+                            <span
+                              className="h-2 w-2 rounded-full bg-emerald-400 shrink-0"
+                              title={t("Currently running", "Сейчас запущено")}
+                            />
+                          )}
+                          <span className="text-xs font-semibold text-zinc-100 truncate">
+                            {g.name}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-400 shrink-0">
+                            {g.launcher}
+                          </span>
+                          {g.auto_recognized && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-[10px] font-mono text-emerald-300 shrink-0">
+                              Auto
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-[10.5px] text-zinc-500 truncate mt-0.5">
+                          {g.exe_name}
+                          {liveMeta
+                            ? ` · PID ${liveMeta.pid} · ${liveMeta.memoryMb.toFixed(0)} ${t("MB", "МБ")}`
+                            : ""}
+                          {existingRule
+                            ? ` · ${formatPreset(existingRule.preset, isEn)}`
+                            : ""}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div
+                      className="relative shrink-0"
+                      onMouseDown={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
-                        onClick={() =>
-                          handleApplyNow(proc.pid, proc.name, { type: "pure_physical" })
-                        }
-                        className="inline-flex items-center gap-1 rounded border border-blue-500/35 bg-blue-500/10 px-2 py-0.5 text-[10.5px] text-blue-300 hover:bg-blue-500/20"
-                        title={t(
-                          "Physical P-Cores (no SMT) + High Priority",
-                          "Физические P-ядра (без SMT) + Высокий приоритет"
+                        onClick={() => setOpenMenuExe(menuOpen ? null : g.exe_name)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs border transition-colors ${
+                          existingRule
+                            ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20"
+                            : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
+                        }`}
+                      >
+                        {existingRule ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Plus className="h-3.5 w-3.5 text-blue-300" />
                         )}
-                      >
-                        <Play className="h-2.5 w-2.5" /> {t("Phys", "Физ")}
+                        <span>
+                          {existingRule ? t("Added", "Добавлено") : t("Add", "Добавить")}
+                        </span>
+                        <ChevronDown className="h-3.5 w-3.5 opacity-80" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleApplyNow(proc.pid, proc.name, { type: "golden_cores", top_n: 4 })
-                        }
-                        className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10.5px] text-amber-300 hover:bg-amber-500/20"
-                        title={t("Top-4 CPPC2 Golden Cores", "Топ-4 CPPC2 Золотых ядра")}
-                      >
-                        Gold
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleApplyNow(proc.pid, proc.name, { type: "background_offload" })
-                        }
-                        className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800/80 px-2 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-700"
-                        title={t(
-                          "Offload to E-Cores / tail threads",
-                          "Вынести на E-ядра / хвостовые потоки"
-                        )}
-                      >
-                        {t("Offload", "Фон")}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+
+                      {menuOpen && (
+                        <div
+                          className={`absolute right-0 z-40 w-56 rounded-lg border border-zinc-700 bg-[#15161d] p-1 shadow-xl shadow-black/80 text-left ${
+                            openUpward ? "bottom-9" : "top-9"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleAssignPresetForExe(
+                                g.exe_name,
+                                g.name,
+                                { type: "pure_physical" },
+                                true
+                              )
+                            }
+                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-blue-500/20 hover:text-white flex items-center justify-between"
+                          >
+                            <span>Pure Physical</span>
+                            <span className="text-[9.5px] font-mono text-zinc-400">High · No SMT</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleAssignPresetForExe(
+                                g.exe_name,
+                                g.name,
+                                { type: "golden_cores", top_n: 4 },
+                                true
+                              )
+                            }
+                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-amber-500/20 hover:text-amber-200 flex items-center justify-between"
+                          >
+                            <span>{t("Golden Cores (Top 4)", "Golden Cores (Топ-4)")}</span>
+                            <span className="text-[9.5px] font-mono text-amber-400/80">CPPC2</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleAssignPresetForExe(
+                                g.exe_name,
+                                g.name,
+                                { type: "background_offload" },
+                                false
+                              )
+                            }
+                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800 flex items-center justify-between"
+                          >
+                            <span>{t("Background Offload", "Разгрузка фона")}</span>
+                            <span className="text-[9.5px] font-mono text-zinc-400">E-Cores</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setExeInput(g.exe_name);
+                              setPresetType("custom");
+                              setOpenMenuExe(null);
+                            }}
+                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-zinc-800 border-t border-white/[0.06] mt-0.5 pt-1.5"
+                          >
+                            {t("Custom thread mask...", "Своя маска потоков...")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       </div>
