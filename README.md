@@ -4,17 +4,17 @@
 
 # ApexCore
 
-**Anti-cheat-safe user-mode system optimizer for Windows 10/11**  
-Up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention — in a tiny **2.89 MiB** installer.
+**Anti-cheat-safe user-mode gaming & FPS optimizer for Windows 10/11 (Zero Ring-0)**  
+Lower input lag, reduce micro-stutters, and boost 1% Low FPS — up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention, in a tiny **2.89 MiB** installer.
 
 [![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#core-architecture)
 [![Safety](https://img.shields.io/badge/Kernel%20Drivers-Zero%20Ring--0-10B981?style=flat-square)](#safety--rollback)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.89%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.89%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
-[English](README.md) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
+[Download](https://github.com/perlyer/apex-core/releases/latest) · [Install](#download--install) · [Benchmarks](#real-hardware-benchmarks) · [FAQ](#faq) · [Website](https://perlyer.github.io/apex-core/) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -25,6 +25,20 @@ Up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitte
 <div align="center">
   <img src=".github/readme/preview.png" alt="ApexCore Desktop Interface" width="100%" />
 </div>
+
+---
+
+## Download & Install
+
+Download the latest Windows 10/11 x64 release from [GitHub Releases](https://github.com/perlyer/apex-core/releases/latest):
+
+| Package | Size | Notes |
+| :--- | :--- | :--- |
+| **[`ApexCore_0.2.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `2.89 MiB` | **Recommended** — lightweight NSIS installer with desktop/tray integration |
+| **[`ApexCore_0.2.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `4.50 MiB` | Standard Windows Installer package |
+| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `11.21 MiB` | Standalone portable executable (no install required) |
+
+> **Windows SmartScreen:** Open-source binaries are not EV-signed. If SmartScreen prompts on first launch, click **More info → Run anyway**. Every release includes `SHA256SUMS.txt` and per-file `.sha256` checksums so you can verify file integrity before running.
 
 ---
 
@@ -81,6 +95,19 @@ ApexCore operates **100% in Windows user-mode**:
 - **Zero Ring-0 Drivers:** No custom `.sys` kernel drivers, no DLL injection, and no memory patching — safe for kernel anti-cheats (Vanguard, EAC, BattlEye, VAC).
 - **Dry-Run Mode:** Simulates every registry operation in the Audit Log without touching `HKLM`/`HKCU`.
 - **Safety Vault Auto-Backup & 1-Click Revert:** Before writing any Windows Registry key for the first time, ApexCore saves its exact original state to `%LOCALAPPDATA%\ApexCore\backups\baseline.json` plus timestamped JSON snapshots, enabling one-click full OS rollback at any time.
+
+---
+
+## FAQ
+
+- **Is ApexCore safe with Vanguard, Easy Anti-Cheat, BattlEye, and VAC?**  
+  Yes. ApexCore runs 100% in Windows user-mode with zero custom `.sys` kernel drivers, zero DLL injection, and zero game-memory patching. It only uses documented Win32/NTAPI scheduling, timer, power plan, and registry APIs.
+- **Can I undo every change ApexCore makes?**  
+  Yes. Active boosts restore process priority, CPU affinity, timer resolution, and power plan automatically on disable or exit. Before changing any registry key for the first time, Safety Vault snapshots the original value to `%LOCALAPPDATA%\ApexCore\backups\baseline.json` for 1-click full OS rollback. You can also test changes first in **Dry-Run Mode**.
+- **What is the difference between Desktop and Laptop profiles?**  
+  **Desktop** sets a `0.5 ms` NTAPI timer quantum and switches to High / Ultimate Performance power plan during Boost. **Laptop** uses a `1.0 ms` timer quantum to improve responsiveness while avoiding unnecessary battery drain.
+- **Why does Windows SmartScreen show a warning?**  
+  Open-source releases do not include a paid commercial EV code-signing certificate. Check the binary against `SHA256SUMS.txt` from [Releases](https://github.com/perlyer/apex-core/releases/latest), then click **More info → Run anyway**.
 
 ---
 

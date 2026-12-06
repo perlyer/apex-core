@@ -4,17 +4,17 @@
 
 # ApexCore
 
-**Безопасный user-mode оптимизатор производительности для Windows 10/11**  
-До **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой — в компактном установщике весом всего **2.89 МБ**.
+**Безопасный user-mode игровой оптимизатор и FPS-бустер для Windows 10/11 (Zero Ring-0)**  
+Снижает input lag и микрофризы, поднимает 1% Low FPS — до **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой в компактном установщике весом всего **2.89 МБ**.
 
 [![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#возможности-и-архитектура)
 [![Safety](https://img.shields.io/badge/Драйверы%20ядра-Zero%20Ring--0-10B981?style=flat-square)](#безопасность-и-откат)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.89%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.89%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
-[English](README.md) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
+[Скачать](https://github.com/perlyer/apex-core/releases/latest) · [Установка](#скачать-и-установить) · [Замеры](#реальные-замеры-на-железе-до--после) · [FAQ](#частые-вопросы) · [Сайт](https://perlyer.github.io/apex-core/) · [English](README.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -25,6 +25,20 @@
 <div align="center">
   <img src=".github/readme/preview-ru.png" alt="Интерфейс ApexCore" width="100%" />
 </div>
+
+---
+
+## Скачать и установить
+
+Скачайте готовую сборку для Windows 10/11 x64 со страницы [GitHub Releases](https://github.com/perlyer/apex-core/releases/latest):
+
+| Пакет | Размер | Примечание |
+| :--- | :--- | :--- |
+| **[`ApexCore_0.2.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `2.89 MiB` | **Рекомендуется** — компактный NSIS-установщик |
+| **[`ApexCore_0.2.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `4.50 MiB` | Стандартный пакет Windows Installer |
+| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `11.21 MiB` | Портативная версия без установки |
+
+> **Предупреждение Windows SmartScreen:** Open-source сборки не подписаны коммерческим EV-сертификатом. При первом запуске нажмите **Подробнее → Выполнить в любом случае**. Для проверки целостности в каждом релизе лежат `SHA256SUMS.txt` и отдельные `.sha256` файлы.
 
 ---
 
@@ -79,6 +93,19 @@ ApexCore работает **строго в user-mode Windows**:
 - **Zero Ring-0:** никаких самописных `.sys`-драйверов ядра, инъекций DLL или патчей памяти — полная совместимость с Vanguard, Easy Anti-Cheat, BattlEye и VAC.
 - **Режим Dry-Run:** симулирует все записи в реестр в аудит-логе без реальных изменений системы.
 - **Safety Vault и откат в 1 клик:** перед первой модификацией любого ключа реестра оригинальное значение сохраняется в `%LOCALAPPDATA%\ApexCore\backups\baseline.json` и JSON-снапшоты. Кнопка «Сбросить всё по умолчанию» возвращает все параметры в исходное состояние.
+
+---
+
+## Частые вопросы
+
+- **Безопасен ли ApexCore для античитов (Vanguard, EAC, BattlEye, VAC)?**  
+  Да. Приложение работает строго в user-mode Windows без собственных `.sys`-драйверов ядра, инъекций DLL и модификации памяти игр — используются только штатные Win32/NTAPI-интерфейсы планировщика, таймера, схемы питания и реестра.
+- **Можно ли полностью откатить все изменения?**  
+  Да. При выключении Boost или выходе из программы приоритеты процессов, привязка к ядрам, системный таймер и схема питания возвращаются в исходное состояние. Перед первым изменением любого ключа реестра Safety Vault сохраняет оригинал в `%LOCALAPPDATA%\ApexCore\backups\baseline.json` для отката в 1 клик. Также доступен безопасный режим **Dry-Run**.
+- **Чем отличаются профили ПК и Ноутбук?**  
+  Профиль **ПК** выставляет квант системного таймера `0.5 мс` и переводит питание в High / Ultimate Performance на время Boost. Профиль **Ноутбук** использует `1.0 мс` для плавности без лишнего разряда батареи.
+- **Почему срабатывает Windows SmartScreen?**  
+  У open-source сборок нет платной EV-подписи. Вы можете сверить хеш по `SHA256SUMS.txt` в [Releases](https://github.com/perlyer/apex-core/releases/latest) и нажать **Подробнее → Выполнить в любом случае**.
 
 ---
 
