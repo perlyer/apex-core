@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Frontend Dependencies
+        run: npm ci
+
+      - name: Build Tauri Bundle
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc
+
+      - name: Prepare Artifacts & SHA256 Checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe release-artifacts/ -ErrorAction SilentlyContinue
+          Copy-Item src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi release-artifacts/ -ErrorAction SilentlyContinue
+          $portable = "src-tauri/target/x86_64-pc-windows-msvc/release/ApexCore.exe"
+          if (Test-Path $portable) {
+            Copy-Item $portable "release-artifacts/ApexCore-portable-x64.exe"
+          }
+          $sums = @()
+          Get-ChildItem release-artifacts -File | Where-Object { $_.Extension -ne ".sha256" -and $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)" | Out-File -Encoding ascii "$($_.FullName).sha256"
+            $sums += "$hash  $($_.Name)"
+          }
+          $sums | Out-File -Encoding ascii "release-artifacts/SHA256SUMS.txt"
+          Get-ChildItem release-artifacts
+
+      - name: Create Draft Release with Installers & Checksums
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          draft: true
+          name: "ApexCore ${{ github.ref_name }}"
+          body: |
+            ## ApexCore ${{ github.ref_name }}
+
+            Anti-cheat-safe user-mode Windows 10/11 performance optimizer (`Zero Ring-0`).
+
+            ### Included Artifacts
+            - `ApexCore_*_x64-setup.exe` — NSIS Installer (recommended, ~2.7 MiB)
+            - `ApexCore_*_x64_en-US.msi` — Windows Installer package
+            - `ApexCore-portable-x64.exe` — Standalone portable executable
+            - `SHA256SUMS.txt` & `.sha256` — Integrity checksums
+
+            > **Note on Windows SmartScreen:** Open-source binaries are not EV-signed. Click **More info → Run anyway** if SmartScreen prompts on first launch.
+          files: release-artifacts/*

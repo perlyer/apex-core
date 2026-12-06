@@ -1,0 +1,1180 @@
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+    HWND,
+};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+};
+
+const MAX_IN_MEMORY_LOGS: usize = 500;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RegistryHive {
+    Hklm,
+    Hkcu,
+}
+
+impl RegistryHive {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Hklm => "HKLM",
+            Self::Hkcu => "HKCU",
+        }
+    }
+
+    pub fn root_hkey(&self) -> HKEY {
+        match self {
+            Self::Hklm => HKEY_LOCAL_MACHINE,
+            Self::Hkcu => HKEY_CURRENT_USER,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value")]
+pub enum RegistryValueData {
+    Dword(u32),
+    Binary(Vec<u8>),
+    String(String),
+}
+
+impl RegistryValueData {
+    pub fn display_summary(&self) -> String {
+        match self {
+            Self::Dword(v) => format!("REG_DWORD = {} (0x{:X})", v, v),
+            Self::Binary(bytes) => {
+                let hex: Vec<String> = bytes.iter().map(|b| format!("{:02X}", b)).collect();
+                format!("REG_BINARY [{}]", hex.join(" "))
+            }
+            Self::String(s) => format!("REG_SZ = \"{}\"", s),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryBackupEntry {
+    pub id: String,
+    pub hive: RegistryHive,
+    pub subkey: String,
+    pub value_name: String,
+    pub existed: bool,
+    pub original_value: Option<RegistryValueData>,
+    pub captured_at: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupSnapshot {
+    pub filename: String,
+    pub created_at: String,
+    pub description: String,
+    pub entries: Vec<RegistryBackupEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub module: String,
+    pub action: String,
+    pub api_or_path: String,
+    pub dry_run: bool,
+    pub success: bool,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyStatus {
+    pub is_elevated: bool,
+    pub dry_run: bool,
+    pub backups_dir: String,
+    pub snapshot_count: usize,
+    pub baseline_entry_count: usize,
+    pub total_logs: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertReport {
+    pub dry_run: bool,
+    pub processed_entries: usize,
+    pub restored_count: usize,
+    pub deleted_count: usize,
+    pub failed_count: usize,
+    pub messages: Vec<String>,
+}
+
+struct VaultInner {
+    dry_run: bool,
+    is_elevated: bool,
+    base_dir: PathBuf,
+    backups_dir: PathBuf,
+    baseline_path: PathBuf,
+    audit_log_path: PathBuf,
+    baseline: Vec<RegistryBackupEntry>,
+    logs: VecDeque<AuditLogEntry>,
+    next_log_seq: u64,
+}
+
+pub struct SafetyVault {
+    inner: Mutex<VaultInner>,
+}
+
+impl SafetyVault {
+    pub fn new() -> Self {
+        let base_dir = resolve_app_data_dir();
+        Self::with_base_dir(base_dir)
+    }
+
+    pub fn with_base_dir(base_dir: PathBuf) -> Self {
+        let backups_dir = base_dir.join("backups");
+        let _ = fs::create_dir_all(&backups_dir);
+
+        let baseline_path = backups_dir.join("baseline.json");
+        let audit_log_path = backups_dir.join("audit_log.jsonl");
+
+        let baseline: Vec<RegistryBackupEntry> = fs::read_to_string(&baseline_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+
+        let mut logs = VecDeque::with_capacity(MAX_IN_MEMORY_LOGS);
+        if let Ok(raw) = fs::read_to_string(&audit_log_path) {
+            for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                if let Ok(entry) = serde_json::from_str::<AuditLogEntry>(line) {
+                    if logs.len() >= MAX_IN_MEMORY_LOGS {
+                        logs.pop_front();
+                    }
+                    logs.push_back(entry);
+                }
+            }
+        }
+
+        let elevated = is_elevated();
+        let next_log_seq = (logs.len() as u64) + 1;
+
+        let vault = Self {
+            inner: Mutex::new(VaultInner {
+                dry_run: false,
+                is_elevated: elevated,
+                base_dir,
+                backups_dir,
+                baseline_path,
+                audit_log_path,
+                baseline,
+                logs,
+                next_log_seq,
+            }),
+        };
+
+        vault.record_log(
+            "safety",
+            "Session Initialized",
+            "OpenProcessToken + GetTokenInformation(TokenElevation)",
+            !elevated,
+            true,
+            format!(
+                "Admin elevation: {}. Dry-Run Mode defaults to {}.",
+                if elevated { "ACTIVE" } else { "STANDARD USER" },
+                if !elevated { "ON" } else { "OFF" }
+            ),
+        );
+
+        vault
+    }
+
+    pub fn base_dir(&self) -> PathBuf {
+        self.inner.lock().expect("vault mutex").base_dir.clone()
+    }
+
+    pub fn is_dry_run(&self) -> bool {
+        self.inner.lock().expect("vault mutex").dry_run
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.inner.lock().expect("vault mutex").is_elevated
+    }
+
+    pub fn set_dry_run(&self, enabled: bool) -> SafetyStatus {
+        {
+            let mut inner = self.inner.lock().expect("vault mutex");
+            inner.dry_run = enabled;
+        }
+        self.record_log(
+            "safety",
+            if enabled {
+                "Dry-Run Enabled"
+            } else {
+                "Dry-Run Disabled"
+            },
+            "SafetyVault::set_dry_run",
+            enabled,
+            true,
+            if enabled {
+                "All system mutations will be simulated and logged without touching Registry or processes."
+                    .to_string()
+            } else {
+                "Live mode active: writes will apply to Windows after capturing JSON backups."
+                    .to_string()
+            },
+        );
+        self.get_status()
+    }
+
+    pub fn get_status(&self) -> SafetyStatus {
+        let inner = self.inner.lock().expect("vault mutex");
+        let snapshot_count = count_snapshot_files(&inner.backups_dir);
+        SafetyStatus {
+            is_elevated: inner.is_elevated,
+            dry_run: inner.dry_run,
+            backups_dir: inner.backups_dir.to_string_lossy().to_string(),
+            snapshot_count,
+            baseline_entry_count: inner.baseline.len(),
+            total_logs: inner.logs.len(),
+        }
+    }
+
+    pub fn get_logs(&self) -> Vec<AuditLogEntry> {
+        let inner = self.inner.lock().expect("vault mutex");
+        inner.logs.iter().cloned().rev().collect()
+    }
+
+    pub fn clear_logs(&self) {
+        let mut inner = self.inner.lock().expect("vault mutex");
+        inner.logs.clear();
+        let _ = fs::write(&inner.audit_log_path, "");
+    }
+
+    pub fn record_log(
+        &self,
+        module: &str,
+        action: &str,
+        api_or_path: &str,
+        dry_run: bool,
+        success: bool,
+        details: String,
+    ) {
+        let mut inner = self.inner.lock().expect("vault mutex");
+        let seq = inner.next_log_seq;
+        inner.next_log_seq += 1;
+
+        let entry = AuditLogEntry {
+            id: format!("log-{}-{}", Local::now().format("%H%M%S"), seq),
+            timestamp: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            module: module.to_string(),
+            action: action.to_string(),
+            api_or_path: api_or_path.to_string(),
+            dry_run,
+            success,
+            details,
+        };
+
+        if inner.logs.len() >= MAX_IN_MEMORY_LOGS {
+            inner.logs.pop_front();
+        }
+        inner.logs.push_back(entry.clone());
+
+        if let Ok(line) = serde_json::to_string(&entry) {
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&inner.audit_log_path)
+            {
+                let _ = writeln!(file, "{}", line);
+            }
+        }
+    }
+
+    pub fn list_snapshots(&self) -> Vec<BackupSnapshot> {
+        let inner = self.inner.lock().expect("vault mutex");
+        let mut snapshots = Vec::new();
+        if let Ok(entries) = fs::read_dir(&inner.backups_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with("snapshot_") && name.ends_with(".json") {
+                        if let Ok(raw) = fs::read_to_string(&path) {
+                            if let Ok(snap) = serde_json::from_str::<BackupSnapshot>(&raw) {
+                                snapshots.push(snap);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        snapshots.sort_by(|a, b| b.filename.cmp(&a.filename));
+        snapshots
+    }
+
+    /// Captures the current Windows Registry state before any write.
+    /// Preserves the true original value in `baseline.json` if not yet recorded,
+    /// and writes a timestamped `snapshot_YYYYMMDD_HHMMSS.json`.
+    pub fn capture_registry_before_write(
+        &self,
+        hive: RegistryHive,
+        subkey: &str,
+        value_name: &str,
+        description: &str,
+    ) -> Result<RegistryBackupEntry, String> {
+        let current = read_registry_value_raw(hive, subkey, value_name)?;
+        let entry = RegistryBackupEntry {
+            id: format!(
+                "{}\\{}\\{}",
+                hive.as_str(),
+                subkey.to_ascii_lowercase(),
+                value_name.to_ascii_lowercase()
+            ),
+            hive,
+            subkey: subkey.to_string(),
+            value_name: value_name.to_string(),
+            existed: current.is_some(),
+            original_value: current,
+            captured_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            description: description.to_string(),
+        };
+
+        self.persist_backup_entry(entry.clone(), description)?;
+        Ok(entry)
+    }
+
+    pub fn persist_backup_entry(
+        &self,
+        entry: RegistryBackupEntry,
+        snapshot_description: &str,
+    ) -> Result<String, String> {
+        let mut inner = self.inner.lock().expect("vault mutex");
+        let _ = fs::create_dir_all(&inner.backups_dir);
+
+        if !inner.baseline.iter().any(|e| e.id == entry.id) {
+            inner.baseline.push(entry.clone());
+            let baseline_json = serde_json::to_string_pretty(&inner.baseline)
+                .map_err(|e| format!("Failed to serialize baseline: {e}"))?;
+            fs::write(&inner.baseline_path, baseline_json)
+                .map_err(|e| format!("Failed to write baseline.json: {e}"))?;
+        }
+
+        let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
+        let filename = format!("snapshot_{}.json", stamp);
+        let snap_path = inner.backups_dir.join(&filename);
+
+        let mut snapshot = if snap_path.exists() {
+            fs::read_to_string(&snap_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<BackupSnapshot>(&s).ok())
+                .unwrap_or_else(|| BackupSnapshot {
+                    filename: filename.clone(),
+                    created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    description: snapshot_description.to_string(),
+                    entries: Vec::new(),
+                })
+        } else {
+            BackupSnapshot {
+                filename: filename.clone(),
+                created_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                description: snapshot_description.to_string(),
+                entries: Vec::new(),
+            }
+        };
+
+        if !snapshot.entries.iter().any(|e| e.id == entry.id) {
+            snapshot.entries.push(entry);
+        }
+
+        let snap_json = serde_json::to_string_pretty(&snapshot)
+            .map_err(|e| format!("Failed to serialize snapshot: {e}"))?;
+        fs::write(&snap_path, snap_json)
+            .map_err(|e| format!("Failed to write snapshot file: {e}"))?;
+
+        Ok(filename)
+    }
+
+    /// Executes a guarded Registry write:
+    /// 1. In Dry-Run mode, logs the exact planned operation without modifying Windows.
+    /// 2. In Live mode, requires elevation, captures auto-backup first, then writes Registry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_registry_guarded(
+        &self,
+        module: &str,
+        action: &str,
+        hive: RegistryHive,
+        subkey: &str,
+        value_name: &str,
+        new_value: RegistryValueData,
+        description: &str,
+    ) -> Result<bool, String> {
+        let dry_run = self.is_dry_run();
+        let full_path = format!("{}\\{}\\{}", hive.as_str(), subkey, value_name);
+
+        if dry_run {
+            let current_preview = read_registry_value_raw(hive, subkey, value_name)
+                .ok()
+                .flatten()
+                .map(|v| v.display_summary())
+                .unwrap_or_else(|| "<not set>".to_string());
+            self.record_log(
+                module,
+                action,
+                &full_path,
+                true,
+                true,
+                format!(
+                    "[SIMULATED] Would backup current ({}) and set {}",
+                    current_preview,
+                    new_value.display_summary()
+                ),
+            );
+            return Ok(true);
+        }
+
+        if hive == RegistryHive::Hklm && !self.is_admin() {
+            let msg = "Administrator privileges required to modify HKLM registry keys. Enable Dry-Run Mode or Relaunch as Administrator.".to_string();
+            self.record_log(module, action, &full_path, false, false, msg.clone());
+            return Err(msg);
+        }
+
+        let backup = self.capture_registry_before_write(hive, subkey, value_name, description)?;
+        match write_registry_value_raw(hive, subkey, value_name, &new_value) {
+            Ok(()) => {
+                self.record_log(
+                    module,
+                    action,
+                    &full_path,
+                    false,
+                    true,
+                    format!(
+                        "Backed up ({}) and wrote {}",
+                        backup
+                            .original_value
+                            .map(|v| v.display_summary())
+                            .unwrap_or_else(|| "<not set>".to_string()),
+                        new_value.display_summary()
+                    ),
+                );
+                Ok(false)
+            }
+            Err(err) => {
+                self.record_log(module, action, &full_path, false, false, err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    pub fn delete_registry_guarded(
+        &self,
+        module: &str,
+        action: &str,
+        hive: RegistryHive,
+        subkey: &str,
+        value_name: &str,
+        description: &str,
+    ) -> Result<bool, String> {
+        let dry_run = self.is_dry_run();
+        let full_path = format!("{}\\{}\\{}", hive.as_str(), subkey, value_name);
+
+        if dry_run {
+            self.record_log(
+                module,
+                action,
+                &full_path,
+                true,
+                true,
+                "[SIMULATED] Would backup current value and delete registry value (restore default)."
+                    .to_string(),
+            );
+            return Ok(true);
+        }
+
+        if hive == RegistryHive::Hklm && !self.is_admin() {
+            let msg =
+                "Administrator privileges required to delete HKLM registry values.".to_string();
+            self.record_log(module, action, &full_path, false, false, msg.clone());
+            return Err(msg);
+        }
+
+        let _ = self.capture_registry_before_write(hive, subkey, value_name, description)?;
+        match delete_registry_value_raw(hive, subkey, value_name) {
+            Ok(()) => {
+                self.record_log(
+                    module,
+                    action,
+                    &full_path,
+                    false,
+                    true,
+                    "Backed up and deleted registry value to restore Windows default.".to_string(),
+                );
+                Ok(false)
+            }
+            Err(err) => {
+                self.record_log(module, action, &full_path, false, false, err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    pub fn revert_all_to_defaults(&self) -> Result<RevertReport, String> {
+        let (dry_run, is_elevated, entries) = {
+            let inner = self.inner.lock().expect("vault mutex");
+            (inner.dry_run, inner.is_elevated, inner.baseline.clone())
+        };
+
+        self.apply_restore_entries(
+            "Revert All to Windows Defaults",
+            &entries,
+            dry_run,
+            is_elevated,
+        )
+    }
+
+    pub fn restore_snapshot(&self, filename: &str) -> Result<RevertReport, String> {
+        let (dry_run, is_elevated, snap_path) = {
+            let inner = self.inner.lock().expect("vault mutex");
+            (
+                inner.dry_run,
+                inner.is_elevated,
+                inner.backups_dir.join(filename),
+            )
+        };
+
+        let raw = fs::read_to_string(&snap_path)
+            .map_err(|e| format!("Failed to read snapshot {}: {}", filename, e))?;
+        let snap: BackupSnapshot = serde_json::from_str(&raw)
+            .map_err(|e| format!("Failed to parse snapshot {}: {}", filename, e))?;
+
+        self.apply_restore_entries(
+            &format!("Restore Snapshot {}", filename),
+            &snap.entries,
+            dry_run,
+            is_elevated,
+        )
+    }
+
+    fn apply_restore_entries(
+        &self,
+        action_name: &str,
+        entries: &[RegistryBackupEntry],
+        dry_run: bool,
+        is_elevated: bool,
+    ) -> Result<RevertReport, String> {
+        let mut restored_count = 0usize;
+        let mut deleted_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut messages = Vec::new();
+
+        for entry in entries {
+            let full_path = format!(
+                "{}\\{}\\{}",
+                entry.hive.as_str(),
+                entry.subkey,
+                entry.value_name
+            );
+
+            if dry_run {
+                let msg = if entry.existed {
+                    let val_desc = entry
+                        .original_value
+                        .as_ref()
+                        .map(|v| v.display_summary())
+                        .unwrap_or_else(|| "original value".to_string());
+                    restored_count += 1;
+                    format!("[SIMULATED] Restore {} -> {}", full_path, val_desc)
+                } else {
+                    deleted_count += 1;
+                    format!(
+                        "[SIMULATED] Delete {} (did not exist originally)",
+                        full_path
+                    )
+                };
+                messages.push(msg);
+                continue;
+            }
+
+            if entry.hive == RegistryHive::Hklm && !is_elevated {
+                failed_count += 1;
+                messages.push(format!(
+                    "SKIPPED {} (Administrator rights required)",
+                    full_path
+                ));
+                continue;
+            }
+
+            if entry.existed {
+                if let Some(orig) = &entry.original_value {
+                    match write_registry_value_raw(
+                        entry.hive,
+                        &entry.subkey,
+                        &entry.value_name,
+                        orig,
+                    ) {
+                        Ok(()) => {
+                            restored_count += 1;
+                            messages.push(format!(
+                                "Restored {} -> {}",
+                                full_path,
+                                orig.display_summary()
+                            ));
+                        }
+                        Err(err) => {
+                            failed_count += 1;
+                            messages.push(format!("FAILED {}: {}", full_path, err));
+                        }
+                    }
+                }
+            } else {
+                match delete_registry_value_raw(entry.hive, &entry.subkey, &entry.value_name) {
+                    Ok(()) => {
+                        deleted_count += 1;
+                        messages.push(format!("Deleted {} (restored absence)", full_path));
+                    }
+                    Err(err) => {
+                        failed_count += 1;
+                        messages.push(format!("FAILED deleting {}: {}", full_path, err));
+                    }
+                }
+            }
+        }
+
+        let success = failed_count == 0;
+        self.record_log(
+            "safety",
+            action_name,
+            "RegSetValueExW / RegDeleteValueW",
+            dry_run,
+            success,
+            format!(
+                "Processed {} baseline entries (restored: {}, deleted: {}, failed: {})",
+                entries.len(),
+                restored_count,
+                deleted_count,
+                failed_count
+            ),
+        );
+
+        Ok(RevertReport {
+            dry_run,
+            processed_entries: entries.len(),
+            restored_count,
+            deleted_count,
+            failed_count,
+            messages,
+        })
+    }
+}
+
+impl Default for SafetyVault {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn resolve_app_data_dir() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(local_app_data).join("ApexCore")
+    } else {
+        std::env::temp_dir().join("ApexCore")
+    }
+}
+
+fn count_snapshot_files(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .ok()
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .map(|n| n.starts_with("snapshot_") && n.ends_with(".json"))
+                        .unwrap_or(false)
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+pub fn is_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+pub fn relaunch_as_admin() -> Result<(), String> {
+    let exe_path =
+        std::env::current_exe().map_err(|e| format!("Unable to resolve executable path: {e}"))?;
+    let exe_wide = to_wide_null(&exe_path.to_string_lossy());
+    unsafe {
+        let res = ShellExecuteW(
+            HWND::default(),
+            w!("runas"),
+            PCWSTR(exe_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if (res.0 as isize) <= 32 {
+            return Err(format!(
+                "UAC elevation request was cancelled or failed (ShellExecuteW code {}).",
+                res.0 as isize
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://github.com/perlyer/") {
+        return Err("Only official perlyer GitHub links are permitted.".to_string());
+    }
+    let url_wide = to_wide_null(url);
+    unsafe {
+        let res = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(url_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if (res.0 as isize) <= 32 {
+            return Err(format!(
+                "Failed to open URL in browser (ShellExecuteW code {}).",
+                res.0 as isize
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, w!("Local\\ApexCore_SingleInstance_v1")) else {
+            return Some(SingleInstanceGuard(HANDLE::default()));
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("ApexCore")) {
+                if !hwnd.is_invalid() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
+
+const AUTOSTART_RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const AUTOSTART_VALUE_NAME: &str = "ApexCore";
+
+pub fn get_autostart_enabled() -> bool {
+    match read_registry_value_raw(
+        RegistryHive::Hkcu,
+        AUTOSTART_RUN_SUBKEY,
+        AUTOSTART_VALUE_NAME,
+    ) {
+        Ok(Some(RegistryValueData::String(val))) => val.to_lowercase().contains("apexcore"),
+        _ => false,
+    }
+}
+
+impl SafetyVault {
+    pub fn set_autostart_enabled(&self, enabled: bool) -> Result<bool, String> {
+        let dry_run = self.is_dry_run();
+        if enabled {
+            let exe_path = std::env::current_exe()
+                .map_err(|e| format!("Unable to resolve executable path: {e}"))?;
+            let cmd = format!("\"{}\" --minimized", exe_path.to_string_lossy());
+            if dry_run {
+                self.record_log(
+                    "settings",
+                    "Enable Windows Autostart (Dry-Run)",
+                    "HKCU\\...\\Run\\ApexCore",
+                    true,
+                    true,
+                    cmd,
+                );
+                return Ok(true);
+            }
+            write_registry_value_raw(
+                RegistryHive::Hkcu,
+                AUTOSTART_RUN_SUBKEY,
+                AUTOSTART_VALUE_NAME,
+                &RegistryValueData::String(cmd.clone()),
+            )?;
+            self.record_log(
+                "settings",
+                "Enable Windows Autostart",
+                "HKCU\\...\\Run\\ApexCore",
+                false,
+                true,
+                cmd,
+            );
+            Ok(true)
+        } else {
+            if dry_run {
+                self.record_log(
+                    "settings",
+                    "Disable Windows Autostart (Dry-Run)",
+                    "HKCU\\...\\Run\\ApexCore",
+                    true,
+                    true,
+                    "Would remove HKCU Run entry".to_string(),
+                );
+                return Ok(false);
+            }
+            delete_registry_value_raw(
+                RegistryHive::Hkcu,
+                AUTOSTART_RUN_SUBKEY,
+                AUTOSTART_VALUE_NAME,
+            )?;
+            self.record_log(
+                "settings",
+                "Disable Windows Autostart",
+                "HKCU\\...\\Run\\ApexCore",
+                false,
+                true,
+                "Removed ApexCore from Windows startup".to_string(),
+            );
+            Ok(false)
+        }
+    }
+}
+
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn read_registry_value_raw(
+    hive: RegistryHive,
+    subkey: &str,
+    value_name: &str,
+) -> Result<Option<RegistryValueData>, String> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(
+            hive.root_hkey(),
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        );
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "RegOpenKeyExW failed for {}\\{}: WIN32_ERROR({})",
+                hive.as_str(),
+                subkey,
+                status.0
+            ));
+        }
+
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut size = 0u32;
+        let query_len = RegQueryValueExW(
+            hkey,
+            PCWSTR(value_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut size),
+        );
+
+        if query_len == ERROR_FILE_NOT_FOUND {
+            let _ = RegCloseKey(hkey);
+            return Ok(None);
+        }
+        if query_len != ERROR_SUCCESS {
+            let _ = RegCloseKey(hkey);
+            return Err(format!(
+                "RegQueryValueExW length failed for {}\\{}\\{}: WIN32_ERROR({})",
+                hive.as_str(),
+                subkey,
+                value_name,
+                query_len.0
+            ));
+        }
+
+        let mut buf = vec![0u8; size.max(1) as usize];
+        let query_data = RegQueryValueExW(
+            hkey,
+            PCWSTR(value_w.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(hkey);
+
+        if query_data != ERROR_SUCCESS {
+            return Err(format!(
+                "RegQueryValueExW data failed for {}\\{}\\{}: WIN32_ERROR({})",
+                hive.as_str(),
+                subkey,
+                value_name,
+                query_data.0
+            ));
+        }
+
+        buf.truncate(size as usize);
+
+        let parsed = match val_type {
+            REG_DWORD if buf.len() >= 4 => {
+                let v = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                RegistryValueData::Dword(v)
+            }
+            REG_QWORD if buf.len() >= 8 => RegistryValueData::Binary(buf),
+            REG_SZ => {
+                let u16s: Vec<u16> = buf
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .take_while(|&w| w != 0)
+                    .collect();
+                RegistryValueData::String(String::from_utf16_lossy(&u16s))
+            }
+            _ => RegistryValueData::Binary(buf),
+        };
+
+        Ok(Some(parsed))
+    }
+}
+
+pub fn write_registry_value_raw(
+    hive: RegistryHive,
+    subkey: &str,
+    value_name: &str,
+    data: &RegistryValueData,
+) -> Result<(), String> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let create_status = RegCreateKeyExW(
+            hive.root_hkey(),
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        );
+        if create_status != ERROR_SUCCESS {
+            return Err(format!(
+                "RegCreateKeyExW failed for {}\\{}: WIN32_ERROR({})",
+                hive.as_str(),
+                subkey,
+                create_status.0
+            ));
+        }
+
+        let (reg_type, bytes): (REG_VALUE_TYPE, Vec<u8>) = match data {
+            RegistryValueData::Dword(v) => (REG_DWORD, v.to_le_bytes().to_vec()),
+            RegistryValueData::Binary(b) => (REG_BINARY, b.clone()),
+            RegistryValueData::String(s) => {
+                let wide = to_wide_null(s);
+                let mut raw = Vec::with_capacity(wide.len() * 2);
+                for w in wide {
+                    raw.extend_from_slice(&w.to_le_bytes());
+                }
+                (REG_SZ, raw)
+            }
+        };
+
+        let set_status = RegSetValueExW(hkey, PCWSTR(value_w.as_ptr()), 0, reg_type, Some(&bytes));
+        let _ = RegCloseKey(hkey);
+
+        if set_status != ERROR_SUCCESS {
+            return Err(format!(
+                "RegSetValueExW failed for {}\\{}\\{}: WIN32_ERROR({})",
+                hive.as_str(),
+                subkey,
+                value_name,
+                set_status.0
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn delete_registry_value_raw(
+    hive: RegistryHive,
+    subkey: &str,
+    value_name: &str,
+) -> Result<(), String> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(
+            hive.root_hkey(),
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "RegOpenKeyExW failed for {}\\{}: WIN32_ERROR({})",
+                hive.as_str(),
+                subkey,
+                status.0
+            ));
+        }
+        let del_status = RegDeleteValueW(hkey, PCWSTR(value_w.as_ptr()));
+        let _ = RegCloseKey(hkey);
+        if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+            return Err(format!(
+                "RegDeleteValueW failed for {}\\{}\\{}: WIN32_ERROR({})",
+                hive.as_str(),
+                subkey,
+                value_name,
+                del_status.0
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_vault(name: &str) -> (SafetyVault, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "apexcore_test_{}_{}",
+            name,
+            Local::now().format("%Y%m%d%H%M%S%f")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let vault = SafetyVault::with_base_dir(dir.clone());
+        (vault, dir)
+    }
+
+    #[test]
+    fn baseline_preserves_first_original_entry() {
+        let (vault, dir) = temp_vault("baseline");
+
+        let first = RegistryBackupEntry {
+            id: "HKLM\\test\\key".into(),
+            hive: RegistryHive::Hklm,
+            subkey: "Test\\Key".into(),
+            value_name: "MSISupported".into(),
+            existed: true,
+            original_value: Some(RegistryValueData::Dword(0)),
+            captured_at: "2026-12-06 12:00:00".into(),
+            description: "Original".into(),
+        };
+        vault
+            .persist_backup_entry(first, "Initial change")
+            .expect("first persist");
+
+        // Second capture for same ID must NOT overwrite baseline's original value
+        let second = RegistryBackupEntry {
+            id: "HKLM\\test\\key".into(),
+            hive: RegistryHive::Hklm,
+            subkey: "Test\\Key".into(),
+            value_name: "MSISupported".into(),
+            existed: true,
+            original_value: Some(RegistryValueData::Dword(1)),
+            captured_at: "2026-12-06 12:05:00".into(),
+            description: "Modified".into(),
+        };
+        vault
+            .persist_backup_entry(second, "Second change")
+            .expect("second persist");
+
+        let status = vault.get_status();
+        assert_eq!(status.baseline_entry_count, 1);
+
+        let raw = fs::read_to_string(dir.join("backups").join("baseline.json")).unwrap();
+        let loaded: Vec<RegistryBackupEntry> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].original_value, Some(RegistryValueData::Dword(0)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dry_run_does_not_create_snapshot_or_mutate_registry() {
+        let (vault, dir) = temp_vault("dryrun");
+        vault.set_dry_run(true);
+
+        let simulated = vault
+            .write_registry_guarded(
+                "gpu",
+                "Enable MSI Mode",
+                RegistryHive::Hklm,
+                "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+                "NonExistentApexCoreTestValue",
+                RegistryValueData::Dword(1),
+                "Dry-run test",
+            )
+            .expect("dry run must succeed without admin");
+
+        assert!(simulated);
+        assert_eq!(vault.get_status().baseline_entry_count, 0);
+        assert!(vault
+            .get_logs()
+            .iter()
+            .any(|l| l.dry_run && l.action == "Enable MSI Mode"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

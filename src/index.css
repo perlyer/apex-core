@@ -1,0 +1,141 @@
+@import "tailwindcss";
+
+@theme {
+  --color-apex-bg: #090a0d;
+  --color-apex-surface: #101116;
+  --color-apex-elevated: #161820;
+  --color-apex-accent: #3b82f6;
+  --font-sans: "Montserrat Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Cascadia Code", "Consolas", monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #090a0d;
+  --surface: #101116;
+  --surface-elevated: #161820;
+  --line: rgba(255, 255, 255, 0.09);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --accent: #3b82f6;
+  --status-green: #10b981;
+  --status-amber: #f59e0b;
+  --status-red: #ef4444;
+  background-color: var(--bg);
+  color: #f4f4f6;
+  font-family: "Montserrat Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-weight: 500;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg);
+  font-family: "Montserrat Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-weight: 500;
+  line-height: 1.45;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+.apex-hero-title {
+  font-family: "Montserrat Variable", system-ui, sans-serif;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+
+.apex-card-title {
+  font-family: "Montserrat Variable", system-ui, sans-serif;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.apex-micro-badge {
+  font-family: "Montserrat Variable", system-ui, sans-serif;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.font-mono,
+.tabular-nums,
+code,
+pre {
+  font-family: "JetBrains Mono Variable", "Cascadia Code", "Consolas", monospace;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.apex-dot-grid {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.065) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+/* Clean minimal scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+/* Tactile Micro-Interactions & Focus Polish */
+button:not(:disabled) {
+  cursor: pointer;
+  transition:
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease,
+    box-shadow 180ms ease,
+    opacity 150ms ease;
+}
+
+button:not(:disabled):active {
+  transform: scale(0.975);
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid rgba(59, 130, 246, 0.55);
+  outline-offset: 2px;
+}
+
+.apex-card-hover {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease,
+    background-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.apex-card-hover:hover {
+  border-color: rgba(255, 255, 255, 0.16);
+  background-color: #13151c;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

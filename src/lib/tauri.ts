@@ -1,0 +1,114 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppSettings,
+  AuditLogEntry,
+  AutoPurgeConfig,
+  BackupSnapshot,
+  BoostStatusReport,
+  CpuTopology,
+  CpuUsageSnapshot,
+  GamingFeaturesStatus,
+  MemorySnapshot,
+  PciDeviceInfo,
+  PurgeMode,
+  PurgeResult,
+  RegistryActionOutcome,
+  RevertReport,
+  RunningProcessInfo,
+  SafetyStatus,
+  TimerResolutionInfo,
+  UpdateCheckResult,
+  WatchdogPreset,
+  WatchdogRule,
+  WatchdogStateSnapshot,
+} from "../types/apex";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function callBackend<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error(`Tauri runtime unavailable when invoking '${cmd}'`);
+  }
+  return invoke<T>(cmd, args);
+}
+
+export const api = {
+  // Window & Settings
+  showMainWindow: () => callBackend<void>("show_main_window"),
+  openGithubRepo: (url?: string) => callBackend<void>("open_github_repo", { url }),
+  getAutostart: () => callBackend<boolean>("get_autostart"),
+  setAutostart: (enabled: boolean) => callBackend<boolean>("set_autostart", { enabled }),
+  checkForUpdates: () => callBackend<UpdateCheckResult>("check_for_updates"),
+  getAppSettings: () => callBackend<AppSettings>("get_app_settings"),
+  updateAppSettings: (settings: AppSettings) =>
+    callBackend<AppSettings>("update_app_settings", { settings }),
+
+  // Safety Vault
+  getSafetyStatus: () => callBackend<SafetyStatus>("get_safety_status"),
+  setDryRun: (enabled: boolean) => callBackend<SafetyStatus>("set_dry_run", { enabled }),
+  requestElevation: () => callBackend<void>("request_elevation"),
+  getAuditLogs: () => callBackend<AuditLogEntry[]>("get_audit_logs"),
+  clearAuditLogs: () => callBackend<void>("clear_audit_logs"),
+  listBackupSnapshots: () => callBackend<BackupSnapshot[]>("list_backup_snapshots"),
+  revertAllToDefaults: () => callBackend<RevertReport>("revert_all_to_defaults"),
+  restoreBackupSnapshot: (filename: string) =>
+    callBackend<RevertReport>("restore_backup_snapshot", { filename }),
+
+  // CPU & Watchdog
+  getCpuTopology: () => callBackend<CpuTopology>("get_cpu_topology"),
+  refreshCpuTopology: () => callBackend<CpuTopology>("refresh_cpu_topology"),
+  getCpuUsage: () => callBackend<CpuUsageSnapshot>("get_cpu_usage"),
+  getWatchdogState: () => callBackend<WatchdogStateSnapshot>("get_watchdog_state"),
+  setWatchdogEnabled: (enabled: boolean) =>
+    callBackend<WatchdogStateSnapshot>("set_watchdog_enabled", { enabled }),
+  upsertWatchdogRule: (rule: WatchdogRule) =>
+    callBackend<WatchdogRule[]>("upsert_watchdog_rule", { rule }),
+  deleteWatchdogRule: (ruleId: string) =>
+    callBackend<WatchdogRule[]>("delete_watchdog_rule", { ruleId }),
+  listRunningProcesses: () => callBackend<RunningProcessInfo[]>("list_running_processes"),
+  applyProcessPreset: (pid: number, exeName: string, preset: WatchdogPreset) =>
+    callBackend<string>("apply_process_preset", { pid, exeName, preset }),
+
+  // GPU & Interrupts
+  scanPciDevices: () => callBackend<PciDeviceInfo[]>("scan_pci_devices"),
+  getGamingFeatures: () => callBackend<GamingFeaturesStatus>("get_gaming_features"),
+  setDeviceMsiMode: (deviceRegPath: string, enable: boolean) =>
+    callBackend<RegistryActionOutcome>("set_device_msi_mode", { deviceRegPath, enable }),
+  setDeviceInterruptAffinity: (
+    deviceRegPath: string,
+    logicalCores: number[],
+    resetDefault: boolean
+  ) =>
+    callBackend<RegistryActionOutcome>("set_device_interrupt_affinity", {
+      deviceRegPath,
+      logicalCores,
+      resetDefault,
+    }),
+  toggleHags: (enable: boolean) =>
+    callBackend<RegistryActionOutcome>("toggle_hags", { enable }),
+
+  // RAM & System Timer
+  getMemorySnapshot: () => callBackend<MemorySnapshot>("get_memory_snapshot"),
+  purgeMemory: (mode: PurgeMode) => callBackend<PurgeResult>("purge_memory", { mode }),
+  getAutoPurgeConfig: () => callBackend<AutoPurgeConfig>("get_auto_purge_config"),
+  setAutoPurgeConfig: (config: AutoPurgeConfig) =>
+    callBackend<AutoPurgeConfig>("set_auto_purge_config", { config }),
+  getTimerResolution: () => callBackend<TimerResolutionInfo>("get_timer_resolution"),
+  setTimerResolution: (desiredMs: number, enable: boolean, reason: string) =>
+    callBackend<TimerResolutionInfo>("set_timer_resolution", {
+      desiredMs,
+      enable,
+      reason,
+    }),
+  setAutoTimerForGames: (enabled: boolean) =>
+    callBackend<TimerResolutionInfo>("set_auto_timer_for_games", { enabled }),
+  toggleGlobalTimerRequests: (enable: boolean) =>
+    callBackend<RegistryActionOutcome>("toggle_global_timer_requests", { enable }),
+
+  // Gaming Mode
+  getGamingMode: () => callBackend<boolean>("get_gaming_mode"),
+  getBoostStatus: () => callBackend<BoostStatusReport>("get_boost_status"),
+  setGamingMode: (enabled: boolean) => callBackend<BoostStatusReport>("set_gaming_mode", { enabled }),
+};

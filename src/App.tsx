@@ -1,0 +1,541 @@
+import { useCallback, useEffect, useState } from "react";
+import { AnimatePresence, MotionConfig, motion } from "framer-motion";
+import { listen } from "@tauri-apps/api/event";
+import { AlertCircle } from "lucide-react";
+import { BootSplash } from "./components/BootSplash";
+import { Sidebar } from "./components/Sidebar";
+import { ToastContainer, type ToastMessage } from "./components/Toast";
+import { TopBar } from "./components/TopBar";
+import { APEX_EASE } from "./components/UiMotion";
+import { BackupsLogsPage } from "./pages/BackupsLogsPage";
+import { CpuCoresPage } from "./pages/CpuCoresPage";
+import { DashboardPage } from "./pages/DashboardPage";
+import { GpuInterruptsPage } from "./pages/GpuInterruptsPage";
+import { RamTimerPage } from "./pages/RamTimerPage";
+import { api, isTauriRuntime } from "./lib/tauri";
+import type {
+  AppSettings,
+  AuditLogEntry,
+  AutoPurgeConfig,
+  BackupSnapshot,
+  BoostStatusReport,
+  CpuTopology,
+  CpuUsageSnapshot,
+  GamingFeaturesStatus,
+  MemorySnapshot,
+  NavTab,
+  PciDeviceInfo,
+  PurgeMode,
+  PurgeResult,
+  RegistryActionOutcome,
+  RevertReport,
+  RunningProcessInfo,
+  SafetyStatus,
+  TimerResolutionInfo,
+  WatchdogPreset,
+  WatchdogRule,
+  WatchdogStateSnapshot,
+} from "./types/apex";
+
+const TAB_TITLES: Record<NavTab, string> = {
+  dashboard: "Главная",
+  cpu: "Ядра CPU и Watchdog",
+  gpu: "Видеокарта и IRQ",
+  memory: "RAM и Системный таймер",
+  backups: "Настройки и Откат",
+};
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
+  const [showSplash, setShowSplash] = useState(true);
+  const [safety, setSafety] = useState<SafetyStatus | null>(null);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [topology, setTopology] = useState<CpuTopology | null>(null);
+  const [cpuUsage, setCpuUsage] = useState<CpuUsageSnapshot | null>(null);
+  const [watchdog, setWatchdog] = useState<WatchdogStateSnapshot | null>(null);
+  const [processes, setProcesses] = useState<RunningProcessInfo[]>([]);
+  const [pciDevices, setPciDevices] = useState<PciDeviceInfo[]>([]);
+  const [gamingFeatures, setGamingFeatures] = useState<GamingFeaturesStatus | null>(null);
+  const [memory, setMemory] = useState<MemorySnapshot | null>(null);
+  const [memoryHistory, setMemoryHistory] = useState<MemorySnapshot[]>([]);
+  const [autoPurge, setAutoPurge] = useState<AutoPurgeConfig | null>(null);
+  const [timerInfo, setTimerInfo] = useState<TimerResolutionInfo | null>(null);
+  const [snapshots, setSnapshots] = useState<BackupSnapshot[]>([]);
+  const [logs, setLogs] = useState<AuditLogEntry[]>([]);
+  const [gamingMode, setGamingMode] = useState(false);
+  const [boostReport, setBoostReport] = useState<BoostStatusReport | null>(null);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const pushToast = useCallback(
+    (tone: ToastMessage["tone"], text: string) => {
+      if (settings?.silent_mode) return;
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 3800);
+    },
+    [settings?.silent_mode]
+  );
+
+  const refreshSafetyAndLogs = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const [s, snaps, audit] = await Promise.all([
+      api.getSafetyStatus(),
+      api.listBackupSnapshots(),
+      api.getAuditLogs(),
+    ]);
+    setSafety(s);
+    setSnapshots(snaps);
+    setLogs(audit);
+  }, []);
+
+  const loadCoreData = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    const [s, cfg, autoRun, topo, wd, procs, pci, gf, mem, apCfg, tmr, gm, br, snaps, audit] =
+      await Promise.all([
+        api.getSafetyStatus(),
+        api.getAppSettings(),
+        api.getAutostart(),
+        api.getCpuTopology(),
+        api.getWatchdogState(),
+        api.listRunningProcesses(),
+        api.scanPciDevices(),
+        api.getGamingFeatures(),
+        api.getMemorySnapshot(),
+        api.getAutoPurgeConfig(),
+        api.getTimerResolution(),
+        api.getGamingMode(),
+        api.getBoostStatus(),
+        api.listBackupSnapshots(),
+        api.getAuditLogs(),
+      ]);
+    setSafety(s);
+    setSettings(cfg);
+    setAutostartEnabled(autoRun);
+    setTopology(topo);
+    setWatchdog(wd);
+    setProcesses(procs);
+    setPciDevices(pci);
+    setGamingFeatures(gf);
+    setMemory(mem);
+    setMemoryHistory([mem]);
+    setAutoPurge(apCfg);
+    setTimerInfo(tmr);
+    setGamingMode(gm);
+    setBoostReport(br);
+    setSnapshots(snaps);
+    setLogs(audit);
+  }, []);
+
+  useEffect(() => {
+    if (isTauriRuntime()) {
+      void api.showMainWindow();
+    }
+    void loadCoreData();
+    const timerId = window.setTimeout(() => setShowSplash(false), 600);
+    return () => window.clearTimeout(timerId);
+  }, [loadCoreData]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlistenGaming: (() => void) | undefined;
+    let unlistenReport: (() => void) | undefined;
+
+    void listen<boolean>("gaming-mode-changed", (event) => {
+      setGamingMode(event.payload);
+      void api.getWatchdogState().then(setWatchdog);
+      void api.getTimerResolution().then(setTimerInfo);
+      void refreshSafetyAndLogs();
+    }).then((fn) => {
+      unlistenGaming = fn;
+    });
+
+    void listen<BoostStatusReport>("boost-status-changed", (event) => {
+      setBoostReport(event.payload);
+      setGamingMode(event.payload.active);
+    }).then((fn) => {
+      unlistenReport = fn;
+    });
+
+    return () => {
+      if (unlistenGaming) unlistenGaming();
+      if (unlistenReport) unlistenReport();
+    };
+  }, [refreshSafetyAndLogs]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const id = window.setInterval(async () => {
+      try {
+        const [sample, mem, tmr] = await Promise.all([
+          api.getCpuUsage(),
+          api.getMemorySnapshot(),
+          api.getTimerResolution(),
+        ]);
+        setCpuUsage(sample);
+        setMemory(mem);
+        setMemoryHistory((prev) => [...prev.slice(-59), mem]);
+        setTimerInfo(tmr);
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "backups") {
+      void refreshSafetyAndLogs();
+    }
+  }, [activeTab, refreshSafetyAndLogs]);
+
+  async function handleUpdateSettings(next: AppSettings) {
+    const saved = await api.updateAppSettings(next);
+    setSettings(saved);
+    await refreshSafetyAndLogs();
+  }
+
+  async function handleToggleAutoBoost() {
+    if (!settings) return;
+    const next = !settings.auto_boost_enabled;
+    await handleUpdateSettings({ ...settings, auto_boost_enabled: next });
+    pushToast("green", next ? "Автопилот включён" : "Автопилот выключен");
+  }
+
+  async function handleToggleSilentMode() {
+    if (!settings) return;
+    const next = !settings.silent_mode;
+    const saved = await api.updateAppSettings({ ...settings, silent_mode: next });
+    setSettings(saved);
+    await refreshSafetyAndLogs();
+  }
+
+  async function handleToggleAutostart(next: boolean) {
+    const applied = await api.setAutostart(next);
+    setAutostartEnabled(applied);
+    await refreshSafetyAndLogs();
+    pushToast(
+      safety?.dry_run ? "amber" : "green",
+      applied ? "Автозапуск с Windows включён (--minimized)" : "Автозапуск с Windows отключён"
+    );
+  }
+
+  async function handleOpenGithub(url?: string) {
+    await api.openGithubRepo(url);
+  }
+
+  async function handleToggleDryRun() {
+    if (!safety) return;
+    const updated = await api.setDryRun(!safety.dry_run);
+    setSafety(updated);
+    const [br, tmr] = await Promise.all([api.getBoostStatus(), api.getTimerResolution()]);
+    setBoostReport(br);
+    setTimerInfo(tmr);
+    await refreshSafetyAndLogs();
+    pushToast(
+      updated.dry_run ? "amber" : "green",
+      updated.dry_run ? "Режим Dry-Run включён" : "Режим Live включён — изменения применяются к ОС"
+    );
+  }
+
+  async function handleSwitchToLiveAndBoost() {
+    if (!safety) return;
+    const updated = await api.setDryRun(false);
+    setSafety(updated);
+    const report = await api.setGamingMode(true);
+    setGamingMode(report.active);
+    setBoostReport(report);
+    const [wd, tmr] = await Promise.all([api.getWatchdogState(), api.getTimerResolution()]);
+    setWatchdog(wd);
+    setTimerInfo(tmr);
+    await refreshSafetyAndLogs();
+    pushToast("green", report.summary);
+  }
+
+  async function handleRequestElevation() {
+    await api.requestElevation();
+  }
+
+  async function handleToggleWatchdog(enabled: boolean) {
+    const wd = await api.setWatchdogEnabled(enabled);
+    setWatchdog(wd);
+    await refreshSafetyAndLogs();
+  }
+
+  async function handleSaveRule(rule: WatchdogRule) {
+    await api.upsertWatchdogRule(rule);
+    setWatchdog(await api.getWatchdogState());
+    await refreshSafetyAndLogs();
+    pushToast("green", `Правило для ${rule.exe_name} сохранено`);
+  }
+
+  async function handleDeleteRule(ruleId: string) {
+    await api.deleteWatchdogRule(ruleId);
+    setWatchdog(await api.getWatchdogState());
+    await refreshSafetyAndLogs();
+  }
+
+  async function handleApplyPresetToPid(
+    pid: number,
+    exeName: string,
+    preset: WatchdogPreset
+  ): Promise<string> {
+    const res = await api.applyProcessPreset(pid, exeName, preset);
+    setProcesses(await api.listRunningProcesses());
+    await refreshSafetyAndLogs();
+    pushToast("green", `Применено к ${exeName}`);
+    return res;
+  }
+
+  async function refreshGpuData() {
+    const [pci, gf] = await Promise.all([api.scanPciDevices(), api.getGamingFeatures()]);
+    setPciDevices(pci);
+    setGamingFeatures(gf);
+    await refreshSafetyAndLogs();
+  }
+
+  async function handleSetMsiMode(
+    regPath: string,
+    enable: boolean
+  ): Promise<RegistryActionOutcome> {
+    const out = await api.setDeviceMsiMode(regPath, enable);
+    await refreshGpuData();
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleSetAffinity(
+    regPath: string,
+    logicalCores: number[],
+    resetDefault: boolean
+  ): Promise<RegistryActionOutcome> {
+    const out = await api.setDeviceInterruptAffinity(regPath, logicalCores, resetDefault);
+    await refreshGpuData();
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleToggleHags(enable: boolean): Promise<RegistryActionOutcome> {
+    const out = await api.toggleHags(enable);
+    await refreshGpuData();
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handlePurgeMemory(mode: PurgeMode): Promise<PurgeResult> {
+    const res = await api.purgeMemory(mode);
+    setMemory(await api.getMemorySnapshot());
+    await refreshSafetyAndLogs();
+    pushToast(res.dry_run ? "amber" : "green", res.message);
+    return res;
+  }
+
+  async function handleSaveAutoPurge(cfg: AutoPurgeConfig): Promise<AutoPurgeConfig> {
+    const saved = await api.setAutoPurgeConfig(cfg);
+    setAutoPurge(saved);
+    await refreshSafetyAndLogs();
+    return saved;
+  }
+
+  async function handleSetTimer(
+    desiredMs: number,
+    enable: boolean,
+    reason: string
+  ): Promise<TimerResolutionInfo> {
+    const info = await api.setTimerResolution(desiredMs, enable, reason);
+    setTimerInfo(info);
+    await refreshSafetyAndLogs();
+    return info;
+  }
+
+  async function handleToggleAutoTimerForGames(enabled: boolean): Promise<TimerResolutionInfo> {
+    const info = await api.setAutoTimerForGames(enabled);
+    setTimerInfo(info);
+    return info;
+  }
+
+  async function handleToggleGlobalTimer(enable: boolean): Promise<RegistryActionOutcome> {
+    const out = await api.toggleGlobalTimerRequests(enable);
+    setTimerInfo(await api.getTimerResolution());
+    await refreshSafetyAndLogs();
+    pushToast(out.dry_run ? "amber" : "green", out.message);
+    return out;
+  }
+
+  async function handleToggleGamingMode() {
+    const report = await api.setGamingMode(!gamingMode);
+    setGamingMode(report.active);
+    setBoostReport(report);
+    const [wd, tmr] = await Promise.all([api.getWatchdogState(), api.getTimerResolution()]);
+    setWatchdog(wd);
+    setTimerInfo(tmr);
+    await refreshSafetyAndLogs();
+    if (!report.active) {
+      pushToast("amber", report.summary);
+    } else if (report.dry_run) {
+      pushToast("amber", "Dry-Run: Boost только симулирован (переключите в Live)");
+    } else {
+      pushToast("green", report.summary);
+    }
+  }
+
+  async function handleRevertAll(): Promise<RevertReport> {
+    const rep = await api.revertAllToDefaults();
+    await loadCoreData();
+    pushToast(rep.dry_run ? "amber" : "green", `Откат завершён (${rep.processed_entries})`);
+    return rep;
+  }
+
+  async function handleRestoreSnapshot(filename: string): Promise<RevertReport> {
+    const rep = await api.restoreBackupSnapshot(filename);
+    await loadCoreData();
+    return rep;
+  }
+
+  async function handleClearLogs() {
+    await api.clearAuditLogs();
+    await refreshSafetyAndLogs();
+  }
+
+  const inTauri = isTauriRuntime();
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="h-screen w-screen bg-[#090A0D] text-zinc-100 flex overflow-hidden">
+        <AnimatePresence>
+          {showSplash && <BootSplash cpuName={topology?.brand_name} />}
+        </AnimatePresence>
+        <ToastContainer
+          toasts={toasts}
+          onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+        />
+
+        <Sidebar
+          activeTab={activeTab}
+          onSelect={setActiveTab}
+          gamingModeActive={gamingMode}
+          dryRun={safety?.dry_run ?? true}
+          onOpenGithub={() => void handleOpenGithub()}
+        />
+
+        <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+          <TopBar
+            title={TAB_TITLES[activeTab]}
+            safety={safety}
+            settings={settings}
+            gamingModeActive={gamingMode}
+            onToggleDryRun={handleToggleDryRun}
+            onRequestElevation={handleRequestElevation}
+            onToggleSilentMode={handleToggleSilentMode}
+            onToggleGamingMode={handleToggleGamingMode}
+          />
+
+          <main className="flex-1 overflow-y-auto p-5">
+            {!inTauri && (
+              <div className="mb-5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200 flex items-center gap-2.5">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>
+                  Предпросмотр в браузере — запустите через{" "}
+                  <code className="font-mono text-amber-100">npm run tauri dev</code> или{" "}
+                  <code className="font-mono text-amber-100">ApexCore.exe</code>.
+                </span>
+              </div>
+            )}
+
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.div
+                key={activeTab}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                transition={{ duration: 0.18, ease: APEX_EASE }}
+                className={activeTab === "dashboard" ? "h-full" : ""}
+              >
+                {activeTab === "dashboard" && (
+                  <DashboardPage
+                    topology={topology}
+                    cpuUsage={cpuUsage}
+                    pciDevices={pciDevices}
+                    memory={memory}
+                    timer={timerInfo}
+                    settings={settings}
+                    gamingModeActive={gamingMode}
+                    dryRun={safety?.dry_run ?? false}
+                    boostReport={boostReport}
+                    onToggleGamingMode={handleToggleGamingMode}
+                    onSwitchToLiveAndBoost={handleSwitchToLiveAndBoost}
+                    onRequestElevation={handleRequestElevation}
+                    onToggleAutoBoost={handleToggleAutoBoost}
+                    onToggleSilentMode={handleToggleSilentMode}
+                    onNavigate={setActiveTab}
+                  />
+                )}
+
+                {activeTab === "cpu" && (
+                  <CpuCoresPage
+                    topology={topology}
+                    usage={cpuUsage}
+                    watchdog={watchdog}
+                    processes={processes}
+                    onRefreshTopology={async () => setTopology(await api.refreshCpuTopology())}
+                    onRefreshProcesses={async () => setProcesses(await api.listRunningProcesses())}
+                    onToggleWatchdog={handleToggleWatchdog}
+                    onSaveRule={handleSaveRule}
+                    onDeleteRule={handleDeleteRule}
+                    onApplyPresetToPid={handleApplyPresetToPid}
+                  />
+                )}
+
+                {activeTab === "gpu" && (
+                  <GpuInterruptsPage
+                    devices={pciDevices}
+                    features={gamingFeatures}
+                    topology={topology}
+                    onRefresh={refreshGpuData}
+                    onSetMsiMode={handleSetMsiMode}
+                    onSetAffinity={handleSetAffinity}
+                    onToggleHags={handleToggleHags}
+                  />
+                )}
+
+                {activeTab === "memory" && (
+                  <RamTimerPage
+                    memory={memory}
+                    history={memoryHistory}
+                    autoPurge={autoPurge}
+                    timer={timerInfo}
+                    onPurge={handlePurgeMemory}
+                    onSaveAutoPurge={handleSaveAutoPurge}
+                    onSetTimer={handleSetTimer}
+                    onToggleAutoTimerForGames={handleToggleAutoTimerForGames}
+                    onToggleGlobalTimer={handleToggleGlobalTimer}
+                  />
+                )}
+
+                {activeTab === "backups" && (
+                  <BackupsLogsPage
+                    safety={safety}
+                    settings={settings}
+                    autostartEnabled={autostartEnabled}
+                    snapshots={snapshots}
+                    logs={logs}
+                    onRefresh={refreshSafetyAndLogs}
+                    onUpdateSettings={handleUpdateSettings}
+                    onToggleAutostart={handleToggleAutostart}
+                    onOpenGithub={handleOpenGithub}
+                    onCheckUpdates={() => api.checkForUpdates()}
+                    onRevertAll={handleRevertAll}
+                    onRestoreSnapshot={handleRestoreSnapshot}
+                    onClearLogs={handleClearLogs}
+                  />
+                )}
+              </motion.div>
+            </AnimatePresence>
+          </main>
+        </div>
+      </div>
+    </MotionConfig>
+  );
+}

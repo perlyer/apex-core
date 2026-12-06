@@ -1,0 +1,282 @@
+export type NavTab = "dashboard" | "cpu" | "gpu" | "memory" | "backups";
+
+export interface SafetyStatus {
+  is_elevated: boolean;
+  dry_run: boolean;
+  backups_dir: string;
+  snapshot_count: number;
+  baseline_entry_count: number;
+  total_logs: number;
+}
+
+export interface AppSettings {
+  auto_boost_enabled: boolean;
+  silent_mode: boolean;
+  minimize_to_tray: boolean;
+}
+
+export interface BoostStepResult {
+  key: string;
+  label: string;
+  applied: boolean;
+  simulated: boolean;
+  needs_admin: boolean;
+  detail: string;
+}
+
+export interface BoostStatusReport {
+  active: boolean;
+  dry_run: boolean;
+  is_elevated: boolean;
+  applied_count: number;
+  total_count: number;
+  summary: string;
+  steps: BoostStepResult[];
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string;
+  message: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  module: string;
+  action: string;
+  api_or_path: string;
+  dry_run: boolean;
+  success: boolean;
+  details: string;
+}
+
+export type RegistryValueData =
+  | { kind: "Dword"; value: number }
+  | { kind: "Binary"; value: number[] }
+  | { kind: "String"; value: string };
+
+export interface RegistryBackupEntry {
+  id: string;
+  hive: "HKLM" | "HKCU";
+  subkey: string;
+  value_name: string;
+  existed: boolean;
+  original_value: RegistryValueData | null;
+  captured_at: string;
+  description: string;
+}
+
+export interface BackupSnapshot {
+  filename: string;
+  created_at: string;
+  description: string;
+  entries: RegistryBackupEntry[];
+}
+
+export interface RevertReport {
+  dry_run: boolean;
+  processed_entries: number;
+  restored_count: number;
+  deleted_count: number;
+  failed_count: number;
+  messages: string[];
+}
+
+export type CoreKind = "p_core" | "e_core";
+
+export interface LogicalThreadInfo {
+  cpu_set_id: number;
+  group: number;
+  logical_index: number;
+  core_index: number;
+  is_smt: boolean;
+  efficiency_class: number;
+  scheduling_class: number;
+  last_level_cache_index: number;
+  numa_node_index: number;
+  parked: boolean;
+  real_time: boolean;
+}
+
+export interface PhysicalCoreInfo {
+  core_index: number;
+  core_kind: CoreKind;
+  efficiency_class: number;
+  scheduling_class: number;
+  cppc_rank: number;
+  is_golden: boolean;
+  golden_rank: number | null;
+  ccd_index: number;
+  numa_node_index: number;
+  l1_cache_kb: number;
+  l2_cache_kb: number;
+  l3_cache_kb: number;
+  threads: LogicalThreadInfo[];
+}
+
+export interface CcdDomain {
+  id: number;
+  l3_cache_kb: number;
+  core_indices: number[];
+}
+
+export interface CpuTopology {
+  brand_name: string;
+  base_mhz: number;
+  physical_cores_count: number;
+  logical_threads_count: number;
+  p_core_count: number;
+  e_core_count: number;
+  is_hybrid: boolean;
+  cppc_detected: boolean;
+  smt_enabled: boolean;
+  ccd_domains: CcdDomain[];
+  cores: PhysicalCoreInfo[];
+}
+
+export interface LogicalLoadSample {
+  logical_index: number;
+  usage_pct: number;
+  dpc_pct: number;
+}
+
+export interface CpuUsageSnapshot {
+  total_usage_pct: number;
+  avg_dpc_pct: number;
+  per_thread: LogicalLoadSample[];
+}
+
+export type ProcessPriority =
+  | "idle"
+  | "below_normal"
+  | "normal"
+  | "above_normal"
+  | "high";
+
+export type WatchdogPreset =
+  | { type: "pure_physical" }
+  | { type: "golden_cores"; top_n: number }
+  | { type: "background_offload" }
+  | { type: "custom"; logical_indices: number[]; priority: ProcessPriority };
+
+export interface WatchdogRule {
+  id: string;
+  exe_name: string;
+  preset: WatchdogPreset;
+  enabled: boolean;
+  trigger_gaming_timer: boolean;
+  last_applied: string | null;
+  last_pid: number | null;
+}
+
+export interface RunningProcessInfo {
+  pid: number;
+  name: string;
+  thread_count: number;
+  memory_mb: number;
+  priority_label: string;
+  affinity_mask: number | null;
+  matched_rule_id: string | null;
+}
+
+export interface WatchdogStateSnapshot {
+  watchdog_enabled: boolean;
+  active_gaming_rule_match: string | null;
+  rules: WatchdogRule[];
+}
+
+export type PciDeviceCategory =
+  | "gpu"
+  | "storage"
+  | "audio"
+  | "network"
+  | "usb"
+  | "other";
+
+export interface PciDeviceInfo {
+  pnp_instance_id: string;
+  registry_path: string;
+  name: string;
+  vendor: string;
+  vendor_id: string;
+  device_id: string;
+  service: string;
+  location: string;
+  category: PciDeviceCategory;
+  is_discrete_gpu: boolean;
+  msi_supported: boolean | null;
+  message_limit: number | null;
+  device_policy: number | null;
+  assignment_mask: number | null;
+  active_target_mask: number | null;
+  device_priority: number | null;
+  resizable_bar_enabled: boolean | null;
+  largest_bar_mb: number | null;
+}
+
+export interface GamingFeaturesStatus {
+  hags_enabled: boolean | null;
+  hags_raw: number | null;
+  game_mode_enabled: boolean | null;
+  windowed_optimizations_enabled: boolean;
+  windowed_optimizations_note: string;
+  resizable_bar_enabled: boolean | null;
+  resizable_bar_gpu: string | null;
+  resizable_bar_mb: number | null;
+}
+
+export interface RegistryActionOutcome {
+  dry_run: boolean;
+  reboot_required: boolean;
+  message: string;
+}
+
+export type PurgeMode = "standby_list" | "low_priority_standby" | "working_sets";
+
+export interface MemorySnapshot {
+  total_mb: number;
+  in_use_mb: number;
+  available_mb: number;
+  standby_core_mb: number;
+  standby_normal_mb: number;
+  standby_reserve_mb: number;
+  standby_total_mb: number;
+  modified_mb: number;
+  free_mb: number;
+  memory_load_pct: number;
+  pagefile_total_mb: number;
+  pagefile_used_mb: number;
+  timestamp: string;
+}
+
+export interface PurgeResult {
+  dry_run: boolean;
+  mode: PurgeMode;
+  standby_before_mb: number;
+  standby_after_mb: number;
+  free_before_mb: number;
+  free_after_mb: number;
+  reclaimed_mb: number;
+  message: string;
+}
+
+export interface AutoPurgeConfig {
+  enabled: boolean;
+  standby_threshold_mb: number;
+  free_threshold_mb: number;
+  cooldown_secs: number;
+}
+
+export interface TimerResolutionInfo {
+  min_ms: number;
+  max_ms: number;
+  current_ms: number;
+  requested_ms: number | null;
+  active_by_apexcore: boolean;
+  active_reason: string;
+  auto_during_watched_games: boolean;
+  global_timer_requests_enabled: boolean | null;
+}

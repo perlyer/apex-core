@@ -1,0 +1,621 @@
+import { useMemo, useState } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  HardDrive,
+  Monitor,
+  Network,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  Usb,
+  Volume2,
+} from "lucide-react";
+import { TechInfoTooltip } from "../components/TechInfoTooltip";
+import { APEX_EASE, APEX_SPRING, AnimatedBanner, AnimatedModal } from "../components/UiMotion";
+import type {
+  CpuTopology,
+  GamingFeaturesStatus,
+  PciDeviceCategory,
+  PciDeviceInfo,
+  RegistryActionOutcome,
+} from "../types/apex";
+
+interface GpuInterruptsPageProps {
+  devices: PciDeviceInfo[];
+  features: GamingFeaturesStatus | null;
+  topology: CpuTopology | null;
+  onRefresh: () => void;
+  onSetMsiMode: (regPath: string, enable: boolean) => Promise<RegistryActionOutcome>;
+  onSetAffinity: (
+    regPath: string,
+    logicalCores: number[],
+    resetDefault: boolean
+  ) => Promise<RegistryActionOutcome>;
+  onToggleHags: (enable: boolean) => Promise<RegistryActionOutcome>;
+}
+
+const CATEGORY_TABS: Array<{ id: "all" | PciDeviceCategory; label: string }> = [
+  { id: "all", label: "Все устройства" },
+  { id: "gpu", label: "Видеокарты" },
+  { id: "storage", label: "Накопители / NVMe" },
+  { id: "audio", label: "Аудио" },
+  { id: "network", label: "Сеть" },
+  { id: "usb", label: "USB xHCI" },
+];
+
+function decodeMaskCores(mask: number | null): number[] {
+  if (mask === null || mask === 0) return [];
+  const cores: number[] = [];
+  for (let i = 0; i < 64; i++) {
+    if ((BigInt(mask) & (1n << BigInt(i))) !== 0n) {
+      cores.push(i);
+    }
+  }
+  return cores;
+}
+
+function CategoryIcon({ cat }: { cat: PciDeviceCategory }) {
+  switch (cat) {
+    case "gpu":
+      return <Monitor className="h-4 w-4 text-blue-400" />;
+    case "storage":
+      return <HardDrive className="h-4 w-4 text-emerald-400" />;
+    case "audio":
+      return <Volume2 className="h-4 w-4 text-amber-400" />;
+    case "network":
+      return <Network className="h-4 w-4 text-indigo-400" />;
+    case "usb":
+      return <Usb className="h-4 w-4 text-zinc-400" />;
+    default:
+      return <Cpu className="h-4 w-4 text-zinc-500" />;
+  }
+}
+
+export function GpuInterruptsPage({
+  devices,
+  features,
+  topology,
+  onRefresh,
+  onSetMsiMode,
+  onSetAffinity,
+  onToggleHags,
+}: GpuInterruptsPageProps) {
+  const [filterCat, setFilterCat] = useState<"all" | PciDeviceCategory>("all");
+  const [editingDevice, setEditingDevice] = useState<PciDeviceInfo | null>(null);
+  const [selectedCores, setSelectedCores] = useState<number[]>([]);
+  const [banner, setBanner] = useState<RegistryActionOutcome | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [rescanSpin, setRescanSpin] = useState(0);
+
+  const filteredDevices = useMemo(() => {
+    if (filterCat === "all") return devices;
+    return devices.filter((d) => d.category === filterCat);
+  }, [devices, filterCat]);
+
+  const recommendedFreePCore = useMemo(() => {
+    if (!topology || topology.cores.length === 0) return 2;
+    const candidate =
+      topology.cores.find((c) => c.core_index !== 0 && c.cppc_rank >= 3 && c.core_kind === "p_core") ??
+      topology.cores.find((c) => c.core_index !== 0) ??
+      topology.cores[0];
+    return candidate.threads[0]?.logical_index ?? 2;
+  }, [topology]);
+
+  function openAffinityEditor(dev: PciDeviceInfo) {
+    setEditingDevice(dev);
+    const current = decodeMaskCores(dev.assignment_mask);
+    setSelectedCores(current.length > 0 ? current : [recommendedFreePCore]);
+  }
+
+  function toggleCoreSelection(logicalIndex: number) {
+    setSelectedCores((prev) =>
+      prev.includes(logicalIndex)
+        ? prev.filter((c) => c !== logicalIndex)
+        : [...prev, logicalIndex].sort((a, b) => a - b)
+    );
+  }
+
+  async function handleMsiToggle(dev: PciDeviceInfo) {
+    setErrorMsg(null);
+    try {
+      const next = !(dev.msi_supported ?? false);
+      const outcome = await onSetMsiMode(dev.registry_path, next);
+      setBanner(outcome);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleApplyAffinity(resetDefault: boolean) {
+    if (!editingDevice) return;
+    setErrorMsg(null);
+    try {
+      const outcome = await onSetAffinity(
+        editingDevice.registry_path,
+        selectedCores,
+        resetDefault
+      );
+      setBanner(outcome);
+      setEditingDevice(null);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleToggleHags() {
+    if (!features) return;
+    setErrorMsg(null);
+    try {
+      const outcome = await onToggleHags(!(features.hags_enabled ?? false));
+      setBanner(outcome);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Gaming Features Strip */}
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-zinc-400">HAGS (Планирование GPU)</span>
+            <TechInfoTooltip
+              spec={{
+                title: "Hardware-Accelerated GPU Scheduling",
+                mechanism:
+                  "Переносит планирование команд GPU с планировщика CPU на выделенный аппаратный контроллер видеокарты.",
+                apiOrKey:
+                  "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\HwSchMode (2 = ВКЛ, 1 = ВЫКЛ)",
+                safetyNote: "Стандартная политика драйвера Windows; сохраняется в Safety Vault перед записью.",
+              }}
+            />
+          </div>
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <span
+              className={`text-sm font-semibold ${
+                features?.hags_enabled ? "text-emerald-400" : "text-zinc-300"
+              }`}
+            >
+              {features?.hags_enabled === null
+                ? "Не задано"
+                : features?.hags_enabled
+                  ? "Включён (HwSchMode=2)"
+                  : "Выключен (HwSchMode=1)"}
+            </span>
+            <button
+              type="button"
+              onClick={handleToggleHags}
+              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-blue-500/50"
+            >
+              Перекл.
+            </button>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-zinc-400">Resizable BAR (Above 4G)</span>
+            <TechInfoTooltip
+              spec={{
+                title: "Определение PCIe Resizable BAR",
+                mechanism:
+                  "Проверяет выделенные окна памяти PCIe BAR через Windows Configuration Manager (CfgMgr32). Окно > 256 МБ подтверждает активный ReBAR.",
+                apiOrKey:
+                  "cfgmgr32.dll!CM_Locate_DevNodeW + CM_Get_First_Log_Conf + ResType_MemLarge",
+                safetyNote: "Чтение ресурсов шины PCIe; при отключении включается в BIOS.",
+              }}
+            />
+          </div>
+          <div className="mt-2">
+            <div
+              className={`text-sm font-semibold flex items-center gap-1.5 ${
+                features?.resizable_bar_enabled ? "text-emerald-400" : "text-amber-300"
+              }`}
+            >
+              <CheckCircle2 className="h-4 w-4" />
+              <span>
+                {features?.resizable_bar_enabled
+                  ? `Активен (${features.resizable_bar_mb ?? 0} МБ BAR)`
+                  : "Стандарт 256 МБ / Выкл"}
+              </span>
+            </div>
+            <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+              {features?.resizable_bar_gpu ?? "Основная видеокарта"}
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-zinc-400">Игровой режим Windows</span>
+            <TechInfoTooltip
+              spec={{
+                title: "Windows Game Mode",
+                mechanism:
+                  "Повышает приоритет потоков активной игры и подавляет фоновые задачи Windows Update во время сессии.",
+                apiOrKey: "HKCU\\Software\\Microsoft\\GameBar\\AutoGameModeEnabled",
+                safetyNote: "Чтение политики GameBar текущего пользователя.",
+              }}
+            />
+          </div>
+          <div className="mt-2">
+            <span
+              className={`text-sm font-semibold ${
+                features?.game_mode_enabled ? "text-emerald-400" : "text-zinc-400"
+              }`}
+            >
+              {features?.game_mode_enabled ? "Включён" : "Выключен"}
+            </span>
+            <div className="text-[11px] text-zinc-500 mt-0.5">Приоритет активного окна ОС</div>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-zinc-400">Оптимизация в окне</span>
+            <TechInfoTooltip
+              spec={{
+                title: "DXGI Flip Model (Оптимизация игр в окне)",
+                mechanism:
+                  "Переводит legacy BitBlt в режим DirectFlip / Independent Flip, убирая лишнюю задержку композитора DWM в окне без рамки.",
+                apiOrKey:
+                  "HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences\\DirectXUserGlobalSettings",
+                safetyNote: "Чтение глобальных параметров DirectX.",
+              }}
+            />
+          </div>
+          <div className="mt-2">
+            <span
+              className={`text-sm font-semibold ${
+                features?.windowed_optimizations_enabled ? "text-emerald-400" : "text-amber-300"
+              }`}
+            >
+              {features?.windowed_optimizations_enabled ? "Flip Model активен" : "Отключено"}
+            </span>
+            <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+              {features?.windowed_optimizations_note ?? ""}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Feedback / Reboot Banners */}
+      <AnimatedBanner
+        show={Boolean(banner)}
+        tone={banner?.dry_run ? "amber" : "emerald"}
+        className="flex items-center justify-between"
+      >
+        <span className="font-mono">{banner?.message}</span>
+        <button type="button" onClick={() => setBanner(null)} className="text-[11px] underline">
+          Скрыть
+        </button>
+      </AnimatedBanner>
+
+      <AnimatedBanner show={Boolean(errorMsg)} tone="red" className="flex items-center justify-between">
+        <span>{errorMsg}</span>
+        <button type="button" onClick={() => setErrorMsg(null)} className="text-[11px] underline">
+          Скрыть
+        </button>
+      </AnimatedBanner>
+
+      {/* Filter & Refresh Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {CATEGORY_TABS.map((tab) => {
+            const active = filterCat === tab.id;
+            return (
+              <motion.button
+                key={tab.id}
+                type="button"
+                whileTap={{ scale: 0.96 }}
+                onClick={() => setFilterCat(tab.id)}
+                className={`relative px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                  active
+                    ? "border-blue-500/50 text-blue-200"
+                    : "border-white/[0.08] bg-[#101116] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {active && (
+                  <motion.span
+                    layoutId="gpu-cat-pill"
+                    transition={APEX_SPRING}
+                    className="absolute inset-0 rounded-lg bg-blue-500/15"
+                  />
+                )}
+                <span className="relative z-10">{tab.label}</span>
+              </motion.button>
+            );
+          })}
+        </div>
+
+        <motion.button
+          type="button"
+          whileHover={{ y: -1 }}
+          whileTap={{ scale: 0.95 }}
+          onClick={() => {
+            setRescanSpin((n) => n + 1);
+            onRefresh();
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#101116] px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600"
+        >
+          <motion.span
+            key={rescanSpin}
+            initial={{ rotate: 0 }}
+            animate={{ rotate: rescanSpin > 0 ? 360 : 0 }}
+            transition={{ duration: 0.45, ease: APEX_EASE }}
+            className="inline-flex"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </motion.span>
+          <span>Сканировать шину PCIe</span>
+        </motion.button>
+      </div>
+
+      {/* PCIe Devices Grid */}
+      <div className="space-y-3">
+        {filteredDevices.map((dev, index) => {
+          const overrideCores = decodeMaskCores(dev.assignment_mask);
+          const temporalCores = decodeMaskCores(dev.active_target_mask);
+          const core0Warning =
+            (dev.device_policy === 4 && overrideCores.includes(0)) ||
+            (dev.device_policy !== 4 &&
+              temporalCores.length > 0 &&
+              temporalCores.every((c) => c === 0));
+
+          return (
+            <motion.div
+              key={dev.pnp_instance_id}
+              layout
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.2, delay: Math.min(index * 0.025, 0.15), ease: APEX_EASE }}
+              className={`rounded-xl border p-4 bg-[#101116] apex-card-hover ${
+                dev.is_discrete_gpu ? "border-blue-500/35" : "border-white/[0.08]"
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <CategoryIcon cat={dev.category} />
+                    <span className="text-sm font-semibold text-zinc-100">{dev.name}</span>
+                    {dev.is_discrete_gpu && (
+                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-blue-500/15 text-blue-300 border border-blue-500/30">
+                        Дискретный GPU
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400">
+                      VEN_{dev.vendor_id} · DEV_{dev.device_id} · {dev.service || "pci"}
+                    </span>
+                  </div>
+                  <div className="text-[11px] font-mono text-zinc-500 truncate">
+                    {dev.pnp_instance_id} {dev.location ? `· ${dev.location}` : ""}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2.5 shrink-0">
+                  {/* MSI Mode toggle */}
+                  <div className="flex items-center gap-2 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-1.5">
+                    <span className="text-xs text-zinc-300">MSI Mode</span>
+                    <button
+                      type="button"
+                      onClick={() => handleMsiToggle(dev)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold border transition ${
+                        dev.msi_supported
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                          : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                      }`}
+                    >
+                      {dev.msi_supported ? "ВКЛ" : dev.msi_supported === false ? "ВЫКЛ" : "НЕ ЗАДАНО"}
+                    </button>
+                    <TechInfoTooltip
+                      spec={{
+                        title: "MSI Mode (Message Signaled Interrupts)",
+                        mechanism:
+                          "Переключает устройство PCIe со старых разделяемых прерываний IRQ на выделенные Message Signaled Interrupts, снижая DPC-задержку.",
+                        apiOrKey: `HKLM\\${dev.registry_path}\\Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties\\MSISupported`,
+                        safetyNote: "Бэкап в Safety Vault до записи. Требуется перезагрузка.",
+                      }}
+                    />
+                  </div>
+
+                  {/* Interrupt Affinity Button */}
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => openAffinityEditor(dev)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/35 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/20"
+                    >
+                      <Cpu className="h-3.5 w-3.5" />
+                      <span>
+                        {dev.device_policy === 4 && overrideCores.length > 0
+                          ? `IRQ: CPU ${overrideCores.join(",")}`
+                          : "Настроить IRQ"}
+                      </span>
+                    </button>
+                    <TechInfoTooltip
+                      spec={{
+                        title: "Привязка прерываний (Interrupt Affinity)",
+                        mechanism:
+                          "Направляет DPC/ISR-прерывания устройства с CPU 0 на выбранные физические P-ядра через DevicePolicy=4 (IrqPolicySpecifiedProcessors).",
+                        apiOrKey: `HKLM\\${dev.registry_path}\\Device Parameters\\Interrupt Management\\Affinity Policy`,
+                        safetyNote: "Автобэкап до записи. Применяется после перезагрузки.",
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Current Temporal Routing Info */}
+              <div className="mt-3 pt-2.5 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                <div className="flex items-center gap-4 text-zinc-400">
+                  <span>
+                    Политика:{" "}
+                    <span className="text-zinc-200">
+                      {dev.device_policy === 4
+                        ? "SpecifiedProcessors (4)"
+                        : dev.device_policy !== null
+                          ? `Windows Policy (${dev.device_policy})`
+                          : "По умолчанию"}
+                    </span>
+                  </span>
+                  <span>
+                    Активная маска:{" "}
+                    <span className="text-zinc-200">
+                      {dev.active_target_mask !== null
+                        ? `0x${dev.active_target_mask.toString(16).toUpperCase()} (${temporalCores.length} потоков)`
+                        : "Динамическая"}
+                    </span>
+                  </span>
+                  {dev.message_limit !== null && (
+                    <span>
+                      Лимит MSI: <span className="text-zinc-200">{dev.message_limit}</span>
+                    </span>
+                  )}
+                </div>
+
+                {core0Warning && (
+                  <span className="inline-flex items-center gap-1 text-amber-300">
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    Обнаружен маршрут через CPU 0 — рекомендуем перенести на свободное P-ядро
+                  </span>
+                )}
+              </div>
+            </motion.div>
+          );
+        })}
+      </div>
+
+      {/* Animated Interrupt Affinity Modal */}
+      <AnimatedModal
+        open={Boolean(editingDevice)}
+        onClose={() => setEditingDevice(null)}
+        maxWidthClass="max-w-xl"
+      >
+        {editingDevice && (
+          <div className="space-y-4">
+            <div className="flex items-start justify-between border-b border-white/[0.08] pb-3">
+              <div>
+                <div className="text-[11px] uppercase tracking-wider text-blue-400 font-semibold">
+                  Настройка прерываний (IRQ Affinity)
+                </div>
+                <h3 className="text-base font-semibold text-zinc-100 mt-0.5">
+                  {editingDevice.name}
+                </h3>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Выберите логические ядра CPU для обработки аппаратных прерываний устройства.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingDevice(null)}
+                className="text-xs text-zinc-400 hover:text-zinc-100"
+              >
+                Закрыть
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <motion.button
+                type="button"
+                whileHover={{ y: -1 }}
+                whileTap={{ scale: 0.96 }}
+                onClick={() => setSelectedCores([recommendedFreePCore])}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Рекомендуемое свободное P-ядро (CPU {recommendedFreePCore})</span>
+              </motion.button>
+              <span className="text-xs font-mono text-zinc-400">
+                Маска: 0x
+                {selectedCores
+                  .reduce((acc, c) => acc | (1n << BigInt(c)), 0n)
+                  .toString(16)
+                  .toUpperCase()}
+              </span>
+            </div>
+
+            <AnimatePresence initial={false}>
+              {selectedCores.includes(0) && (
+                <motion.div
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.16, ease: APEX_EASE }}
+                  className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 flex items-center gap-2"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>
+                    Предупреждение: CPU 0 обрабатывает системные таймеры ОС. Перенос прерываний GPU
+                    на другое физическое P-ядро обычно снижает DPC-задержку.
+                  </span>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-64 overflow-y-auto">
+              {(topology?.cores ?? []).map((core) =>
+                core.threads.map((t) => {
+                  const active = selectedCores.includes(t.logical_index);
+                  return (
+                    <motion.button
+                      key={t.logical_index}
+                      type="button"
+                      whileTap={{ scale: 0.94 }}
+                      onClick={() => toggleCoreSelection(t.logical_index)}
+                      className={`rounded-lg border px-2.5 py-2 text-left text-xs font-mono ${
+                        active
+                          ? "border-blue-400 bg-blue-500/20 text-blue-100 shadow-[0_0_12px_rgba(59,130,246,0.2)]"
+                          : "border-white/[0.08] bg-[#0b0c10] text-zinc-400 hover:border-zinc-700"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span>CPU {t.logical_index}</span>
+                        {core.is_golden && <span className="text-amber-400 text-[10px]">★</span>}
+                      </div>
+                      <div className="text-[10px] text-zinc-500 mt-0.5">
+                        Ядро #{core.core_index} · {t.is_smt ? "SMT" : "Физ"}
+                      </div>
+                    </motion.button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex items-center justify-between pt-3 border-t border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => handleApplyAffinity(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-600"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>Сбросить в стандарт ОС</span>
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingDevice(null)}
+                  className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedCores.length === 0}
+                  onClick={() => handleApplyAffinity(false)}
+                  className="rounded-lg bg-blue-500/25 border border-blue-500/50 px-4 py-1.5 text-xs font-semibold text-blue-100 hover:bg-blue-500/35 disabled:opacity-40"
+                >
+                  Применить политику
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </AnimatedModal>
+    </div>
+  );
+}

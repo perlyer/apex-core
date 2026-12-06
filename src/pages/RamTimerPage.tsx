@@ -1,0 +1,543 @@
+import { useMemo, useState } from "react";
+import { motion } from "framer-motion";
+import { Activity, Clock, Gauge, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
+import { TechInfoTooltip } from "../components/TechInfoTooltip";
+import { AnimatedBanner, ToggleSwitch } from "../components/UiMotion";
+import type {
+  AutoPurgeConfig,
+  MemorySnapshot,
+  PurgeMode,
+  PurgeResult,
+  RegistryActionOutcome,
+  TimerResolutionInfo,
+} from "../types/apex";
+
+interface RamTimerPageProps {
+  memory: MemorySnapshot | null;
+  history: MemorySnapshot[];
+  autoPurge: AutoPurgeConfig | null;
+  timer: TimerResolutionInfo | null;
+  onPurge: (mode: PurgeMode) => Promise<PurgeResult>;
+  onSaveAutoPurge: (cfg: AutoPurgeConfig) => Promise<AutoPurgeConfig>;
+  onSetTimer: (desiredMs: number, enable: boolean, reason: string) => Promise<TimerResolutionInfo>;
+  onToggleAutoTimerForGames: (enabled: boolean) => Promise<TimerResolutionInfo>;
+  onToggleGlobalTimer: (enable: boolean) => Promise<RegistryActionOutcome>;
+}
+
+function buildPolyline(values: number[], maxVal: number, width: number, height: number): string {
+  if (values.length === 0) return "";
+  const safeMax = Math.max(maxVal, 1);
+  return values
+    .map((v, i) => {
+      const x = values.length === 1 ? width : (i / (values.length - 1)) * width;
+      const y = height - (Math.min(v, safeMax) / safeMax) * (height - 8) - 4;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+}
+
+export function RamTimerPage({
+  memory,
+  history,
+  autoPurge,
+  timer,
+  onPurge,
+  onSaveAutoPurge,
+  onSetTimer,
+  onToggleAutoTimerForGames,
+  onToggleGlobalTimer,
+}: RamTimerPageProps) {
+  const [purgeBanner, setPurgeBanner] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [standbyThresh, setStandbyThresh] = useState<number | null>(null);
+  const [freeThresh, setFreeThresh] = useState<number | null>(null);
+  const [cooldownSecs, setCooldownSecs] = useState<number | null>(null);
+  const [customTimerMs, setCustomTimerMs] = useState<number>(0.5);
+
+  const effectiveCfg: AutoPurgeConfig = useMemo(
+    () => ({
+      enabled: autoPurge?.enabled ?? false,
+      standby_threshold_mb: standbyThresh ?? autoPurge?.standby_threshold_mb ?? 4096,
+      free_threshold_mb: freeThresh ?? autoPurge?.free_threshold_mb ?? 1024,
+      cooldown_secs: cooldownSecs ?? autoPurge?.cooldown_secs ?? 60,
+    }),
+    [autoPurge, standbyThresh, freeThresh, cooldownSecs]
+  );
+
+  const totalMb = Math.max(memory?.total_mb ?? 1, 1);
+  const inUsePct = ((memory?.in_use_mb ?? 0) / totalMb) * 100;
+  const standbyPct = ((memory?.standby_total_mb ?? 0) / totalMb) * 100;
+  const modifiedPct = ((memory?.modified_mb ?? 0) / totalMb) * 100;
+  const freePct = ((memory?.free_mb ?? 0) / totalMb) * 100;
+
+  const triggerReady =
+    memory !== null &&
+    memory.standby_total_mb > effectiveCfg.standby_threshold_mb &&
+    memory.free_mb < effectiveCfg.free_threshold_mb;
+
+  async function runPurge(mode: PurgeMode) {
+    setErrorMsg(null);
+    try {
+      const res = await onPurge(mode);
+      setPurgeBanner(res.message);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function saveGuard(nextEnabled?: boolean) {
+    setErrorMsg(null);
+    try {
+      const saved = await onSaveAutoPurge({
+        ...effectiveCfg,
+        enabled: nextEnabled ?? effectiveCfg.enabled,
+      });
+      setStandbyThresh(saved.standby_threshold_mb);
+      setFreeThresh(saved.free_threshold_mb);
+      setCooldownSecs(saved.cooldown_secs);
+      setPurgeBanner(
+        `Пороги Smart Auto-Purge сохранены (вкл=${saved.enabled}, Standby > ${saved.standby_threshold_mb} МБ И Free < ${saved.free_threshold_mb} МБ)`
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleTimerToggle(enable: boolean, ms: number) {
+    setErrorMsg(null);
+    try {
+      await onSetTimer(ms, enable, enable ? `Ручное удержание ${ms.toFixed(3)} мс` : "Ручной сброс");
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  async function handleGlobalTimerToggle() {
+    setErrorMsg(null);
+    try {
+      const next = !(timer?.global_timer_requests_enabled ?? false);
+      const out = await onToggleGlobalTimer(next);
+      setPurgeBanner(out.message);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
+  const inUseSeries = history.map((h) => h.in_use_mb);
+  const standbySeries = history.map((h) => h.standby_total_mb);
+
+  return (
+    <div className="space-y-6">
+      <AnimatedBanner show={Boolean(purgeBanner)} tone="blue" className="flex items-center justify-between">
+        <span className="font-mono">{purgeBanner}</span>
+        <button type="button" onClick={() => setPurgeBanner(null)} className="underline text-[11px]">
+          Скрыть
+        </button>
+      </AnimatedBanner>
+
+      <AnimatedBanner show={Boolean(errorMsg)} tone="red" className="flex items-center justify-between">
+        <span>{errorMsg}</span>
+        <button type="button" onClick={() => setErrorMsg(null)} className="underline text-[11px]">
+          Скрыть
+        </button>
+      </AnimatedBanner>
+
+      {/* RAM Breakdown & Live Timeline */}
+      <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <Activity className="h-4 w-4 text-emerald-400" />
+              <span>Распределение физической памяти (PDH + GlobalMemoryStatusEx)</span>
+            </div>
+            <h2 className="text-lg font-semibold text-zinc-100 mt-1 font-mono tabular-nums">
+              {memory ? `${(memory.total_mb / 1024).toFixed(1)} ГБ (${memory.total_mb} МБ)` : "Сканирование..."}
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <TechInfoTooltip
+              spec={{
+                title: "Списки страниц памяти и Standby-кэш",
+                mechanism:
+                  "Считывает занятую память через GlobalMemoryStatusEx и точные размеры списков страниц ядра (Standby Core/Normal/Reserve, Modified, Free & Zero) через английские PDH-счётчики.",
+                apiOrKey:
+                  "kernel32!GlobalMemoryStatusEx + pdh!PdhAddEnglishCounterW(\\Memory\\Standby Cache * Bytes)",
+                safetyNote: "Телеметрия только для чтения; работает на любой локали Windows.",
+              }}
+            />
+            <span className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-white/[0.08] text-xs font-mono text-zinc-200">
+              Занято: {memory?.memory_load_pct ?? 0}%
+            </span>
+          </div>
+        </div>
+
+        {/* Segmented Composition Bar */}
+        <div className="space-y-2">
+          <div className="h-4 w-full rounded-lg bg-zinc-900 border border-white/[0.08] overflow-hidden flex">
+            <div
+              className="bg-blue-500 transition-all duration-300"
+              style={{ width: `${Math.min(100, inUsePct)}%` }}
+              title={`Активна: ${memory?.in_use_mb ?? 0} МБ`}
+            />
+            <div
+              className="bg-amber-400 transition-all duration-300"
+              style={{ width: `${Math.min(100, standbyPct)}%` }}
+              title={`Standby кэш: ${memory?.standby_total_mb ?? 0} МБ`}
+            />
+            <div
+              className="bg-rose-400 transition-all duration-300"
+              style={{ width: `${Math.min(100, modifiedPct)}%` }}
+              title={`Modified: ${memory?.modified_mb ?? 0} МБ`}
+            />
+            <div
+              className="bg-emerald-400 transition-all duration-300"
+              style={{ width: `${Math.min(100, freePct)}%` }}
+              title={`Свободно (Free & Zero): ${memory?.free_mb ?? 0} МБ`}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-3">
+              <div className="flex items-center gap-1.5 text-zinc-400">
+                <span className="h-2 w-2 rounded-full bg-blue-500" /> Активная (In Use)
+              </div>
+              <div className="font-mono font-semibold text-zinc-100 mt-1 tabular-nums">
+                {memory?.in_use_mb ?? 0} МБ
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-3">
+              <div className="flex items-center gap-1.5 text-zinc-400">
+                <span className="h-2 w-2 rounded-full bg-amber-400" /> Standby кэш
+              </div>
+              <div className="font-mono font-semibold text-amber-300 mt-1 tabular-nums">
+                {memory?.standby_total_mb ?? 0} МБ
+              </div>
+              <div className="text-[10px] font-mono text-zinc-500 mt-0.5">
+                C:{memory?.standby_core_mb ?? 0} · N:{memory?.standby_normal_mb ?? 0} · R:
+                {memory?.standby_reserve_mb ?? 0}
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-3">
+              <div className="flex items-center gap-1.5 text-zinc-400">
+                <span className="h-2 w-2 rounded-full bg-rose-400" /> Modified список
+              </div>
+              <div className="font-mono font-semibold text-zinc-100 mt-1 tabular-nums">
+                {memory?.modified_mb ?? 0} МБ
+              </div>
+            </div>
+            <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-3">
+              <div className="flex items-center gap-1.5 text-zinc-400">
+                <span className="h-2 w-2 rounded-full bg-emerald-400" /> Свободно (Free)
+              </div>
+              <div className="font-mono font-semibold text-emerald-300 mt-1 tabular-nums">
+                {memory?.free_mb ?? 0} МБ
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* SVG Rolling Timeline Chart */}
+        <div className="rounded-lg border border-white/[0.08] bg-[#090A0D] p-3">
+          <div className="flex items-center justify-between text-[11px] text-zinc-400 mb-2">
+            <span>История памяти (последние {history.length} сек)</span>
+            <div className="flex items-center gap-4 font-mono">
+              <span className="text-blue-400">── Активная</span>
+              <span className="text-amber-400">── Standby кэш</span>
+            </div>
+          </div>
+          <svg viewBox="0 0 600 110" className="w-full h-28 overflow-visible">
+            <line x1="0" y1="27" x2="600" y2="27" stroke="#27272a" strokeDasharray="3 3" />
+            <line x1="0" y1="55" x2="600" y2="55" stroke="#27272a" strokeDasharray="3 3" />
+            <line x1="0" y1="83" x2="600" y2="83" stroke="#27272a" strokeDasharray="3 3" />
+            {inUseSeries.length > 1 && (
+              <polyline
+                fill="none"
+                stroke="#3b82f6"
+                strokeWidth="2"
+                points={buildPolyline(inUseSeries, totalMb, 600, 110)}
+              />
+            )}
+            {standbySeries.length > 1 && (
+              <polyline
+                fill="none"
+                stroke="#fbbf24"
+                strokeWidth="2"
+                points={buildPolyline(standbySeries, totalMb, 600, 110)}
+              />
+            )}
+          </svg>
+        </div>
+      </div>
+
+      {/* Purge Actions + Smart Auto-Trigger + System Timer Resolution */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+        {/* Standby Purge & Smart Auto-Trigger */}
+        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold text-zinc-100">
+                Standby List и Умная автоочистка
+              </h3>
+              <p className="text-xs text-zinc-400">
+                Сброс устаревших страниц Standby только при нехватке свободной ОЗУ
+              </p>
+            </div>
+            <TechInfoTooltip
+              spec={{
+                title: "Очистка Standby List и Working Sets",
+                mechanism:
+                  "Запрашивает привилегию SeProfileSingleProcessPrivilege и вызывает NtSetSystemInformation(SystemMemoryListInformation = 80) с командой MemoryPurgeStandbyList (4).",
+                apiOrKey:
+                  "ntdll.dll!NtSetSystemInformation(80) + advapi32!AdjustTokenPrivileges",
+                safetyNote: "Стандартный API диспетчера памяти Windows; требует прав Администратора в Live.",
+              }}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <motion.button
+              type="button"
+              whileHover={{ y: -1 }}
+              whileTap={{ scale: 0.96 }}
+              onClick={() => runPurge("standby_list")}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-2 text-xs font-semibold text-blue-200 hover:bg-blue-500/25"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Очистить Standby</span>
+            </motion.button>
+            <motion.button
+              type="button"
+              whileHover={{ y: -1 }}
+              whileTap={{ scale: 0.96 }}
+              onClick={() => runPurge("low_priority_standby")}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-600"
+            >
+              <span>Low-Prio Standby</span>
+            </motion.button>
+            <motion.button
+              type="button"
+              whileHover={{ y: -1 }}
+              whileTap={{ scale: 0.96 }}
+              onClick={() => runPurge("working_sets")}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+            >
+              <span>Сброс Working Sets</span>
+            </motion.button>
+          </div>
+
+          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-emerald-400" />
+                <span className="text-xs font-semibold text-zinc-100">
+                  Умный Auto-Purge (двойной порог)
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className={`text-[11px] font-mono ${effectiveCfg.enabled ? "text-emerald-300" : "text-zinc-500"}`}>
+                  {effectiveCfg.enabled ? "ВКЛ" : "ВЫКЛ"}
+                </span>
+                <ToggleSwitch
+                  checked={effectiveCfg.enabled}
+                  onChange={(next) => saveGuard(next)}
+                  accent="emerald"
+                  ariaLabel="Умный Auto-Purge"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5 text-xs">
+              <div>
+                <label className="block text-[10.5px] text-zinc-400 mb-1">
+                  Если Standby &gt; (МБ)
+                </label>
+                <input
+                  type="number"
+                  min={256}
+                  step={256}
+                  value={effectiveCfg.standby_threshold_mb}
+                  onChange={(e) => setStandbyThresh(Number(e.target.value) || 4096)}
+                  className="w-full rounded border border-zinc-700 bg-[#090A0D] px-2.5 py-1 font-mono text-zinc-100"
+                />
+              </div>
+              <div>
+                <label className="block text-[10.5px] text-zinc-400 mb-1">
+                  И Свободно &lt; (МБ)
+                </label>
+                <input
+                  type="number"
+                  min={128}
+                  step={128}
+                  value={effectiveCfg.free_threshold_mb}
+                  onChange={(e) => setFreeThresh(Number(e.target.value) || 1024)}
+                  className="w-full rounded border border-zinc-700 bg-[#090A0D] px-2.5 py-1 font-mono text-zinc-100"
+                />
+              </div>
+              <div>
+                <label className="block text-[10.5px] text-zinc-400 mb-1">Пауза (сек)</label>
+                <input
+                  type="number"
+                  min={10}
+                  step={10}
+                  value={effectiveCfg.cooldown_secs}
+                  onChange={(e) => setCooldownSecs(Number(e.target.value) || 60)}
+                  className="w-full rounded border border-zinc-700 bg-[#090A0D] px-2.5 py-1 font-mono text-zinc-100"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              <span
+                className={`text-[11px] font-mono ${
+                  triggerReady ? "text-amber-300" : "text-zinc-500"
+                }`}
+              >
+                {triggerReady
+                  ? "Условие сработало (Standby высокий и Free низкий)"
+                  : "Соотношение кэша в норме — очистка не требуется"}
+              </span>
+              <button
+                type="button"
+                onClick={() => saveGuard()}
+                className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs text-zinc-200 hover:border-blue-500/50"
+              >
+                Сохранить пороги
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* System Timer Resolution */}
+        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold text-zinc-100">
+                Системный таймер (NTAPI)
+              </h3>
+              <p className="text-xs text-zinc-400">
+                Высокоточный квант планировщика (0.500 мс) на время игры
+              </p>
+            </div>
+            <TechInfoTooltip
+              spec={{
+                title: "Таймер NTAPI и GlobalTimerResolutionRequests",
+                mechanism:
+                  "Запрашивает аппаратные границы таймера и удерживает квант 0.500 мс (5000 x 100 нс) через NtSetTimerResolution. При выходе всегда освобождает дескриптор.",
+                apiOrKey:
+                  "ntdll.dll!NtQueryTimerResolution + NtSetTimerResolution | HKLM\\...\\GlobalTimerResolutionRequests",
+                safetyNote: "Автоматически освобождается при закрытии (RunEvent::Exit).",
+              }}
+            />
+          </div>
+
+          <div className="grid grid-cols-3 gap-3 text-xs">
+            <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
+              <div className="text-zinc-400 flex items-center gap-1">
+                <Clock className="h-3.5 w-3.5 text-blue-400" /> Текущий
+              </div>
+              <div className="font-mono text-base font-semibold text-blue-300 mt-1 tabular-nums">
+                {timer ? `${timer.current_ms.toFixed(3)} мс` : "—"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
+              <div className="text-zinc-400 flex items-center gap-1">
+                <Gauge className="h-3.5 w-3.5 text-emerald-400" /> Макс. точность
+              </div>
+              <div className="font-mono text-base font-semibold text-zinc-100 mt-1 tabular-nums">
+                {timer ? `${timer.max_ms.toFixed(3)} мс` : "—"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
+              <div className="text-zinc-400">Сток ОС</div>
+              <div className="font-mono text-base font-semibold text-zinc-300 mt-1 tabular-nums">
+                {timer ? `${timer.min_ms.toFixed(3)} мс` : "—"}
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-zinc-100">
+                  Удержание таймера:{" "}
+                  <span className={timer?.active_by_apexcore ? "text-blue-300" : "text-zinc-400"}>
+                    {timer?.active_by_apexcore
+                      ? `АКТИВНО (${timer.requested_ms?.toFixed(3)} мс)`
+                      : "Выключено"}
+                  </span>
+                </div>
+                <div className="text-[11px] text-zinc-500">{timer?.active_reason ?? ""}</div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <select
+                  value={customTimerMs}
+                  onChange={(e) => setCustomTimerMs(Number(e.target.value))}
+                  className="rounded border border-zinc-700 bg-[#090A0D] px-2 py-1 text-xs font-mono text-zinc-100"
+                >
+                  <option value={0.5}>0.500 мс</option>
+                  <option value={1.0}>1.000 мс</option>
+                </select>
+                {timer?.active_by_apexcore ? (
+                  <motion.button
+                    type="button"
+                    whileHover={{ y: -1 }}
+                    whileTap={{ scale: 0.96 }}
+                    onClick={() => handleTimerToggle(false, customTimerMs)}
+                    className="rounded-lg border border-zinc-600 bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-100 hover:bg-zinc-700"
+                  >
+                    Снять удержание
+                  </motion.button>
+                ) : (
+                  <motion.button
+                    type="button"
+                    whileHover={{ y: -1 }}
+                    whileTap={{ scale: 0.96 }}
+                    onClick={() => handleTimerToggle(true, customTimerMs)}
+                    className="rounded-lg border border-blue-500/45 bg-blue-500/20 px-3 py-1.5 text-xs font-semibold text-blue-200 hover:bg-blue-500/30"
+                  >
+                    Активировать {customTimerMs.toFixed(1)} мс
+                  </motion.button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-2 border-t border-white/[0.08] text-xs text-zinc-300">
+              <span>Авто-включение 0.500 мс при запуске игр из Watchdog</span>
+              <ToggleSwitch
+                checked={timer?.auto_during_watched_games ?? true}
+                onChange={(next) => onToggleAutoTimerForGames(next)}
+                accent="blue"
+                ariaLabel="Авто-включение 0.500 мс при запуске игр из Watchdog"
+              />
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <div className="text-xs font-semibold text-zinc-100 flex items-center gap-1.5">
+                <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+                <span>Win11 GlobalTimerResolutionRequests</span>
+              </div>
+              <div className="text-[11px] text-zinc-400 mt-0.5">
+                Распространяет запросы таймера процесса на все потоки Windows 11 (нужна перезагрузка)
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleGlobalTimerToggle}
+              className={`px-3 py-1.5 rounded-lg text-xs font-mono font-semibold border shrink-0 ${
+                timer?.global_timer_requests_enabled
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                  : "border-zinc-700 bg-zinc-900 text-zinc-300"
+              }`}
+            >
+              {timer?.global_timer_requests_enabled ? "1 (Вкл)" : "0 / Не задано"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
