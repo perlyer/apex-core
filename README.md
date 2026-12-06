@@ -5,13 +5,13 @@
 # ApexCore
 
 **Anti-cheat-safe user-mode system optimizer for Windows 10/11**  
-Up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention — in a tiny **2.79 MiB** installer.
+Up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention — in a tiny **2.82 MiB** installer.
 
 [![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#core-architecture)
 [![Safety](https://img.shields.io/badge/Kernel%20Drivers-Zero%20Ring--0-10B981?style=flat-square)](#safety--rollback)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.79%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.82%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [English](README.md) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
@@ -51,7 +51,7 @@ Measured locally across **3 trials (median)** on a real desktop PC running **Win
 | **0.1% Low FPS / Stutter Floor (16-thread load)** | `29.4 FPS` | `117.5 FPS` | **4.00× higher** |
 | **Max Frame Spike (16-thread load)** | `33.97 ms` | `8.51 ms` | **3.99× lower** |
 | **Core Throughput (SMT Sibling Contention vs Pure Physical)** | `741.9 FPS` | `1110.5 FPS` | **+49.7% faster** |
-| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `2.79 MiB` | **Zero background bloat** |
+| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `2.82 MiB` | **Zero background bloat** |
 
 ### Reproduce on Your PC
 
@@ -69,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 - **Zero-Config 1-Click Boost & Global Hotkey (`Ctrl+Shift+B`)** — Automatically detects ~40 popular games and fullscreen 3D titles, promotes them to `Pure Physical` cores + `High Priority`, offloads background apps (`Chrome`, `Discord`, `Telegram`, `OBS`, with per-app exclusions) onto tail threads, switches between `Desktop (0.5 ms + High Perf Power Plan)` and `Laptop (1.0 ms)` profiles, and reverts every process, timer, and power plan cleanly on disable/exit.
 - **Built-In Latency Test & Readiness Audit** — Includes a live 2-second before/after `Sleep(1)` scheduler benchmark (`P99`, `Avg`, `Jitter`) and a 6-point Windows gaming audit (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, `Power Plan`) with 1-click fixes.
-- **CPU Topology, Steam/Epic/Riot Scanner & Watchdog** — Queries `GetSystemCpuSetInformation` and `GetLogicalProcessorInformationEx` directly from Windows to map CCD/L3 domains and CPPC2 preferred cores, plus scans installed Steam/Epic/Riot games and offers 1-click presets (`CS2`, `Valorant`, `Dota 2`, `Apex Legends`, `Fortnite`, `Cyberpunk 2077`, `Rust`, `PUBG`).
+- **CPU Topology, Native App/Game Scanner & Watchdog** — Queries `GetSystemCpuSetInformation` and `GetLogicalProcessorInformationEx` directly from Windows to map CCD/L3 domains and CPPC2 preferred cores, plus auto-scans Steam/Epic/Riot installs and running user apps with native `.exe` icons and a 1-click `+ Add ▾` preset menu.
 - **GPU MSI Mode & IRQ Affinity** — Scans PCIe devices via `SetupDi*` / `CfgMgr32`, inspects Resizable BAR (>256 MB), HAGS (`HwSchMode`), and Flip Model DXGI optimizations, and safely moves GPU interrupts off `CPU 0` onto a free physical P-core.
 - **Standby RAM Guard & NTAPI Timer** — Monitors locale-independent English PDH memory page lists (`Standby`, `Modified`, `Free & Zero`) and only purges stale Standby pages when *both* dual thresholds (`Standby > X` AND `Free < Y`) trigger. Always releases the timer handle on shutdown (`RunEvent::Exit`).
 - **Bilingual EN / RU UI, Tray & Single-Instance** — Instant `EN / RU` switcher (`--lang=en` / `--lang=ru`), clean minimize-to-tray (`WM_CLOSE`) with Green/Amber/Red status dot, Win32 Named Mutex single-instance guard, optional `--minimized` autostart, and GitHub release checker.
@@ -103,9 +103,9 @@ npm run tauri build
 ```
 
 Outputs:
-- `src-tauri/target/release/ApexCore.exe` (`10.87 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.79 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.37 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`10.92 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.82 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.40 MiB`)
 
 ## License
 

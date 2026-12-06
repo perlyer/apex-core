@@ -5,13 +5,13 @@
 # ApexCore
 
 **Безопасный user-mode оптимизатор производительности для Windows 10/11**  
-До **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой — в компактном установщике весом всего **2.79 МБ**.
+До **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой — в компактном установщике весом всего **2.82 МБ**.
 
 [![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#возможности-и-архитектура)
 [![Safety](https://img.shields.io/badge/Драйверы%20ядра-Zero%20Ring--0-10B981?style=flat-square)](#безопасность-и-откат)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.79%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.82%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/ApexCore/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [English](README.md) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
@@ -51,7 +51,7 @@
 | **0.1% Low FPS / редкие фризы (при нагрузке)** | `29.4 FPS` | `117.5 FPS` | **в 4.00× выше** |
 | **Максимальный спайк кадра (при нагрузке)** | `33.97 мс` | `8.51 мс` | **в 3.99× меньше** |
 | **Изоляция ядер (SMT-сосед vs чистое физическое ядро)** | `741.9 FPS` | `1110.5 FPS` | **+49.7% быстрее** |
-| **Потребление и вес (Rust-хост / Установщик)** | — | `33.55 МБ` / `2.79 MiB` | **Минимум нагрузки на ПК** |
+| **Потребление и вес (Rust-хост / Установщик)** | — | `33.55 МБ` / `2.82 MiB` | **Минимум нагрузки на ПК** |
 
 ### Воспроизвести замер у себя на ПК
 
@@ -67,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 - **Boost в 1 клик, Авто-детект игр и Хоткей `Ctrl+Shift+B`** — автоматически распознаёт ~40 популярных игр и полноэкранные 3D-приложения без ручного списка (`Pure Physical` + `High Priority`), уводит браузеры, Discord, Telegram и OBS на хвостовые потоки с поддержкой списка исключений, переключает профили `ПК (0.5 мс + High/Ultimate Power Plan)` / `Ноутбук (1.0 мс)` и полностью возвращает все процессы, таймер и питание при выключении или выходе.
 - **Встроенный тест задержки и Аудит готовности ПК** — 2-секундный реальный A/B замер `Sleep(1)` прямо из главного экрана (`P99`, `Avg`, `Jitter`) и проверка 6 ключевых параметров Windows (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, схема питания) с исправлением в 1 клик.
-- **Топология CPU, сканер Steam / Epic / Riot и Watchdog** — считывает `GetSystemCpuSetInformation` и `GetLogicalProcessorInformationEx` (P/E-ядра, SMT-пары, L3/CCD-домены, ранги CPPC2), сканирует установленные игры в Steam, Epic и Riot и включает 1-клик пресеты (`CS2`, `Valorant`, `Dota 2`, `Apex Legends`, `Fortnite`, `Cyberpunk 2077`, `Rust`, `PUBG`).
+- **Топология CPU, автосканер игр/программ и Watchdog** — считывает `GetSystemCpuSetInformation` и `GetLogicalProcessorInformationEx` (P/E-ядра, SMT-пары, L3/CCD-домены, ранги CPPC2), автоматически находит установленные игры (Steam/Epic/Riot) и запущенные приложения с родными иконками из `.exe`, позволяя назначить любой режим (`Pure Physical`, `Golden Cores`, `Разгрузка фона`, своя маска) через выпадающее меню `+ Добавить ▾`.
 - **GPU MSI Mode и IRQ Affinity** — сканирует PCIe-устройства через `SetupDi*` / `CfgMgr32`, проверяет Resizable BAR (>256 МБ), HAGS (`HwSchMode`) и DXGI Flip Model, а также переносит прерывания видеокарты с `CPU 0` на свободное физическое P-ядро.
 - **Standby RAM Guard и Таймер NTAPI** — читает англоязычные счётчики PDH независимо от языка Windows и очищает Standby-кэш только при выполнении **обоих** порогов (`Standby > X` И `Free < Y`). При закрытии программы (`RunEvent::Exit`) всегда освобождает дескриптор таймера.
 - **Двуязычность EN / RU, трей и обновления** — мгновенный переключатель языка `EN / RU` (`--lang=en` / `--lang=ru`), сворачивание в трей (`×`) с цветным индикатором, защита от повторного запуска, автозапуск с Windows (`--minimized`) и проверка релизов GitHub.
@@ -100,9 +100,9 @@ npm run tauri build
 ```
 
 Готовые артефакты:
-- `src-tauri/target/release/ApexCore.exe` (`10.87 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.79 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.37 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`10.92 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.82 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.40 MiB`)
 
 ## Лицензия
 

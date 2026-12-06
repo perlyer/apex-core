@@ -1,12 +1,28 @@
-use crate::modules::cpu_manager::{is_known_game_exe, WatchdogRule};
+use crate::modules::cpu_manager::{is_known_background_exe, is_known_game_exe, WatchdogRule};
 use crate::modules::gpu_interrupts::{GamingFeaturesStatus, PciDeviceCategory, PciDeviceInfo};
 use crate::modules::memory_timer::TimerResolutionInfo;
 use crate::modules::safety_vault::{read_registry_value_raw, RegistryHive, RegistryValueData};
+use image::{ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH};
+use windows::Win32::Graphics::Gdi::{
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Shell::ExtractIconExW;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 #[link(name = "ntdll")]
 extern "system" {
@@ -64,6 +80,8 @@ pub struct InstalledGameInfo {
     pub install_dir: String,
     pub auto_recognized: bool,
     pub has_watchdog_rule: bool,
+    pub icon_data_url: Option<String>,
+    pub is_running: bool,
 }
 
 struct ScopedTimerHold {
@@ -512,18 +530,21 @@ fn is_non_game_helper_exe(exe_lower: &str) -> bool {
     BLOCKLIST.iter().any(|k| exe_lower.contains(k))
 }
 
-fn find_primary_game_exe(root: &Path) -> Option<String> {
-    let mut candidates: Vec<(bool, u64, String)> = Vec::new();
+fn find_primary_game_exe(root: &Path) -> Option<(String, PathBuf)> {
+    let mut candidates: Vec<(bool, u64, String, PathBuf)> = Vec::new();
     collect_exe_candidates(root, 0, 3, &mut candidates);
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    candidates.into_iter().next().map(|(_, _, name)| name)
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, _, name, path)| (name, path))
 }
 
 fn collect_exe_candidates(
     dir: &Path,
     depth: usize,
     max_depth: usize,
-    out: &mut Vec<(bool, u64, String)>,
+    out: &mut Vec<(bool, u64, String, PathBuf)>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -553,8 +574,260 @@ fn collect_exe_candidates(
         if size < 128 * 1024 {
             continue;
         }
-        out.push((is_known_game_exe(fname), size, fname.to_string()));
+        out.push((is_known_game_exe(fname), size, fname.to_string(), path));
     }
+}
+
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn extract_exe_icon_data_url(exe_path: &Path) -> Option<String> {
+    if !exe_path.exists() {
+        return None;
+    }
+    let mut wide: Vec<u16> = exe_path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .collect();
+    wide.push(0);
+
+    unsafe {
+        let mut hicon = HICON::default();
+        let extracted = ExtractIconExW(PCWSTR(wide.as_ptr()), 0, Some(&mut hicon), None, 1);
+        if extracted == 0 || hicon.0.is_null() {
+            return None;
+        }
+
+        let mut icon_info = ICONINFO::default();
+        if GetIconInfo(hicon, &mut icon_info).is_err() {
+            let _ = DestroyIcon(hicon);
+            return None;
+        }
+
+        let result = (|| -> Option<String> {
+            let color_bmp = if !icon_info.hbmColor.is_invalid() {
+                icon_info.hbmColor
+            } else {
+                return None;
+            };
+
+            let mut bmp = BITMAP::default();
+            if GetObjectW(
+                color_bmp,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bmp as *mut _ as *mut core::ffi::c_void),
+            ) == 0
+            {
+                return None;
+            }
+
+            let w = bmp.bmWidth;
+            let h = bmp.bmHeight;
+            if w <= 0 || h <= 0 || w > 256 || h > 256 {
+                return None;
+            }
+
+            let hdc = GetDC(HWND::default());
+            if hdc.0.is_null() {
+                return None;
+            }
+
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+
+            let pixel_count = (w as usize) * (h as usize);
+            let mut bgra = vec![0u8; pixel_count * 4];
+            let copied = GetDIBits(
+                hdc,
+                color_bmp,
+                0,
+                h as u32,
+                Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+
+            let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+            let mut mask_bgra: Option<Vec<u8>> = None;
+            if !has_alpha && !icon_info.hbmMask.is_invalid() {
+                let mut m = vec![0u8; pixel_count * 4];
+                let mask_copied = GetDIBits(
+                    hdc,
+                    icon_info.hbmMask,
+                    0,
+                    h as u32,
+                    Some(m.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                if mask_copied > 0 {
+                    mask_bgra = Some(m);
+                }
+            }
+
+            let _ = ReleaseDC(HWND::default(), hdc);
+            if copied == 0 {
+                return None;
+            }
+
+            let mut rgba = vec![0u8; pixel_count * 4];
+            for i in 0..pixel_count {
+                let b = bgra[i * 4];
+                let g = bgra[i * 4 + 1];
+                let r = bgra[i * 4 + 2];
+                let a = if has_alpha {
+                    bgra[i * 4 + 3]
+                } else if let Some(ref m) = mask_bgra {
+                    if m[i * 4] > 127 {
+                        0
+                    } else {
+                        255
+                    }
+                } else {
+                    255
+                };
+                rgba[i * 4] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = a;
+            }
+
+            let img = RgbaImage::from_raw(w as u32, h as u32, rgba)?;
+            let mut png_bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+                .ok()?;
+
+            Some(format!(
+                "data:image/png;base64,{}",
+                encode_base64(&png_bytes)
+            ))
+        })();
+
+        if !icon_info.hbmColor.is_invalid() {
+            let _ = DeleteObject(icon_info.hbmColor);
+        }
+        if !icon_info.hbmMask.is_invalid() {
+            let _ = DeleteObject(icon_info.hbmMask);
+        }
+        let _ = DestroyIcon(hicon);
+        result
+    }
+}
+
+fn is_ignored_running_exe(exe_lower: &str, path_lower: &str) -> bool {
+    if path_lower.starts_with(r"c:\windows\")
+        || path_lower.contains(r"\windowsapps\microsoft.")
+        || path_lower.contains(r"\microsoft\edgewebview\")
+    {
+        return true;
+    }
+    const SKIP_EXES: &[&str] = &[
+        "apexcore.exe",
+        "conhost.exe",
+        "runtimebroker.exe",
+        "applicationframehost.exe",
+        "shellexperiencehost.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "textinputhost.exe",
+        "msedgewebview2.exe",
+        "crashpad_handler.exe",
+        "gamebarftserver.exe",
+        "nvcontainer.exe",
+        "nvdisplay.container.exe",
+        "steamwebhelper.exe",
+        "epicwebhelper.exe",
+    ];
+    SKIP_EXES.contains(&exe_lower) || is_non_game_helper_exe(exe_lower)
+}
+
+fn enumerate_user_apps_with_paths() -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid > 4 {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len())
+                        .min(MAX_PATH as usize);
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    let exe_lower = exe_name.to_ascii_lowercase();
+
+                    if !exe_lower.is_empty() && !seen.contains(&exe_lower) {
+                        if let Ok(handle) =
+                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                        {
+                            let mut buf = [0u16; 1024];
+                            let mut size = buf.len() as u32;
+                            let ok = QueryFullProcessImageNameW(
+                                handle,
+                                PROCESS_NAME_FORMAT(0),
+                                PWSTR(buf.as_mut_ptr()),
+                                &mut size,
+                            );
+                            let _ = CloseHandle(handle);
+                            if ok.is_ok() && size > 0 {
+                                let full = String::from_utf16_lossy(&buf[..size as usize]);
+                                let full_lower = full.to_ascii_lowercase();
+                                if !is_ignored_running_exe(&exe_lower, &full_lower) {
+                                    seen.insert(exe_lower);
+                                    out.push((exe_name, PathBuf::from(full)));
+                                }
+                            }
+                        }
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    out
 }
 
 pub fn parse_epic_item_manifest(content: &str) -> Option<(String, String, PathBuf)> {
@@ -584,20 +857,28 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
         .map(|r| r.exe_name.to_ascii_lowercase())
         .collect();
 
-    let mut push_game = |name: String, exe_name: String, launcher: &str, install_dir: PathBuf| {
-        let lower = exe_name.to_ascii_lowercase();
-        if lower.is_empty() || !seen_exes.insert(lower.clone()) {
-            return;
-        }
-        results.push(InstalledGameInfo {
-            name,
-            auto_recognized: is_known_game_exe(&exe_name),
-            has_watchdog_rule: rule_set.contains(&lower),
-            exe_name,
-            launcher: launcher.to_string(),
-            install_dir: install_dir.to_string_lossy().to_string(),
-        });
-    };
+    let mut push_item =
+        |name: String, exe_name: String, launcher: &str, exe_path: &Path, is_running: bool| {
+            let lower = exe_name.to_ascii_lowercase();
+            if lower.is_empty() || !seen_exes.insert(lower.clone()) {
+                return;
+            }
+            let icon_data_url = extract_exe_icon_data_url(exe_path);
+            let install_dir = exe_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            results.push(InstalledGameInfo {
+                name,
+                auto_recognized: is_known_game_exe(&exe_name),
+                has_watchdog_rule: rule_set.contains(&lower),
+                exe_name,
+                launcher: launcher.to_string(),
+                install_dir,
+                icon_data_url,
+                is_running,
+            });
+        };
 
     // 1. Steam Libraries
     let steam_root =
@@ -648,8 +929,8 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
             if !game_dir.exists() {
                 continue;
             }
-            if let Some(exe) = find_primary_game_exe(&game_dir) {
-                push_game(name, exe, "Steam", game_dir);
+            if let Some((exe, exe_path)) = find_primary_game_exe(&game_dir) {
+                push_item(name, exe, "Steam", &exe_path, false);
             }
         }
     }
@@ -666,7 +947,15 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
                 continue;
             };
             if let Some((name, exe, install_dir)) = parse_epic_item_manifest(&raw) {
-                push_game(name, exe, "Epic", install_dir);
+                let full_exe = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("LaunchExecutable")
+                            .and_then(|l| l.as_str())
+                            .map(|rel| install_dir.join(rel.replace('/', "\\")))
+                    })
+                    .unwrap_or_else(|| install_dir.join(&exe));
+                push_item(name, exe, "Epic", &full_exe, false);
             }
         }
     }
@@ -685,23 +974,67 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
     for (name, exe_path_str) in riot_candidates {
         let p = Path::new(exe_path_str);
         if p.exists() {
-            if let (Some(fname), Some(parent)) =
-                (p.file_name().and_then(|n| n.to_str()), p.parent())
-            {
-                push_game(
-                    name.to_string(),
-                    fname.to_string(),
-                    "Riot",
-                    parent.to_path_buf(),
-                );
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                push_item(name.to_string(), fname.to_string(), "Riot", p, false);
             }
         }
     }
 
+    // 4. Active user processes with icons (or recognized game/background apps)
+    let running_apps = enumerate_user_apps_with_paths();
+    for (exe_name, exe_path) in running_apps {
+        let lower = exe_name.to_ascii_lowercase();
+        if let Some(existing) = results
+            .iter_mut()
+            .find(|g| g.exe_name.eq_ignore_ascii_case(&exe_name))
+        {
+            existing.is_running = true;
+            if existing.icon_data_url.is_none() {
+                existing.icon_data_url = extract_exe_icon_data_url(&exe_path);
+            }
+            continue;
+        }
+        let icon_data_url = extract_exe_icon_data_url(&exe_path);
+        if icon_data_url.is_none()
+            && !is_known_game_exe(&exe_name)
+            && !is_known_background_exe(&exe_name)
+        {
+            continue;
+        }
+        let display_name = Path::new(&exe_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&exe_name)
+            .to_string();
+        if !seen_exes.insert(lower.clone()) {
+            continue;
+        }
+        results.push(InstalledGameInfo {
+            name: display_name,
+            auto_recognized: is_known_game_exe(&exe_name),
+            has_watchdog_rule: rule_set.contains(&lower),
+            exe_name,
+            launcher: "App".to_string(),
+            install_dir: exe_path
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            icon_data_url,
+            is_running: true,
+        });
+    }
+
     results.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
+        let a_game = a.launcher != "App" || a.auto_recognized;
+        let b_game = b.launcher != "App" || b.auto_recognized;
+        b.is_running
+            .cmp(&a.is_running)
+            .then_with(|| b_game.cmp(&a_game))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
     });
     results
 }
@@ -777,5 +1110,14 @@ mod tests {
                 PathBuf::from(r"D:\Games\Fortnite")
             ))
         );
+    }
+
+    #[test]
+    fn base64_encodes_correctly() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
     }
 }

@@ -1,10 +1,12 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  AppWindow,
   Check,
+  ChevronDown,
   Cpu,
   Crown,
-  FolderSearch,
+  Gamepad2,
   Layers,
   Play,
   Plus,
@@ -41,27 +43,6 @@ interface CpuCoresPageProps {
   onDeleteRule: (ruleId: string) => Promise<void>;
   onApplyPresetToPid: (pid: number, exeName: string, preset: WatchdogPreset) => Promise<string>;
 }
-
-const QUICK_GAME_PRESETS: Array<{
-  labelEn: string;
-  labelRu: string;
-  exe_name: string;
-  preset: WatchdogPreset;
-  trigger_gaming_timer: boolean;
-}> = [
-  { labelEn: "CS2", labelRu: "CS2", exe_name: "cs2.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { labelEn: "Valorant", labelRu: "Valorant", exe_name: "VALORANT-Win64-Shipping.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { labelEn: "Dota 2", labelRu: "Dota 2", exe_name: "dota2.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { labelEn: "Apex Legends", labelRu: "Apex Legends", exe_name: "r5apex.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { labelEn: "Fortnite", labelRu: "Fortnite", exe_name: "FortniteClient-Win64-Shipping.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { labelEn: "Cyberpunk 2077", labelRu: "Cyberpunk 2077", exe_name: "Cyberpunk2077.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { labelEn: "Rust", labelRu: "Rust", exe_name: "RustClient.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { labelEn: "PUBG", labelRu: "PUBG", exe_name: "TslGame.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { labelEn: "Discord (Offload)", labelRu: "Discord (Фон)", exe_name: "Discord.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
-  { labelEn: "Chrome (Offload)", labelRu: "Chrome (Фон)", exe_name: "chrome.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
-  { labelEn: "Telegram (Offload)", labelRu: "Telegram (Фон)", exe_name: "Telegram.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
-  { labelEn: "OBS (Offload)", labelRu: "OBS (Фон)", exe_name: "obs64.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
-];
 
 function formatPreset(preset: WatchdogPreset, isEn: boolean): string {
   switch (preset.type) {
@@ -100,28 +81,93 @@ export function CpuCoresPage({
   const [customPriority, setCustomPriority] = useState<ProcessPriority>("high");
   const [triggerTimer, setTriggerTimer] = useState(true);
   const [procFilter, setProcFilter] = useState("");
+  const [appFilter, setAppFilter] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [rescanSpin, setRescanSpin] = useState(0);
   const [procSpin, setProcSpin] = useState(0);
   const [installedGames, setInstalledGames] = useState<InstalledGameInfo[] | null>(null);
   const [scanningGames, setScanningGames] = useState(false);
+  const [openMenuExe, setOpenMenuExe] = useState<string | null>(null);
 
-  async function handleScanLibraries() {
+  async function handleScanLibraries(silent = false) {
     setScanningGames(true);
     try {
       const list = await onScanInstalledGames();
       setInstalledGames(list);
-      setFeedback(
-        t(
-          `Found ${list.length} installed games across Steam / Epic / Riot`,
-          `Найдено игр в Steam / Epic / Riot: ${list.length}`
-        )
-      );
+      if (!silent) {
+        setFeedback(
+          t(
+            `Detected ${list.length} games & apps with native icons`,
+            `Найдено игр и программ с иконками: ${list.length}`
+          )
+        );
+      }
     } catch (err) {
-      setFeedback(t(`Scan error: ${String(err)}`, `Ошибка сканирования: ${String(err)}`));
+      if (!silent) {
+        setFeedback(t(`Scan error: ${String(err)}`, `Ошибка сканирования: ${String(err)}`));
+      }
     } finally {
       setScanningGames(false);
     }
+  }
+
+  useEffect(() => {
+    void handleScanLibraries(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!openMenuExe) return;
+    const onDown = () => setOpenMenuExe(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenuExe(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [openMenuExe]);
+
+  const ruleByExe = useMemo(() => {
+    const map = new Map<string, WatchdogRule>();
+    for (const r of watchdog?.rules ?? []) {
+      map.set(r.exe_name.toLowerCase(), r);
+    }
+    return map;
+  }, [watchdog]);
+
+  const filteredApps = useMemo(() => {
+    const q = appFilter.trim().toLowerCase();
+    return (installedGames ?? []).filter(
+      (g) => !q || g.name.toLowerCase().includes(q) || g.exe_name.toLowerCase().includes(q)
+    );
+  }, [installedGames, appFilter]);
+
+  async function handleAssignPresetForExe(
+    exeName: string,
+    label: string,
+    preset: WatchdogPreset,
+    timerFlag: boolean
+  ) {
+    const existing = ruleByExe.get(exeName.toLowerCase());
+    await onSaveRule({
+      id: existing?.id ?? "",
+      exe_name: exeName,
+      preset,
+      enabled: true,
+      trigger_gaming_timer: timerFlag,
+      last_applied: existing?.last_applied ?? null,
+      last_pid: existing?.last_pid ?? null,
+    });
+    setOpenMenuExe(null);
+    setFeedback(
+      t(
+        `Saved ${formatPreset(preset, true)} for ${label} (${exeName})`,
+        `Назначено «${formatPreset(preset, false)}» для ${label} (${exeName})`
+      )
+    );
   }
 
   const usageByLogical = useMemo(() => {
@@ -146,14 +192,6 @@ export function CpuCoresPage({
     }
     return map;
   }, [topology]);
-
-  const savedExeSet = useMemo(() => {
-    const set = new Set<string>();
-    for (const r of watchdog?.rules ?? []) {
-      set.add(r.exe_name.toLowerCase());
-    }
-    return set;
-  }, [watchdog]);
 
   const filteredProcesses = useMemo(() => {
     const q = procFilter.trim().toLowerCase();
@@ -190,24 +228,6 @@ export function CpuCoresPage({
       t(`Watchdog rule saved for ${rule.exe_name}`, `Правило Watchdog для ${rule.exe_name} сохранено`)
     );
     setExeInput("");
-  }
-
-  async function handleQuickPresetAdd(item: (typeof QUICK_GAME_PRESETS)[number]) {
-    if (savedExeSet.has(item.exe_name.toLowerCase())) {
-      setFeedback(t(`Rule already exists for ${item.exe_name}`, `Правило для ${item.exe_name} уже добавлено`));
-      return;
-    }
-    await onSaveRule({
-      id: "",
-      exe_name: item.exe_name,
-      preset: item.preset,
-      enabled: true,
-      trigger_gaming_timer: item.trigger_gaming_timer,
-      last_applied: null,
-      last_pid: null,
-    });
-    const label = isEn ? item.labelEn : item.labelRu;
-    setFeedback(t(`Added preset ${label} (${item.exe_name})`, `Добавлен пресет ${label} (${item.exe_name})`));
   }
 
   async function handleApplyNow(pid: number, exeName: string, preset: WatchdogPreset) {
@@ -632,133 +652,195 @@ export function CpuCoresPage({
               <h3 className="text-sm font-semibold text-zinc-100">{t("Watchdog Rules", "Правила Watchdog")}</h3>
               <p className="text-xs text-zinc-400">
                 {t(
-                  "Auto-pin games to P-Cores or offload background apps",
-                  "Авто-закрепление игр на P-ядрах или разгрузка фона"
+                  "Auto-detected games & apps — pick a scheduling preset in 1 click",
+                  "Найденные игры и программы — выберите режим в 1 клик"
                 )}
               </p>
             </div>
             <button
               type="button"
               disabled={scanningGames}
-              onClick={() => void handleScanLibraries()}
+              onClick={() => void handleScanLibraries(false)}
               className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-blue-500/35 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/20 disabled:opacity-50"
             >
-              <FolderSearch className="h-3.5 w-3.5" />
+              <RefreshCw className={`h-3.5 w-3.5 ${scanningGames ? "animate-spin" : ""}`} />
               <span>
                 {scanningGames
                   ? t("Scanning...", "Поиск...")
-                  : t("Scan Games", "Сканировать игры")}
+                  : t("Rescan", "Обновить")}
               </span>
             </button>
           </div>
 
-          {installedGames !== null && (
-            <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-2.5 space-y-2">
-              <div className="flex items-center justify-between text-[11px] text-zinc-400">
-                <span>
-                  {t(
-                    `Installed Libraries (${installedGames.length} found)`,
-                    `Установленные игры (${installedGames.length})`
-                  )}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setInstalledGames(null)}
-                  className="text-zinc-500 hover:text-zinc-300"
-                >
-                  {t("Hide", "Скрыть")}
-                </button>
+          {/* Detected Apps & Games with Native Icons + Preset Dropdown */}
+          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-zinc-400">
+                {installedGames === null
+                  ? t("Scanning installed games & apps...", "Поиск игр и программ...")
+                  : t(
+                      `Detected Apps & Games (${filteredApps.length})`,
+                      `Игры и программы (${filteredApps.length})`
+                    )}
+              </span>
+              <div className="relative">
+                <Search className="h-3 w-3 text-zinc-500 absolute left-2 top-1.5" />
+                <input
+                  type="text"
+                  value={appFilter}
+                  onChange={(e) => setAppFilter(e.target.value)}
+                  placeholder={t("Filter...", "Фильтр...")}
+                  className="w-32 rounded border border-zinc-800 bg-[#090A0D] pl-6 pr-2 py-0.5 text-[11px] text-zinc-200 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
+                />
               </div>
-              {installedGames.length === 0 ? (
-                <div className="text-[11px] text-zinc-500 py-1">
-                  {t(
-                    "No Steam / Epic / Riot manifests detected.",
-                    "Манифесты Steam / Epic / Riot не найдены."
-                  )}
-                </div>
-              ) : (
-                <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
-                  {installedGames.map((g) => {
-                    const added = savedExeSet.has(g.exe_name.toLowerCase());
-                    return (
-                      <div
-                        key={`${g.launcher}-${g.exe_name}`}
-                        className="flex items-center justify-between gap-2 rounded border border-white/[0.06] bg-[#101116] px-2.5 py-1.5 text-[11px]"
-                      >
+            </div>
+
+            {installedGames !== null && filteredApps.length === 0 ? (
+              <div className="text-[11px] text-zinc-500 py-3 text-center">
+                {t(
+                  "No matching apps found — enter an .exe below or pick a running process on the right.",
+                  "Ничего не найдено — введите .exe ниже или выберите процесс справа."
+                )}
+              </div>
+            ) : (
+              <div className="max-h-56 overflow-y-auto space-y-1 pr-1">
+                {filteredApps.map((g) => {
+                  const existingRule = ruleByExe.get(g.exe_name.toLowerCase());
+                  const menuOpen = openMenuExe === g.exe_name;
+                  return (
+                    <div
+                      key={`${g.launcher}-${g.exe_name}`}
+                      className="relative flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#101116] px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="h-6 w-6 rounded bg-[#090A0D] border border-white/[0.08] flex items-center justify-center shrink-0 overflow-hidden">
+                          {g.icon_data_url ? (
+                            <img
+                              src={g.icon_data_url}
+                              alt={g.name}
+                              className="h-5 w-5 object-contain"
+                            />
+                          ) : g.launcher !== "App" ? (
+                            <Gamepad2 className="h-3.5 w-3.5 text-blue-400" />
+                          ) : (
+                            <AppWindow className="h-3.5 w-3.5 text-zinc-400" />
+                          )}
+                        </div>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
+                            {g.is_running && (
+                              <span
+                                className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"
+                                title={t("Currently running", "Сейчас запущено")}
+                              />
+                            )}
                             <span className="text-zinc-100 font-medium truncate">{g.name}</span>
-                            <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[9.5px] font-mono text-zinc-400">
+                            <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[9.5px] font-mono text-zinc-400 shrink-0">
                               {g.launcher}
                             </span>
                             {g.auto_recognized && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-[9.5px] font-mono text-emerald-300">
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-[9.5px] font-mono text-emerald-300 shrink-0">
                                 Auto
                               </span>
                             )}
                           </div>
                           <div className="font-mono text-[10px] text-zinc-500 truncate">
                             {g.exe_name}
+                            {existingRule ? ` · ${formatPreset(existingRule.preset, isEn)}` : ""}
                           </div>
                         </div>
+                      </div>
+
+                      <div
+                        className="relative shrink-0"
+                        onMouseDown={(e) => e.stopPropagation()}
+                      >
                         <button
                           type="button"
-                          disabled={added}
-                          onClick={() =>
-                            void handleQuickPresetAdd({
-                              labelEn: g.name,
-                              labelRu: g.name,
-                              exe_name: g.exe_name,
-                              preset: { type: "pure_physical" },
-                              trigger_gaming_timer: true,
-                            })
-                          }
-                          className={`shrink-0 rounded px-2 py-0.5 text-[10.5px] border ${
-                            added
-                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          onClick={() => setOpenMenuExe(menuOpen ? null : g.exe_name)}
+                          className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[10.5px] border transition-colors ${
+                            existingRule
+                              ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20"
                               : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
                           }`}
                         >
-                          {added ? t("Added", "В списке") : t("+ Rule", "+ Правило")}
+                          {existingRule ? (
+                            <Check className="h-3 w-3 text-emerald-400" />
+                          ) : (
+                            <Plus className="h-3 w-3 text-blue-300" />
+                          )}
+                          <span>
+                            {existingRule ? t("Added", "Добавлено") : t("Add", "Добавить")}
+                          </span>
+                          <ChevronDown className="h-3 w-3 opacity-80" />
                         </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
 
-          {/* One-Click Popular Game Presets */}
-          <div className="space-y-1.5">
-            <div className="text-[11px] text-zinc-400">
-              {t("1-Click Quick Presets:", "Быстрые пресеты игр (1 клик):")}
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {QUICK_GAME_PRESETS.map((item) => {
-                const added = savedExeSet.has(item.exe_name.toLowerCase());
-                return (
-                  <motion.button
-                    key={item.exe_name}
-                    type="button"
-                    whileTap={{ scale: 0.94 }}
-                    onClick={() => void handleQuickPresetAdd(item)}
-                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition ${
-                      added
-                        ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200"
-                        : "border-white/10 bg-[#0b0c10] text-zinc-300 hover:border-blue-500/45 hover:text-white"
-                    }`}
-                  >
-                    {added ? (
-                      <Check className="h-3 w-3 text-emerald-400" />
-                    ) : (
-                      <Plus className="h-3 w-3 text-blue-400" />
-                    )}
-                    <span>{isEn ? item.labelEn : item.labelRu}</span>
-                  </motion.button>
-                );
-              })}
-            </div>
+                        {menuOpen && (
+                          <div className="absolute right-0 top-7 z-40 w-52 rounded-lg border border-zinc-700 bg-[#15161d] p-1 shadow-xl shadow-black/80 text-left">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleAssignPresetForExe(
+                                  g.exe_name,
+                                  g.name,
+                                  { type: "pure_physical" },
+                                  true
+                                )
+                              }
+                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-blue-500/20 hover:text-white flex items-center justify-between"
+                            >
+                              <span>Pure Physical</span>
+                              <span className="text-[9.5px] font-mono text-zinc-400">High · No SMT</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleAssignPresetForExe(
+                                  g.exe_name,
+                                  g.name,
+                                  { type: "golden_cores", top_n: 4 },
+                                  true
+                                )
+                              }
+                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-amber-500/20 hover:text-amber-200 flex items-center justify-between"
+                            >
+                              <span>{t("Golden Cores (Top 4)", "Golden Cores (Топ-4)")}</span>
+                              <span className="text-[9.5px] font-mono text-amber-400/80">CPPC2</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleAssignPresetForExe(
+                                  g.exe_name,
+                                  g.name,
+                                  { type: "background_offload" },
+                                  false
+                                )
+                              }
+                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800 flex items-center justify-between"
+                            >
+                              <span>{t("Background Offload", "Разгрузка фона")}</span>
+                              <span className="text-[9.5px] font-mono text-zinc-400">E-Cores</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExeInput(g.exe_name);
+                                setPresetType("custom");
+                                setOpenMenuExe(null);
+                              }}
+                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-zinc-800 border-t border-white/[0.06] mt-0.5 pt-1.5"
+                            >
+                              {t("Custom thread mask...", "Своя маска потоков...")}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <form

@@ -94,6 +94,8 @@ export interface InstalledGameInfo {
   install_dir: string;
   auto_recognized: boolean;
   has_watchdog_rule: boolean;
+  icon_data_url: string | null;
+  is_running: boolean;
 }
 
 export interface UpdateCheckResult {
