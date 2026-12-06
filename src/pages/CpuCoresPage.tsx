@@ -4,6 +4,7 @@ import {
   Check,
   Cpu,
   Crown,
+  FolderSearch,
   Layers,
   Play,
   Plus,
@@ -11,13 +12,14 @@ import {
   Search,
   Sparkles,
   Trash2,
-  Zap,
 } from "lucide-react";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
 import { APEX_EASE, APEX_SPRING, AnimatedBanner, ToggleSwitch } from "../components/UiMotion";
+import { useLang } from "../lib/i18n";
 import type {
   CpuTopology,
   CpuUsageSnapshot,
+  InstalledGameInfo,
   PhysicalCoreInfo,
   ProcessPriority,
   RunningProcessInfo,
@@ -33,6 +35,7 @@ interface CpuCoresPageProps {
   processes: RunningProcessInfo[];
   onRefreshTopology: () => void;
   onRefreshProcesses: () => void;
+  onScanInstalledGames: () => Promise<InstalledGameInfo[]>;
   onToggleWatchdog: (enabled: boolean) => void;
   onSaveRule: (rule: WatchdogRule) => Promise<void>;
   onDeleteRule: (ruleId: string) => Promise<void>;
@@ -40,33 +43,38 @@ interface CpuCoresPageProps {
 }
 
 const QUICK_GAME_PRESETS: Array<{
-  label: string;
+  labelEn: string;
+  labelRu: string;
   exe_name: string;
   preset: WatchdogPreset;
   trigger_gaming_timer: boolean;
 }> = [
-  { label: "CS2", exe_name: "cs2.exe", preset: { type: "golden_cores", top_n: 4 }, trigger_gaming_timer: true },
-  { label: "Valorant", exe_name: "VALORANT-Win64-Shipping.exe", preset: { type: "golden_cores", top_n: 4 }, trigger_gaming_timer: true },
-  { label: "Dota 2", exe_name: "dota2.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { label: "Apex Legends", exe_name: "r5apex.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { label: "Fortnite", exe_name: "FortniteClient-Win64-Shipping.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { label: "Cyberpunk 2077", exe_name: "Cyberpunk2077.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { label: "Rust", exe_name: "RustClient.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { label: "PUBG", exe_name: "TslGame.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
-  { label: "Discord (Фон)", exe_name: "Discord.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
-  { label: "Chrome (Фон)", exe_name: "chrome.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
+  { labelEn: "CS2", labelRu: "CS2", exe_name: "cs2.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
+  { labelEn: "Valorant", labelRu: "Valorant", exe_name: "VALORANT-Win64-Shipping.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
+  { labelEn: "Dota 2", labelRu: "Dota 2", exe_name: "dota2.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
+  { labelEn: "Apex Legends", labelRu: "Apex Legends", exe_name: "r5apex.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
+  { labelEn: "Fortnite", labelRu: "Fortnite", exe_name: "FortniteClient-Win64-Shipping.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
+  { labelEn: "Cyberpunk 2077", labelRu: "Cyberpunk 2077", exe_name: "Cyberpunk2077.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
+  { labelEn: "Rust", labelRu: "Rust", exe_name: "RustClient.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
+  { labelEn: "PUBG", labelRu: "PUBG", exe_name: "TslGame.exe", preset: { type: "pure_physical" }, trigger_gaming_timer: true },
+  { labelEn: "Discord (Offload)", labelRu: "Discord (Фон)", exe_name: "Discord.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
+  { labelEn: "Chrome (Offload)", labelRu: "Chrome (Фон)", exe_name: "chrome.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
+  { labelEn: "Telegram (Offload)", labelRu: "Telegram (Фон)", exe_name: "Telegram.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
+  { labelEn: "OBS (Offload)", labelRu: "OBS (Фон)", exe_name: "obs64.exe", preset: { type: "background_offload" }, trigger_gaming_timer: false },
 ];
 
-function formatPreset(preset: WatchdogPreset): string {
+function formatPreset(preset: WatchdogPreset, isEn: boolean): string {
   switch (preset.type) {
     case "pure_physical":
-      return "Pure Physical (без SMT)";
+      return isEn ? "Pure Physical (no SMT)" : "Pure Physical (без SMT)";
     case "golden_cores":
-      return `Golden Cores (Топ ${preset.top_n})`;
+      return isEn ? `Golden Cores (Top ${preset.top_n})` : `Golden Cores (Топ ${preset.top_n})`;
     case "background_offload":
-      return "Фоновая разгрузка (Offload)";
+      return isEn ? "Background Offload" : "Фоновая разгрузка (Offload)";
     case "custom":
-      return `Вручную (${preset.logical_indices.length} потоков · ${preset.priority})`;
+      return isEn
+        ? `Custom (${preset.logical_indices.length} threads · ${preset.priority})`
+        : `Вручную (${preset.logical_indices.length} потоков · ${preset.priority})`;
   }
 }
 
@@ -77,11 +85,13 @@ export function CpuCoresPage({
   processes,
   onRefreshTopology,
   onRefreshProcesses,
+  onScanInstalledGames,
   onToggleWatchdog,
   onSaveRule,
   onDeleteRule,
   onApplyPresetToPid,
 }: CpuCoresPageProps) {
+  const { isEn, t } = useLang();
   const [selectedCore, setSelectedCore] = useState<PhysicalCoreInfo | null>(null);
   const [exeInput, setExeInput] = useState("");
   const [presetType, setPresetType] = useState<WatchdogPreset["type"]>("pure_physical");
@@ -93,6 +103,26 @@ export function CpuCoresPage({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [rescanSpin, setRescanSpin] = useState(0);
   const [procSpin, setProcSpin] = useState(0);
+  const [installedGames, setInstalledGames] = useState<InstalledGameInfo[] | null>(null);
+  const [scanningGames, setScanningGames] = useState(false);
+
+  async function handleScanLibraries() {
+    setScanningGames(true);
+    try {
+      const list = await onScanInstalledGames();
+      setInstalledGames(list);
+      setFeedback(
+        t(
+          `Found ${list.length} installed games across Steam / Epic / Riot`,
+          `Найдено игр в Steam / Epic / Riot: ${list.length}`
+        )
+      );
+    } catch (err) {
+      setFeedback(t(`Scan error: ${String(err)}`, `Ошибка сканирования: ${String(err)}`));
+    } finally {
+      setScanningGames(false);
+    }
+  }
 
   const usageByLogical = useMemo(() => {
     const map = new Map<number, { usage: number; dpc: number }>();
@@ -156,13 +186,15 @@ export function CpuCoresPage({
       last_pid: null,
     };
     await onSaveRule(rule);
-    setFeedback(`Правило Watchdog для ${rule.exe_name} сохранено`);
+    setFeedback(
+      t(`Watchdog rule saved for ${rule.exe_name}`, `Правило Watchdog для ${rule.exe_name} сохранено`)
+    );
     setExeInput("");
   }
 
   async function handleQuickPresetAdd(item: (typeof QUICK_GAME_PRESETS)[number]) {
     if (savedExeSet.has(item.exe_name.toLowerCase())) {
-      setFeedback(`Правило для ${item.exe_name} уже добавлено`);
+      setFeedback(t(`Rule already exists for ${item.exe_name}`, `Правило для ${item.exe_name} уже добавлено`));
       return;
     }
     await onSaveRule({
@@ -174,7 +206,8 @@ export function CpuCoresPage({
       last_applied: null,
       last_pid: null,
     });
-    setFeedback(`Добавлен пресет ${item.label} (${item.exe_name})`);
+    const label = isEn ? item.labelEn : item.labelRu;
+    setFeedback(t(`Added preset ${label} (${item.exe_name})`, `Добавлен пресет ${label} (${item.exe_name})`));
   }
 
   async function handleApplyNow(pid: number, exeName: string, preset: WatchdogPreset) {
@@ -182,7 +215,7 @@ export function CpuCoresPage({
       const res = await onApplyPresetToPid(pid, exeName, preset);
       setFeedback(res);
     } catch (err) {
-      setFeedback(`Ошибка: ${String(err)}`);
+      setFeedback(t(`Error: ${String(err)}`, `Ошибка: ${String(err)}`));
     }
   }
 
@@ -202,15 +235,15 @@ export function CpuCoresPage({
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-xs text-zinc-400">
               <Cpu className="h-4 w-4 text-blue-400" />
-              <span>Топология процессора</span>
+              <span>{t("Processor Topology", "Топология процессора")}</span>
             </div>
             <h2 className="text-base font-semibold text-zinc-100 mt-1 truncate">
-              {topology?.brand_name ?? "Сканирование CPU..."}
+              {topology?.brand_name ?? t("Scanning CPU...", "Сканирование CPU...")}
             </h2>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-mono">
               <span className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-200">
-                {topology?.physical_cores_count ?? 0} Физ. /{" "}
-                {topology?.logical_threads_count ?? 0} Потоков
+                {topology?.physical_cores_count ?? 0} {t("Cores", "Физ.")} /{" "}
+                {topology?.logical_threads_count ?? 0} {t("Threads", "Потоков")}
               </span>
               <span className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30">
                 {topology?.p_core_count ?? 0} P-Cores
@@ -227,7 +260,9 @@ export function CpuCoresPage({
                     : "bg-zinc-800 text-zinc-400 border-zinc-700"
                 }`}
               >
-                {topology?.cppc_detected ? "CPPC2 / ITBM активен" : "Единый SchedulingClass"}
+                {topology?.cppc_detected
+                  ? t("CPPC2 / ITBM active", "CPPC2 / ITBM активен")
+                  : t("Uniform SchedulingClass", "Единый SchedulingClass")}
               </span>
             </div>
           </div>
@@ -235,12 +270,14 @@ export function CpuCoresPage({
           <div className="flex items-center gap-2 shrink-0">
             <TechInfoTooltip
               spec={{
-                title: "Топология CPU и CPPC2 Preferred Cores",
-                mechanism:
-                  "Запрашивает классы эффективности ядер, SMT-пары, L1/L2/L3 кэш-домены и ранги ACPI CPPC2 / Intel ITBM 3.0 напрямую у ядра Windows.",
+                title: t("CPU Topology & CPPC2 Preferred Cores", "Топология CPU и CPPC2 Preferred Cores"),
+                mechanism: t(
+                  "Queries core efficiency classes, SMT pairs, L1/L2/L3 cache domains, and ACPI CPPC2 / Intel ITBM 3.0 rankings directly from the Windows kernel.",
+                  "Запрашивает классы эффективности ядер, SMT-пары, L1/L2/L3 кэш-домены и ранги ACPI CPPC2 / Intel ITBM 3.0 напрямую у ядра Windows."
+                ),
                 apiOrKey:
                   "kernel32.dll!GetSystemCpuSetInformation + GetLogicalProcessorInformationEx",
-                safetyNote: "Запрос топологии только для чтения; драйверы не нужны.",
+                safetyNote: t("Read-only topology query; no kernel driver required.", "Запрос топологии только для чтения; драйверы не нужны."),
               }}
             />
             <motion.button
@@ -262,21 +299,23 @@ export function CpuCoresPage({
               >
                 <RefreshCw className="h-3.5 w-3.5" />
               </motion.span>
-              <span>Обновить</span>
+              <span>{t("Refresh", "Обновить")}</span>
             </motion.button>
           </div>
         </div>
 
         <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
           <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>Общая нагрузка CPU</span>
+            <span>{t("Total CPU Load", "Общая нагрузка CPU")}</span>
             <TechInfoTooltip
               spec={{
-                title: "Телеметрия потоков и DPC",
-                mechanism:
-                  "Вычисляет дельты времени Idle, User, Kernel и DPC по каждому логическому потоку в реальном времени.",
+                title: t("Per-Thread Load & DPC Telemetry", "Телеметрия потоков и DPC"),
+                mechanism: t(
+                  "Computes Idle, User, Kernel, and DPC delta times per logical hardware thread in real time.",
+                  "Вычисляет дельты времени Idle, User, Kernel и DPC по каждому логическому потоку в реальном времени."
+                ),
                 apiOrKey: "ntdll.dll!NtQuerySystemInformation(SystemProcessorPerformanceInformation = 8)",
-                safetyNote: "Стандартный user-mode запрос производительности NT.",
+                safetyNote: t("Standard read-only NT performance counter query.", "Стандартный user-mode запрос производительности NT."),
               }}
             />
           </div>
@@ -301,18 +340,20 @@ export function CpuCoresPage({
             <span>Process Watchdog</span>
             <TechInfoTooltip
               spec={{
-                title: "Демон Process Watchdog",
-                mechanism:
-                  "Каждые 2 секунды отслеживает запущенные процессы и автоматически назначает CPU Sets, маски affinity и приоритет процессам из правил.",
+                title: t("Process Watchdog Daemon", "Демон Process Watchdog"),
+                mechanism: t(
+                  "Scans running processes every 2 seconds and automatically enforces CPU Sets, affinity masks, and process priority according to your rules.",
+                  "Каждые 2 секунды отслеживает запущенные процессы и автоматически назначает CPU Sets, маски affinity и приоритет процессам из правил."
+                ),
                 apiOrKey:
                   "kernel32.dll!SetProcessDefaultCpuSets + SetProcessAffinityMask + SetPriorityClass",
-                safetyNote: "Планирование только в user-mode; учитывает режим Dry-Run.",
+                safetyNote: t("User-mode scheduling only; respects Dry-Run mode.", "Планирование только в user-mode; учитывает режим Dry-Run."),
               }}
             />
           </div>
           <div className="mt-2 flex items-center justify-between">
             <span className="text-sm font-medium text-zinc-200">
-              Правил активно: {watchdog?.rules.filter((r) => r.enabled).length ?? 0}
+              {t("Active rules:", "Правил активно:")} {watchdog?.rules.filter((r) => r.enabled).length ?? 0}
             </span>
             <button
               type="button"
@@ -323,13 +364,13 @@ export function CpuCoresPage({
                   : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
               }`}
             >
-              {watchdog?.watchdog_enabled ? "Демон ВКЛ" : "Демон ВЫКЛ"}
+              {watchdog?.watchdog_enabled ? t("Daemon ON", "Демон ВКЛ") : t("Daemon OFF", "Демон ВЫКЛ")}
             </button>
           </div>
           <div className="mt-1 text-[11px] text-zinc-500 truncate">
             {watchdog?.active_gaming_rule_match
-              ? `Активная игра: ${watchdog.active_gaming_rule_match}`
-              : "Ожидание запущенных игр из правил"}
+              ? t(`Active game: ${watchdog.active_gaming_rule_match}`, `Активная игра: ${watchdog.active_gaming_rule_match}`)
+              : t("Watching for rule-matched games", "Ожидание запущенных игр из правил")}
           </div>
         </div>
       </div>
@@ -341,7 +382,7 @@ export function CpuCoresPage({
           onClick={() => setFeedback(null)}
           className="text-blue-300 hover:text-white text-[11px]"
         >
-          Скрыть
+          {t("Hide", "Скрыть")}
         </button>
       </AnimatedBanner>
 
@@ -362,15 +403,15 @@ export function CpuCoresPage({
                   <div className="flex items-center gap-2">
                     <Layers className="h-4 w-4 text-blue-400" />
                     <span className="text-sm font-semibold text-zinc-100">
-                      CCD / L3 Домен #{ccd.id}
+                      {t(`CCD / L3 Domain #${ccd.id}`, `CCD / L3 Домен #${ccd.id}`)}
                     </span>
                     <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                      L3: {(ccd.l3_cache_kb / 1024).toFixed(0)} МБ ({ccdCores.length} ядер)
+                      L3: {(ccd.l3_cache_kb / 1024).toFixed(0)} {t(`MB (${ccdCores.length} cores)`, `МБ (${ccdCores.length} ядер)`)}
                     </span>
                   </div>
                   <div className="flex items-center gap-3 text-[11px] text-zinc-400">
                     <span className="inline-flex items-center gap-1">
-                      <span className="h-2 w-2 rounded-full bg-amber-400" /> Золотое ядро
+                      <span className="h-2 w-2 rounded-full bg-amber-400" /> {t("Golden Core", "Золотое ядро")}
                     </span>
                     <span className="inline-flex items-center gap-1">
                       <span className="h-2 w-2 rounded-full bg-blue-400" /> P-Core
@@ -406,12 +447,12 @@ export function CpuCoresPage({
                       >
                         <div className="flex items-center justify-between gap-1">
                           <span className="text-xs font-semibold font-mono text-zinc-100">
-                            Ядро #{core.core_index}
+                            {t(`Core #${core.core_index}`, `Ядро #${core.core_index}`)}
                           </span>
                           {core.is_golden ? (
                             <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
                               <Crown className="h-2.5 w-2.5" />
-                              Топ #{core.golden_rank}
+                              {t(`Top #${core.golden_rank}`, `Топ #${core.golden_rank}`)}
                             </span>
                           ) : (
                             <span
@@ -432,16 +473,16 @@ export function CpuCoresPage({
                         </div>
 
                         <div className="mt-2.5 space-y-1.5">
-                          {core.threads.map((t) => {
-                            const sample = usageByLogical.get(t.logical_index);
+                          {core.threads.map((th) => {
+                            const sample = usageByLogical.get(th.logical_index);
                             const pct = sample?.usage ?? 0;
                             return (
-                              <div key={t.logical_index} className="space-y-0.5">
+                              <div key={th.logical_index} className="space-y-0.5">
                                 <div className="flex items-center justify-between text-[10px] font-mono">
                                   <span className="text-zinc-300">
-                                    CPU {t.logical_index}{" "}
+                                    CPU {th.logical_index}{" "}
                                     <span className="text-zinc-500">
-                                      {t.is_smt ? "(SMT)" : "(Физ)"}
+                                      {th.is_smt ? "(SMT)" : t("(Phys)", "(Физ)")}
                                     </span>
                                   </span>
                                   <span className="tabular-nums text-zinc-300">
@@ -453,7 +494,7 @@ export function CpuCoresPage({
                                     className={`h-full transition-all duration-300 ${
                                       core.is_golden
                                         ? "bg-amber-400"
-                                        : t.is_smt
+                                        : th.is_smt
                                           ? "bg-indigo-400/80"
                                           : "bg-emerald-400"
                                     }`}
@@ -488,41 +529,41 @@ export function CpuCoresPage({
                 <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
                   <div>
                     <div className="text-[11px] uppercase tracking-wider text-zinc-500">
-                      Инспектор ядра
+                      {t("Core Inspector", "Инспектор ядра")}
                     </div>
                     <h3 className="text-base font-semibold text-zinc-100 mt-0.5">
-                      Физическое ядро #{activeCore.core_index}
+                      {t(`Physical Core #${activeCore.core_index}`, `Физическое ядро #${activeCore.core_index}`)}
                     </h3>
                   </div>
                   {activeCore.is_golden && (
                     <span className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 border border-amber-500/40 px-2.5 py-1 text-xs font-semibold text-amber-300">
                       <Sparkles className="h-3.5 w-3.5" />
-                      Золотое #{activeCore.golden_rank}
+                      {t(`Golden #${activeCore.golden_rank}`, `Золотое #${activeCore.golden_rank}`)}
                     </span>
                   )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-2.5 text-xs">
                   <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-2.5">
-                    <div className="text-zinc-500 text-[11px]">Ранг CPPC</div>
+                    <div className="text-zinc-500 text-[11px]">{t("CPPC Rank", "Ранг CPPC")}</div>
                     <div className="font-mono font-semibold text-zinc-100 mt-0.5">
-                      #{activeCore.cppc_rank} из {topology?.physical_cores_count}
+                      #{activeCore.cppc_rank} {t("of", "из")} {topology?.physical_cores_count}
                     </div>
                   </div>
                   <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-2.5">
-                    <div className="text-zinc-500 text-[11px]">Sched / Eff класс</div>
+                    <div className="text-zinc-500 text-[11px]">{t("Sched / Eff Class", "Sched / Eff класс")}</div>
                     <div className="font-mono font-semibold text-zinc-100 mt-0.5">
                       {activeCore.scheduling_class} / {activeCore.efficiency_class}
                     </div>
                   </div>
                   <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-2.5">
-                    <div className="text-zinc-500 text-[11px]">Кэш L1 / L2</div>
+                    <div className="text-zinc-500 text-[11px]">{t("L1 / L2 Cache", "Кэш L1 / L2")}</div>
                     <div className="font-mono font-semibold text-zinc-100 mt-0.5">
-                      {activeCore.l1_cache_kb} КБ / {activeCore.l2_cache_kb} КБ
+                      {activeCore.l1_cache_kb} {t("KB", "КБ")} / {activeCore.l2_cache_kb} {t("KB", "КБ")}
                     </div>
                   </div>
                   <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-2.5">
-                    <div className="text-zinc-500 text-[11px]">L3 Домен / NUMA</div>
+                    <div className="text-zinc-500 text-[11px]">{t("L3 Domain / NUMA", "L3 Домен / NUMA")}</div>
                     <div className="font-mono font-semibold text-zinc-100 mt-0.5">
                       CCD {activeCore.ccd_index} · NUMA {activeCore.numa_node_index}
                     </div>
@@ -530,26 +571,28 @@ export function CpuCoresPage({
                 </div>
 
                 <div className="space-y-2">
-                  <div className="text-xs font-medium text-zinc-300">Потоки и CpuSet ID</div>
-                  {activeCore.threads.map((t) => {
-                    const sample = usageByLogical.get(t.logical_index);
+                  <div className="text-xs font-medium text-zinc-300">
+                    {t("Threads & CpuSet ID", "Потоки и CpuSet ID")}
+                  </div>
+                  {activeCore.threads.map((th) => {
+                    const sample = usageByLogical.get(th.logical_index);
                     return (
                       <div
-                        key={t.logical_index}
+                        key={th.logical_index}
                         className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 flex items-center justify-between text-xs font-mono"
                       >
                         <div>
-                          <span className="text-zinc-100">CPU {t.logical_index}</span>
+                          <span className="text-zinc-100">CPU {th.logical_index}</span>
                           <span className="ml-2 text-zinc-500">
-                            {t.is_smt ? "SMT-поток" : "Физический поток"}
+                            {th.is_smt ? t("SMT Thread", "SMT-поток") : t("Physical Thread", "Физический поток")}
                           </span>
                         </div>
                         <div className="text-right">
                           <div className="text-zinc-200">
-                            CpuSet 0x{t.cpu_set_id.toString(16).toUpperCase()}
+                            CpuSet 0x{th.cpu_set_id.toString(16).toUpperCase()}
                           </div>
                           <div className="text-[10.5px] text-emerald-400">
-                            Нагр. {(sample?.usage ?? 0).toFixed(1)}% · DPC{" "}
+                            {t("Load", "Нагр.")} {(sample?.usage ?? 0).toFixed(1)}% · DPC{" "}
                             {(sample?.dpc ?? 0).toFixed(2)}%
                           </div>
                         </div>
@@ -559,14 +602,23 @@ export function CpuCoresPage({
                 </div>
               </motion.div>
             ) : (
-              <div className="text-xs text-zinc-500">Выберите ядро слева для инспекции.</div>
+              <div className="text-xs text-zinc-500">
+                {t("Select a core on the left to inspect.", "Выберите ядро слева для инспекции.")}
+              </div>
             )}
           </AnimatePresence>
 
           <div className="mt-4 pt-3 border-t border-white/[0.08] text-[11px] text-zinc-400 leading-relaxed">
-            <strong className="text-zinc-200">Совет:</strong> не направляйте прерывания GPU на{" "}
-            <code className="text-amber-300">CPU 0</code>. Используйте «Золотые ядра» для игр и
-            выносите Discord / браузер на хвостовые потоки.
+            <strong className="text-zinc-200">{t("Tip:", "Совет:")}</strong>{" "}
+            {t(
+              "avoid routing GPU interrupts to ",
+              "не направляйте прерывания GPU на "
+            )}
+            <code className="text-amber-300">CPU 0</code>.{" "}
+            {t(
+              "Pin games to Physical/Golden Cores and offload Discord / browsers to tail threads.",
+              "Используйте «Золотые ядра» для игр и выносите Discord / браузер на хвостовые потоки."
+            )}
           </div>
         </div>
       </div>
@@ -575,19 +627,113 @@ export function CpuCoresPage({
       <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
         {/* Rule Builder & Saved Rules */}
         <div className="xl:col-span-2 rounded-xl border border-white/[0.08] bg-[#101116] p-4 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold text-zinc-100">Правила Watchdog</h3>
+              <h3 className="text-sm font-semibold text-zinc-100">{t("Watchdog Rules", "Правила Watchdog")}</h3>
               <p className="text-xs text-zinc-400">
-                Авто-закрепление игр на P-ядрах или разгрузка фона
+                {t(
+                  "Auto-pin games to P-Cores or offload background apps",
+                  "Авто-закрепление игр на P-ядрах или разгрузка фона"
+                )}
               </p>
             </div>
-            <Zap className="h-4 w-4 text-blue-400" />
+            <button
+              type="button"
+              disabled={scanningGames}
+              onClick={() => void handleScanLibraries()}
+              className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-blue-500/35 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/20 disabled:opacity-50"
+            >
+              <FolderSearch className="h-3.5 w-3.5" />
+              <span>
+                {scanningGames
+                  ? t("Scanning...", "Поиск...")
+                  : t("Scan Games", "Сканировать игры")}
+              </span>
+            </button>
           </div>
+
+          {installedGames !== null && (
+            <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-2.5 space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span>
+                  {t(
+                    `Installed Libraries (${installedGames.length} found)`,
+                    `Установленные игры (${installedGames.length})`
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setInstalledGames(null)}
+                  className="text-zinc-500 hover:text-zinc-300"
+                >
+                  {t("Hide", "Скрыть")}
+                </button>
+              </div>
+              {installedGames.length === 0 ? (
+                <div className="text-[11px] text-zinc-500 py-1">
+                  {t(
+                    "No Steam / Epic / Riot manifests detected.",
+                    "Манифесты Steam / Epic / Riot не найдены."
+                  )}
+                </div>
+              ) : (
+                <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                  {installedGames.map((g) => {
+                    const added = savedExeSet.has(g.exe_name.toLowerCase());
+                    return (
+                      <div
+                        key={`${g.launcher}-${g.exe_name}`}
+                        className="flex items-center justify-between gap-2 rounded border border-white/[0.06] bg-[#101116] px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-zinc-100 font-medium truncate">{g.name}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[9.5px] font-mono text-zinc-400">
+                              {g.launcher}
+                            </span>
+                            {g.auto_recognized && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-[9.5px] font-mono text-emerald-300">
+                                Auto
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-[10px] text-zinc-500 truncate">
+                            {g.exe_name}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={added}
+                          onClick={() =>
+                            void handleQuickPresetAdd({
+                              labelEn: g.name,
+                              labelRu: g.name,
+                              exe_name: g.exe_name,
+                              preset: { type: "pure_physical" },
+                              trigger_gaming_timer: true,
+                            })
+                          }
+                          className={`shrink-0 rounded px-2 py-0.5 text-[10.5px] border ${
+                            added
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                              : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
+                          }`}
+                        >
+                          {added ? t("Added", "В списке") : t("+ Rule", "+ Правило")}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* One-Click Popular Game Presets */}
           <div className="space-y-1.5">
-            <div className="text-[11px] text-zinc-400">Быстрые пресеты игр (1 клик):</div>
+            <div className="text-[11px] text-zinc-400">
+              {t("1-Click Quick Presets:", "Быстрые пресеты игр (1 клик):")}
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {QUICK_GAME_PRESETS.map((item) => {
                 const added = savedExeSet.has(item.exe_name.toLowerCase());
@@ -608,7 +754,7 @@ export function CpuCoresPage({
                     ) : (
                       <Plus className="h-3 w-3 text-blue-400" />
                     )}
-                    <span>{item.label}</span>
+                    <span>{isEn ? item.labelEn : item.labelRu}</span>
                   </motion.button>
                 );
               })}
@@ -621,34 +767,42 @@ export function CpuCoresPage({
           >
             <div>
               <label className="block text-[11px] text-zinc-400 mb-1">
-                Исполняемый файл (`.exe`)
+                {t("Executable (.exe)", "Исполняемый файл (.exe)")}
               </label>
               <input
                 type="text"
                 value={exeInput}
                 onChange={(e) => setExeInput(e.target.value)}
-                placeholder="например cs2.exe, discord.exe"
+                placeholder={t("e.g. cs2.exe, discord.exe", "например cs2.exe, discord.exe")}
                 className="w-full rounded-lg border border-zinc-700 bg-[#090A0D] px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
               />
             </div>
 
             <div>
-              <label className="block text-[11px] text-zinc-400 mb-1">Пресет планирования</label>
+              <label className="block text-[11px] text-zinc-400 mb-1">
+                {t("Scheduling Preset", "Пресет планирования")}
+              </label>
               <select
                 value={presetType}
                 onChange={(e) => setPresetType(e.target.value as WatchdogPreset["type"])}
                 className="w-full rounded-lg border border-zinc-700 bg-[#090A0D] px-3 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
               >
-                <option value="pure_physical">Pure Physical (без SMT) · High Priority</option>
-                <option value="golden_cores">Golden Cores (CPPC Топ-N) · High</option>
-                <option value="background_offload">Фоновая разгрузка (E-Cores / хвост)</option>
-                <option value="custom">Своя маска потоков</option>
+                <option value="pure_physical">
+                  {t("Pure Physical (no SMT) · High Priority", "Pure Physical (без SMT) · High Priority")}
+                </option>
+                <option value="golden_cores">
+                  {t("Golden Cores (CPPC Top-N) · High", "Golden Cores (CPPC Топ-N) · High")}
+                </option>
+                <option value="background_offload">
+                  {t("Background Offload (E-Cores / tail)", "Фоновая разгрузка (E-Cores / хвост)")}
+                </option>
+                <option value="custom">{t("Custom thread mask", "Своя маска потоков")}</option>
               </select>
             </div>
 
             {presetType === "golden_cores" && (
               <div className="flex items-center justify-between text-xs">
-                <span className="text-zinc-400">Топ Golden P-Cores:</span>
+                <span className="text-zinc-400">{t("Top Golden P-Cores:", "Топ Golden P-Cores:")}</span>
                 <input
                   type="number"
                   min={1}
@@ -686,22 +840,22 @@ export function CpuCoresPage({
                   onChange={(e) => setCustomPriority(e.target.value as ProcessPriority)}
                   className="w-full rounded border border-zinc-700 bg-[#090A0D] px-2 py-1 text-xs text-zinc-200"
                 >
-                  <option value="high">Высокий (High)</option>
-                  <option value="above_normal">Выше среднего (Above Normal)</option>
-                  <option value="normal">Обычный (Normal)</option>
-                  <option value="below_normal">Ниже среднего (Below Normal)</option>
-                  <option value="idle">Низкий (Idle)</option>
+                  <option value="high">High</option>
+                  <option value="above_normal">Above Normal</option>
+                  <option value="normal">Normal</option>
+                  <option value="below_normal">Below Normal</option>
+                  <option value="idle">Idle</option>
                 </select>
               </div>
             )}
 
             <div className="flex items-center justify-between text-xs text-zinc-300">
-              <span>Авто-таймер 0.5 мс при запуске процесса</span>
+              <span>{t("Auto 0.5 ms timer on launch", "Авто-таймер 0.5 мс при запуске процесса")}</span>
               <ToggleSwitch
                 checked={triggerTimer}
                 onChange={setTriggerTimer}
                 accent="blue"
-                ariaLabel="Авто-таймер 0.5 мс при запуске процесса"
+                ariaLabel={t("Auto 0.5 ms timer on launch", "Авто-таймер 0.5 мс при запуске процесса")}
               />
             </div>
 
@@ -710,14 +864,17 @@ export function CpuCoresPage({
               className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-500/20 border border-blue-500/40 px-3 py-1.5 text-xs font-semibold text-blue-200 hover:bg-blue-500/30"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Сохранить правило</span>
+              <span>{t("Save Rule", "Сохранить правило")}</span>
             </button>
           </form>
 
           <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
             {(watchdog?.rules ?? []).length === 0 ? (
               <div className="text-xs text-zinc-500 text-center py-4 border border-dashed border-white/[0.08] rounded-lg">
-                Правил пока нет — выберите пресет игры выше или процесс справа.
+                {t(
+                  "No rules yet — pick a preset above or a process on the right.",
+                  "Правил пока нет — выберите пресет игры выше или процесс справа."
+                )}
               </div>
             ) : (
               <AnimatePresence initial={false}>
@@ -738,16 +895,16 @@ export function CpuCoresPage({
                         </span>
                         {rule.trigger_gaming_timer && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300">
-                            0.5мс
+                            {t("0.5ms", "0.5мс")}
                           </span>
                         )}
                       </div>
                       <div className="text-[11px] text-zinc-400 truncate">
-                        {formatPreset(rule.preset)}
+                        {formatPreset(rule.preset, isEn)}
                       </div>
                       {rule.last_applied && (
                         <div className="text-[10px] font-mono text-emerald-400 mt-0.5">
-                          Применено: {rule.last_applied} (PID {rule.last_pid})
+                          {t("Applied:", "Применено:")} {rule.last_applied} (PID {rule.last_pid})
                         </div>
                       )}
                     </div>
@@ -755,7 +912,7 @@ export function CpuCoresPage({
                       type="button"
                       onClick={() => onDeleteRule(rule.id)}
                       className="p-1.5 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10"
-                      title="Удалить правило"
+                      title={t("Delete rule", "Удалить правило")}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -770,9 +927,14 @@ export function CpuCoresPage({
         <div className="xl:col-span-3 rounded-xl border border-white/[0.08] bg-[#101116] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="text-sm font-semibold text-zinc-100">Запущенные процессы</h3>
+              <h3 className="text-sm font-semibold text-zinc-100">
+                {t("Running Processes", "Запущенные процессы")}
+              </h3>
               <p className="text-xs text-zinc-400">
-                Мгновенное применение CPU Sets / Affinity или выбор для правила
+                {t(
+                  "Apply CPU Sets / Affinity immediately or populate a Watchdog rule",
+                  "Мгновенное применение CPU Sets / Affinity или выбор для правила"
+                )}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -782,7 +944,7 @@ export function CpuCoresPage({
                   type="text"
                   value={procFilter}
                   onChange={(e) => setProcFilter(e.target.value)}
-                  placeholder="Поиск процесса или PID..."
+                  placeholder={t("Filter process or PID...", "Поиск процесса или PID...")}
                   className="rounded-lg border border-zinc-700 bg-[#090A0D] pl-8 pr-3 py-1 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
                 />
               </div>
@@ -805,7 +967,7 @@ export function CpuCoresPage({
                 >
                   <RefreshCw className="h-3 w-3" />
                 </motion.span>
-                <span>Обновить</span>
+                <span>{t("Refresh", "Обновить")}</span>
               </motion.button>
             </div>
           </div>
@@ -814,12 +976,12 @@ export function CpuCoresPage({
             <table className="w-full text-left text-xs">
               <thead className="sticky top-0 bg-[#16161c] text-[11px] text-zinc-400 border-b border-white/[0.08]">
                 <tr>
-                  <th className="py-2 px-3 font-medium">Процесс</th>
+                  <th className="py-2 px-3 font-medium">{t("Process", "Процесс")}</th>
                   <th className="py-2 px-2 font-medium">PID</th>
-                  <th className="py-2 px-2 font-medium">ОЗУ</th>
-                  <th className="py-2 px-2 font-medium">Приоритет</th>
-                  <th className="py-2 px-2 font-medium">Маска</th>
-                  <th className="py-2 px-3 font-medium text-right">Действия</th>
+                  <th className="py-2 px-2 font-medium">{t("RAM", "ОЗУ")}</th>
+                  <th className="py-2 px-2 font-medium">{t("Priority", "Приоритет")}</th>
+                  <th className="py-2 px-2 font-medium">{t("Mask", "Маска")}</th>
+                  <th className="py-2 px-3 font-medium text-right">{t("Actions", "Действия")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/70">
@@ -830,20 +992,23 @@ export function CpuCoresPage({
                         type="button"
                         onClick={() => setExeInput(proc.name)}
                         className="hover:text-blue-300 text-left truncate"
-                        title="Нажмите, чтобы подставить в правило Watchdog"
+                        title={t(
+                          "Click to prefill Watchdog rule input",
+                          "Нажмите, чтобы подставить в правило Watchdog"
+                        )}
                       >
                         {proc.name}
                       </button>
                     </td>
                     <td className="py-2 px-2 font-mono text-zinc-400 tabular-nums">{proc.pid}</td>
                     <td className="py-2 px-2 font-mono text-zinc-300 tabular-nums">
-                      {proc.memory_mb.toFixed(0)} МБ
+                      {proc.memory_mb.toFixed(0)} {t("MB", "МБ")}
                     </td>
                     <td className="py-2 px-2 text-zinc-300">{proc.priority_label}</td>
                     <td className="py-2 px-2 font-mono text-zinc-400">
                       {proc.affinity_mask !== null
                         ? `0x${proc.affinity_mask.toString(16).toUpperCase()}`
-                        : "Защищён"}
+                        : t("Protected", "Защищён")}
                     </td>
                     <td className="py-2 px-3 text-right whitespace-nowrap space-x-1">
                       <button
@@ -852,9 +1017,12 @@ export function CpuCoresPage({
                           handleApplyNow(proc.pid, proc.name, { type: "pure_physical" })
                         }
                         className="inline-flex items-center gap-1 rounded border border-blue-500/35 bg-blue-500/10 px-2 py-0.5 text-[10.5px] text-blue-300 hover:bg-blue-500/20"
-                        title="Физические P-ядра (без SMT) + Высокий приоритет"
+                        title={t(
+                          "Physical P-Cores (no SMT) + High Priority",
+                          "Физические P-ядра (без SMT) + Высокий приоритет"
+                        )}
                       >
-                        <Play className="h-2.5 w-2.5" /> Физ
+                        <Play className="h-2.5 w-2.5" /> {t("Phys", "Физ")}
                       </button>
                       <button
                         type="button"
@@ -862,7 +1030,7 @@ export function CpuCoresPage({
                           handleApplyNow(proc.pid, proc.name, { type: "golden_cores", top_n: 4 })
                         }
                         className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10.5px] text-amber-300 hover:bg-amber-500/20"
-                        title="Топ-4 CPPC2 Золотых ядра"
+                        title={t("Top-4 CPPC2 Golden Cores", "Топ-4 CPPC2 Золотых ядра")}
                       >
                         Gold
                       </button>
@@ -872,9 +1040,12 @@ export function CpuCoresPage({
                           handleApplyNow(proc.pid, proc.name, { type: "background_offload" })
                         }
                         className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800/80 px-2 py-0.5 text-[10.5px] text-zinc-300 hover:bg-zinc-700"
-                        title="Вынести на E-ядра / хвостовые потоки"
+                        title={t(
+                          "Offload to E-Cores / tail threads",
+                          "Вынести на E-ядра / хвостовые потоки"
+                        )}
                       >
-                        Фон
+                        {t("Offload", "Фон")}
                       </button>
                     </td>
                   </tr>

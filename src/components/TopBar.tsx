@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { BellOff, Lock, ShieldAlert, ShieldCheck, TerminalSquare, Zap } from "lucide-react";
 import { APEX_EASE } from "./UiMotion";
+import { useLang } from "../lib/i18n";
 import type { AppSettings, SafetyStatus } from "../types/apex";
 
 interface TopBarProps {
@@ -24,6 +25,7 @@ export function TopBar({
   onToggleSilentMode,
   onToggleGamingMode,
 }: TopBarProps) {
+  const { t } = useLang();
   const isElevated = safety?.is_elevated ?? false;
   const dryRun = safety?.dry_run ?? true;
   const silent = settings?.silent_mode ?? false;
@@ -49,7 +51,7 @@ export function TopBar({
         {isElevated ? (
           <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300">
             <ShieldCheck className="h-3.5 w-3.5" />
-            <span>Админ</span>
+            <span>{t("Admin", "Админ")}</span>
           </div>
         ) : (
           <motion.button
@@ -60,7 +62,7 @@ export function TopBar({
             className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-200 hover:bg-amber-500/20"
           >
             <ShieldAlert className="h-3.5 w-3.5" />
-            <span>Повысить права</span>
+            <span>{t("Elevate", "Повысить права")}</span>
           </motion.button>
         )}
 
@@ -69,7 +71,10 @@ export function TopBar({
           whileHover={{ y: -1 }}
           whileTap={{ scale: 0.95 }}
           onClick={onToggleSilentMode}
-          title="Тихий режим: без всплывающих уведомлений и звуковых сигналов"
+          title={t(
+            "Silent mode: suppresses toast notifications and alerts",
+            "Тихий режим: без всплывающих уведомлений и звуковых сигналов"
+          )}
           className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
             silent
               ? "border-blue-500/40 bg-blue-500/15 text-blue-200"
@@ -77,7 +82,7 @@ export function TopBar({
           }`}
         >
           <BellOff className="h-3.5 w-3.5" />
-          <span>{silent ? "Тихий" : "Обычный"}</span>
+          <span>{silent ? t("Silent", "Тихий") : t("Normal", "Обычный")}</span>
         </motion.button>
 
         <motion.button
@@ -85,7 +90,10 @@ export function TopBar({
           whileHover={{ y: -1 }}
           whileTap={{ scale: 0.95 }}
           onClick={onToggleDryRun}
-          title="Dry-Run симулирует записи в реестр без изменений ОС"
+          title={t(
+            "Dry-Run simulates registry writes without modifying Windows",
+            "Dry-Run симулирует записи в реестр без изменений ОС"
+          )}
           className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
             dryRun
               ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
@@ -108,7 +116,7 @@ export function TopBar({
           }`}
         >
           <Zap className={`h-3.5 w-3.5 ${gamingModeActive ? "text-emerald-300" : ""}`} />
-          <span>{gamingModeActive ? "Boost ВКЛ" : "Boost"}</span>
+          <span>{gamingModeActive ? t("Boost ON", "Boost ВКЛ") : "Boost"}</span>
         </motion.button>
       </div>
     </header>

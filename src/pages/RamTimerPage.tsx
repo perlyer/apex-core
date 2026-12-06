@@ -3,6 +3,7 @@ import { motion } from "framer-motion";
 import { Activity, Clock, Gauge, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
 import { AnimatedBanner, ToggleSwitch } from "../components/UiMotion";
+import { useLang } from "../lib/i18n";
 import type {
   AutoPurgeConfig,
   MemorySnapshot,
@@ -47,6 +48,7 @@ export function RamTimerPage({
   onToggleAutoTimerForGames,
   onToggleGlobalTimer,
 }: RamTimerPageProps) {
+  const { t } = useLang();
   const [purgeBanner, setPurgeBanner] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [standbyThresh, setStandbyThresh] = useState<number | null>(null);
@@ -96,7 +98,10 @@ export function RamTimerPage({
       setFreeThresh(saved.free_threshold_mb);
       setCooldownSecs(saved.cooldown_secs);
       setPurgeBanner(
-        `Пороги Smart Auto-Purge сохранены (вкл=${saved.enabled}, Standby > ${saved.standby_threshold_mb} МБ И Free < ${saved.free_threshold_mb} МБ)`
+        t(
+          `Smart Auto-Purge thresholds saved (enabled=${saved.enabled}, Standby > ${saved.standby_threshold_mb} MB AND Free < ${saved.free_threshold_mb} MB)`,
+          `Пороги Smart Auto-Purge сохранены (вкл=${saved.enabled}, Standby > ${saved.standby_threshold_mb} МБ И Free < ${saved.free_threshold_mb} МБ)`
+        )
       );
     } catch (err) {
       setErrorMsg(String(err));
@@ -106,7 +111,13 @@ export function RamTimerPage({
   async function handleTimerToggle(enable: boolean, ms: number) {
     setErrorMsg(null);
     try {
-      await onSetTimer(ms, enable, enable ? `Ручное удержание ${ms.toFixed(3)} мс` : "Ручной сброс");
+      await onSetTimer(
+        ms,
+        enable,
+        enable
+          ? t(`Manual hold ${ms.toFixed(3)} ms`, `Ручное удержание ${ms.toFixed(3)} мс`)
+          : t("Manual release", "Ручной сброс")
+      );
     } catch (err) {
       setErrorMsg(String(err));
     }
@@ -131,14 +142,14 @@ export function RamTimerPage({
       <AnimatedBanner show={Boolean(purgeBanner)} tone="blue" className="flex items-center justify-between">
         <span className="font-mono">{purgeBanner}</span>
         <button type="button" onClick={() => setPurgeBanner(null)} className="underline text-[11px]">
-          Скрыть
+          {t("Hide", "Скрыть")}
         </button>
       </AnimatedBanner>
 
       <AnimatedBanner show={Boolean(errorMsg)} tone="red" className="flex items-center justify-between">
         <span>{errorMsg}</span>
         <button type="button" onClick={() => setErrorMsg(null)} className="underline text-[11px]">
-          Скрыть
+          {t("Hide", "Скрыть")}
         </button>
       </AnimatedBanner>
 
@@ -148,26 +159,38 @@ export function RamTimerPage({
           <div>
             <div className="flex items-center gap-2 text-xs text-zinc-400">
               <Activity className="h-4 w-4 text-emerald-400" />
-              <span>Распределение физической памяти (PDH + GlobalMemoryStatusEx)</span>
+              <span>
+                {t(
+                  "Physical Memory Allocation (PDH + GlobalMemoryStatusEx)",
+                  "Распределение физической памяти (PDH + GlobalMemoryStatusEx)"
+                )}
+              </span>
             </div>
             <h2 className="text-lg font-semibold text-zinc-100 mt-1 font-mono tabular-nums">
-              {memory ? `${(memory.total_mb / 1024).toFixed(1)} ГБ (${memory.total_mb} МБ)` : "Сканирование..."}
+              {memory
+                ? `${(memory.total_mb / 1024).toFixed(1)} ${t("GB", "ГБ")} (${memory.total_mb} ${t("MB", "МБ")})`
+                : t("Scanning...", "Сканирование...")}
             </h2>
           </div>
 
           <div className="flex items-center gap-2">
             <TechInfoTooltip
               spec={{
-                title: "Списки страниц памяти и Standby-кэш",
-                mechanism:
-                  "Считывает занятую память через GlobalMemoryStatusEx и точные размеры списков страниц ядра (Standby Core/Normal/Reserve, Modified, Free & Zero) через английские PDH-счётчики.",
+                title: t("Memory Page Lists & Standby Cache", "Списки страниц памяти и Standby-кэш"),
+                mechanism: t(
+                  "Reads active memory load via GlobalMemoryStatusEx and exact kernel page-list counters (Standby Core/Normal/Reserve, Modified, Free & Zero) via locale-independent English PDH counters.",
+                  "Считывает занятую память через GlobalMemoryStatusEx и точные размеры списков страниц ядра (Standby Core/Normal/Reserve, Modified, Free & Zero) через английские PDH-счётчики."
+                ),
                 apiOrKey:
                   "kernel32!GlobalMemoryStatusEx + pdh!PdhAddEnglishCounterW(\\Memory\\Standby Cache * Bytes)",
-                safetyNote: "Телеметрия только для чтения; работает на любой локали Windows.",
+                safetyNote: t(
+                  "Read-only telemetry; works consistently across all Windows UI locales.",
+                  "Телеметрия только для чтения; работает на любой локали Windows."
+                ),
               }}
             />
             <span className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-white/[0.08] text-xs font-mono text-zinc-200">
-              Занято: {memory?.memory_load_pct ?? 0}%
+              {t("Used:", "Занято:")} {memory?.memory_load_pct ?? 0}%
             </span>
           </div>
         </div>
@@ -178,40 +201,46 @@ export function RamTimerPage({
             <div
               className="bg-blue-500 transition-all duration-300"
               style={{ width: `${Math.min(100, inUsePct)}%` }}
-              title={`Активна: ${memory?.in_use_mb ?? 0} МБ`}
+              title={t(`In Use: ${memory?.in_use_mb ?? 0} MB`, `Активна: ${memory?.in_use_mb ?? 0} МБ`)}
             />
             <div
               className="bg-amber-400 transition-all duration-300"
               style={{ width: `${Math.min(100, standbyPct)}%` }}
-              title={`Standby кэш: ${memory?.standby_total_mb ?? 0} МБ`}
+              title={t(
+                `Standby Cache: ${memory?.standby_total_mb ?? 0} MB`,
+                `Standby кэш: ${memory?.standby_total_mb ?? 0} МБ`
+              )}
             />
             <div
               className="bg-rose-400 transition-all duration-300"
               style={{ width: `${Math.min(100, modifiedPct)}%` }}
-              title={`Modified: ${memory?.modified_mb ?? 0} МБ`}
+              title={`Modified: ${memory?.modified_mb ?? 0} ${t("MB", "МБ")}`}
             />
             <div
               className="bg-emerald-400 transition-all duration-300"
               style={{ width: `${Math.min(100, freePct)}%` }}
-              title={`Свободно (Free & Zero): ${memory?.free_mb ?? 0} МБ`}
+              title={t(
+                `Free & Zero: ${memory?.free_mb ?? 0} MB`,
+                `Свободно (Free & Zero): ${memory?.free_mb ?? 0} МБ`
+              )}
             />
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-3">
               <div className="flex items-center gap-1.5 text-zinc-400">
-                <span className="h-2 w-2 rounded-full bg-blue-500" /> Активная (In Use)
+                <span className="h-2 w-2 rounded-full bg-blue-500" /> {t("In Use", "Активная (In Use)")}
               </div>
               <div className="font-mono font-semibold text-zinc-100 mt-1 tabular-nums">
-                {memory?.in_use_mb ?? 0} МБ
+                {memory?.in_use_mb ?? 0} {t("MB", "МБ")}
               </div>
             </div>
             <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-3">
               <div className="flex items-center gap-1.5 text-zinc-400">
-                <span className="h-2 w-2 rounded-full bg-amber-400" /> Standby кэш
+                <span className="h-2 w-2 rounded-full bg-amber-400" /> {t("Standby Cache", "Standby кэш")}
               </div>
               <div className="font-mono font-semibold text-amber-300 mt-1 tabular-nums">
-                {memory?.standby_total_mb ?? 0} МБ
+                {memory?.standby_total_mb ?? 0} {t("MB", "МБ")}
               </div>
               <div className="text-[10px] font-mono text-zinc-500 mt-0.5">
                 C:{memory?.standby_core_mb ?? 0} · N:{memory?.standby_normal_mb ?? 0} · R:
@@ -220,18 +249,18 @@ export function RamTimerPage({
             </div>
             <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-3">
               <div className="flex items-center gap-1.5 text-zinc-400">
-                <span className="h-2 w-2 rounded-full bg-rose-400" /> Modified список
+                <span className="h-2 w-2 rounded-full bg-rose-400" /> {t("Modified List", "Modified список")}
               </div>
               <div className="font-mono font-semibold text-zinc-100 mt-1 tabular-nums">
-                {memory?.modified_mb ?? 0} МБ
+                {memory?.modified_mb ?? 0} {t("MB", "МБ")}
               </div>
             </div>
             <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-3">
               <div className="flex items-center gap-1.5 text-zinc-400">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" /> Свободно (Free)
+                <span className="h-2 w-2 rounded-full bg-emerald-400" /> {t("Free & Zero", "Свободно (Free)")}
               </div>
               <div className="font-mono font-semibold text-emerald-300 mt-1 tabular-nums">
-                {memory?.free_mb ?? 0} МБ
+                {memory?.free_mb ?? 0} {t("MB", "МБ")}
               </div>
             </div>
           </div>
@@ -240,10 +269,12 @@ export function RamTimerPage({
         {/* SVG Rolling Timeline Chart */}
         <div className="rounded-lg border border-white/[0.08] bg-[#090A0D] p-3">
           <div className="flex items-center justify-between text-[11px] text-zinc-400 mb-2">
-            <span>История памяти (последние {history.length} сек)</span>
+            <span>
+              {t(`Memory History (last ${history.length}s)`, `История памяти (последние ${history.length} сек)`)}
+            </span>
             <div className="flex items-center gap-4 font-mono">
-              <span className="text-blue-400">── Активная</span>
-              <span className="text-amber-400">── Standby кэш</span>
+              <span className="text-blue-400">── {t("In Use", "Активная")}</span>
+              <span className="text-amber-400">── {t("Standby Cache", "Standby кэш")}</span>
             </div>
           </div>
           <svg viewBox="0 0 600 110" className="w-full h-28 overflow-visible">
@@ -277,20 +308,28 @@ export function RamTimerPage({
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-sm font-semibold text-zinc-100">
-                Standby List и Умная автоочистка
+                {t("Standby List & Smart Auto-Purge", "Standby List и Умная автоочистка")}
               </h3>
               <p className="text-xs text-zinc-400">
-                Сброс устаревших страниц Standby только при нехватке свободной ОЗУ
+                {t(
+                  "Purges stale Standby pages only when free memory drops below threshold",
+                  "Сброс устаревших страниц Standby только при нехватке свободной ОЗУ"
+                )}
               </p>
             </div>
             <TechInfoTooltip
               spec={{
-                title: "Очистка Standby List и Working Sets",
-                mechanism:
-                  "Запрашивает привилегию SeProfileSingleProcessPrivilege и вызывает NtSetSystemInformation(SystemMemoryListInformation = 80) с командой MemoryPurgeStandbyList (4).",
+                title: t("Standby List & Working Sets Purge", "Очистка Standby List и Working Sets"),
+                mechanism: t(
+                  "Acquires SeProfileSingleProcessPrivilege and invokes NtSetSystemInformation(SystemMemoryListInformation = 80) with MemoryPurgeStandbyList (4).",
+                  "Запрашивает привилегию SeProfileSingleProcessPrivilege и вызывает NtSetSystemInformation(SystemMemoryListInformation = 80) с командой MemoryPurgeStandbyList (4)."
+                ),
                 apiOrKey:
                   "ntdll.dll!NtSetSystemInformation(80) + advapi32!AdjustTokenPrivileges",
-                safetyNote: "Стандартный API диспетчера памяти Windows; требует прав Администратора в Live.",
+                safetyNote: t(
+                  "Standard Windows memory manager API; requires Admin rights in Live mode.",
+                  "Стандартный API диспетчера памяти Windows; требует прав Администратора в Live."
+                ),
               }}
             />
           </div>
@@ -304,7 +343,7 @@ export function RamTimerPage({
               className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-2 text-xs font-semibold text-blue-200 hover:bg-blue-500/25"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              <span>Очистить Standby</span>
+              <span>{t("Purge Standby", "Очистить Standby")}</span>
             </motion.button>
             <motion.button
               type="button"
@@ -322,7 +361,7 @@ export function RamTimerPage({
               onClick={() => runPurge("working_sets")}
               className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
             >
-              <span>Сброс Working Sets</span>
+              <span>{t("Empty Working Sets", "Сброс Working Sets")}</span>
             </motion.button>
           </div>
 
@@ -331,18 +370,18 @@ export function RamTimerPage({
               <div className="flex items-center gap-2">
                 <Sparkles className="h-4 w-4 text-emerald-400" />
                 <span className="text-xs font-semibold text-zinc-100">
-                  Умный Auto-Purge (двойной порог)
+                  {t("Smart Auto-Purge (Dual Threshold)", "Умный Auto-Purge (двойной порог)")}
                 </span>
               </div>
               <div className="flex items-center gap-2">
                 <span className={`text-[11px] font-mono ${effectiveCfg.enabled ? "text-emerald-300" : "text-zinc-500"}`}>
-                  {effectiveCfg.enabled ? "ВКЛ" : "ВЫКЛ"}
+                  {effectiveCfg.enabled ? t("ON", "ВКЛ") : t("OFF", "ВЫКЛ")}
                 </span>
                 <ToggleSwitch
                   checked={effectiveCfg.enabled}
                   onChange={(next) => saveGuard(next)}
                   accent="emerald"
-                  ariaLabel="Умный Auto-Purge"
+                  ariaLabel={t("Smart Auto-Purge", "Умный Auto-Purge")}
                 />
               </div>
             </div>
@@ -350,7 +389,7 @@ export function RamTimerPage({
             <div className="grid grid-cols-3 gap-2.5 text-xs">
               <div>
                 <label className="block text-[10.5px] text-zinc-400 mb-1">
-                  Если Standby &gt; (МБ)
+                  {t("If Standby > (MB)", "Если Standby > (МБ)")}
                 </label>
                 <input
                   type="number"
@@ -363,7 +402,7 @@ export function RamTimerPage({
               </div>
               <div>
                 <label className="block text-[10.5px] text-zinc-400 mb-1">
-                  И Свободно &lt; (МБ)
+                  {t("AND Free < (MB)", "И Свободно < (МБ)")}
                 </label>
                 <input
                   type="number"
@@ -375,7 +414,9 @@ export function RamTimerPage({
                 />
               </div>
               <div>
-                <label className="block text-[10.5px] text-zinc-400 mb-1">Пауза (сек)</label>
+                <label className="block text-[10.5px] text-zinc-400 mb-1">
+                  {t("Cooldown (sec)", "Пауза (сек)")}
+                </label>
                 <input
                   type="number"
                   min={10}
@@ -394,15 +435,21 @@ export function RamTimerPage({
                 }`}
               >
                 {triggerReady
-                  ? "Условие сработало (Standby высокий и Free низкий)"
-                  : "Соотношение кэша в норме — очистка не требуется"}
+                  ? t(
+                      "Threshold triggered (Standby high & Free low)",
+                      "Условие сработало (Standby высокий и Free низкий)"
+                    )
+                  : t(
+                      "Cache ratio healthy — no purge needed",
+                      "Соотношение кэша в норме — очистка не требуется"
+                    )}
               </span>
               <button
                 type="button"
                 onClick={() => saveGuard()}
                 className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs text-zinc-200 hover:border-blue-500/50"
               >
-                Сохранить пороги
+                {t("Save Thresholds", "Сохранить пороги")}
               </button>
             </div>
           </div>
@@ -413,20 +460,25 @@ export function RamTimerPage({
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-sm font-semibold text-zinc-100">
-                Системный таймер (NTAPI)
+                {t("System Timer (NTAPI)", "Системный таймер (NTAPI)")}
               </h3>
               <p className="text-xs text-zinc-400">
-                Высокоточный квант планировщика (0.500 мс) на время игры
+                {t(
+                  "High-precision scheduler quantum (0.500 ms) during gameplay",
+                  "Высокоточный квант планировщика (0.500 мс) на время игры"
+                )}
               </p>
             </div>
             <TechInfoTooltip
               spec={{
-                title: "Таймер NTAPI и GlobalTimerResolutionRequests",
-                mechanism:
-                  "Запрашивает аппаратные границы таймера и удерживает квант 0.500 мс (5000 x 100 нс) через NtSetTimerResolution. При выходе всегда освобождает дескриптор.",
+                title: t("NTAPI Timer & GlobalTimerResolutionRequests", "Таймер NTAPI и GlobalTimerResolutionRequests"),
+                mechanism: t(
+                  "Queries hardware timer bounds and holds a 0.500 ms (5000 x 100 ns) quantum via NtSetTimerResolution. Always releases the handle on exit.",
+                  "Запрашивает аппаратные границы таймера и удерживает квант 0.500 мс (5000 x 100 нс) через NtSetTimerResolution. При выходе всегда освобождает дескриптор."
+                ),
                 apiOrKey:
                   "ntdll.dll!NtQueryTimerResolution + NtSetTimerResolution | HKLM\\...\\GlobalTimerResolutionRequests",
-                safetyNote: "Автоматически освобождается при закрытии (RunEvent::Exit).",
+                safetyNote: t("Automatically released on exit (RunEvent::Exit).", "Автоматически освобождается при закрытии (RunEvent::Exit)."),
               }}
             />
           </div>
@@ -434,24 +486,24 @@ export function RamTimerPage({
           <div className="grid grid-cols-3 gap-3 text-xs">
             <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
               <div className="text-zinc-400 flex items-center gap-1">
-                <Clock className="h-3.5 w-3.5 text-blue-400" /> Текущий
+                <Clock className="h-3.5 w-3.5 text-blue-400" /> {t("Current", "Текущий")}
               </div>
               <div className="font-mono text-base font-semibold text-blue-300 mt-1 tabular-nums">
-                {timer ? `${timer.current_ms.toFixed(3)} мс` : "—"}
+                {timer ? `${timer.current_ms.toFixed(3)} ${t("ms", "мс")}` : "—"}
               </div>
             </div>
             <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
               <div className="text-zinc-400 flex items-center gap-1">
-                <Gauge className="h-3.5 w-3.5 text-emerald-400" /> Макс. точность
+                <Gauge className="h-3.5 w-3.5 text-emerald-400" /> {t("Max Precision", "Макс. точность")}
               </div>
               <div className="font-mono text-base font-semibold text-zinc-100 mt-1 tabular-nums">
-                {timer ? `${timer.max_ms.toFixed(3)} мс` : "—"}
+                {timer ? `${timer.max_ms.toFixed(3)} ${t("ms", "мс")}` : "—"}
               </div>
             </div>
             <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
-              <div className="text-zinc-400">Сток ОС</div>
+              <div className="text-zinc-400">{t("OS Default", "Сток ОС")}</div>
               <div className="font-mono text-base font-semibold text-zinc-300 mt-1 tabular-nums">
-                {timer ? `${timer.min_ms.toFixed(3)} мс` : "—"}
+                {timer ? `${timer.min_ms.toFixed(3)} ${t("ms", "мс")}` : "—"}
               </div>
             </div>
           </div>
@@ -460,11 +512,14 @@ export function RamTimerPage({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div className="text-xs font-semibold text-zinc-100">
-                  Удержание таймера:{" "}
+                  {t("Timer Hold:", "Удержание таймера:")}{" "}
                   <span className={timer?.active_by_apexcore ? "text-blue-300" : "text-zinc-400"}>
                     {timer?.active_by_apexcore
-                      ? `АКТИВНО (${timer.requested_ms?.toFixed(3)} мс)`
-                      : "Выключено"}
+                      ? t(
+                          `ACTIVE (${timer.requested_ms?.toFixed(3)} ms)`,
+                          `АКТИВНО (${timer.requested_ms?.toFixed(3)} мс)`
+                        )
+                      : t("Off", "Выключено")}
                   </span>
                 </div>
                 <div className="text-[11px] text-zinc-500">{timer?.active_reason ?? ""}</div>
@@ -476,8 +531,8 @@ export function RamTimerPage({
                   onChange={(e) => setCustomTimerMs(Number(e.target.value))}
                   className="rounded border border-zinc-700 bg-[#090A0D] px-2 py-1 text-xs font-mono text-zinc-100"
                 >
-                  <option value={0.5}>0.500 мс</option>
-                  <option value={1.0}>1.000 мс</option>
+                  <option value={0.5}>0.500 {t("ms", "мс")}</option>
+                  <option value={1.0}>1.000 {t("ms", "мс")}</option>
                 </select>
                 {timer?.active_by_apexcore ? (
                   <motion.button
@@ -487,7 +542,7 @@ export function RamTimerPage({
                     onClick={() => handleTimerToggle(false, customTimerMs)}
                     className="rounded-lg border border-zinc-600 bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-100 hover:bg-zinc-700"
                   >
-                    Снять удержание
+                    {t("Release Timer", "Снять удержание")}
                   </motion.button>
                 ) : (
                   <motion.button
@@ -497,19 +552,27 @@ export function RamTimerPage({
                     onClick={() => handleTimerToggle(true, customTimerMs)}
                     className="rounded-lg border border-blue-500/45 bg-blue-500/20 px-3 py-1.5 text-xs font-semibold text-blue-200 hover:bg-blue-500/30"
                   >
-                    Активировать {customTimerMs.toFixed(1)} мс
+                    {t(`Engage ${customTimerMs.toFixed(1)} ms`, `Активировать ${customTimerMs.toFixed(1)} мс`)}
                   </motion.button>
                 )}
               </div>
             </div>
 
             <div className="flex items-center justify-between pt-2 border-t border-white/[0.08] text-xs text-zinc-300">
-              <span>Авто-включение 0.500 мс при запуске игр из Watchdog</span>
+              <span>
+                {t(
+                  "Auto-enable 0.500 ms when Watchdog games launch",
+                  "Авто-включение 0.500 мс при запуске игр из Watchdog"
+                )}
+              </span>
               <ToggleSwitch
                 checked={timer?.auto_during_watched_games ?? true}
                 onChange={(next) => onToggleAutoTimerForGames(next)}
                 accent="blue"
-                ariaLabel="Авто-включение 0.500 мс при запуске игр из Watchdog"
+                ariaLabel={t(
+                  "Auto-enable 0.500 ms when Watchdog games launch",
+                  "Авто-включение 0.500 мс при запуске игр из Watchdog"
+                )}
               />
             </div>
           </div>
@@ -521,7 +584,10 @@ export function RamTimerPage({
                 <span>Win11 GlobalTimerResolutionRequests</span>
               </div>
               <div className="text-[11px] text-zinc-400 mt-0.5">
-                Распространяет запросы таймера процесса на все потоки Windows 11 (нужна перезагрузка)
+                {t(
+                  "Propagates process timer resolution requests system-wide on Windows 11 (reboot required)",
+                  "Распространяет запросы таймера процесса на все потоки Windows 11 (нужна перезагрузка)"
+                )}
               </div>
             </div>
             <button
@@ -533,7 +599,7 @@ export function RamTimerPage({
                   : "border-zinc-700 bg-zinc-900 text-zinc-300"
               }`}
             >
-              {timer?.global_timer_requests_enabled ? "1 (Вкл)" : "0 / Не задано"}
+              {timer?.global_timer_requests_enabled ? t("1 (On)", "1 (Вкл)") : t("0 / Unset", "0 / Не задано")}
             </button>
           </div>
         </div>

@@ -2,6 +2,19 @@
 
 All notable changes to **ApexCore** are documented in this file.
 
+## [0.2.0] - 2026-12-06
+
+### Highlights
+- **Zero-Config Smart Game Detection:** Automatically detects ~40 popular games and fullscreen borderless/exclusive 3D game windows, assigning `Pure Physical` CPU sets and `High Priority` with zero manual setup.
+- **Automatic Background Offload & Exclusions:** Moves browsers, Discord, Telegram, OBS, Spotify, and launchers onto tail/E-core threads during Boost, with customizable per-app exclusion chips in Settings.
+- **Full Process Rollback on Disable / Exit:** Restores modified process CPU sets, full affinity masks, Normal priority, NTAPI timer handle, and power plan cleanly when Boost is turned off or the app exits.
+- **Desktop (`0.5 ms`) & Laptop (`1.0 ms`) Profiles:** Segmented profile selector above secondary controls with automatic `High Performance` / `Ultimate Performance` power-plan switching (`powercfg`) in Desktop mode.
+- **Built-in Live Scheduler Benchmark & System Readiness Audit:** 2-second before/after `Sleep(1)` latency benchmark (`Avg`, `P99`, `Jitter`, timer quantum) and 6-point system health audit (`ReBAR`, `GPU MSI Mode`, `GPU IRQ`, `Game Mode`, `GlobalTimerResolutionRequests`, `Power Plan`) with 1-click fixes.
+- **Installed Games Library Scanner:** Parses Steam (`libraryfolders.vdf` / `appmanifest_*.acf`), Epic Games (`.item`), and Riot Games installs directly inside the Watchdog panel.
+- **Global Hotkey & Live Session Telemetry:** `Ctrl+Shift+B` global hotkey for instant Boost toggle inside fullscreen games, 4-module Live Proof Strip (`System Timer`, `CPU & Games`, `Power Plan`, `Standby RAM`), and live session timer / games / reclaimed Standby MB counters.
+- **Bilingual EN / RU Interface:** Instant `EN / RU` switcher in the sidebar & Settings, Windows UI auto-detection (`GetUserDefaultUILanguage`), and `--lang=en` / `--lang=ru` CLI flag support.
+- **PCIe / NVMe IRQ UI Polish:** Filters unresolved INF `%1/%2` location tokens, displays human-readable Windows IRQ policy names, and avoids false `CPU 0` warnings on multi-core spread policies (`Policy 3` / `Policy 5`).
+
 ## [0.1.0] - 2026-12-06
 
 ### Highlights

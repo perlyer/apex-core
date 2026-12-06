@@ -1,6 +1,6 @@
 [package]
 name = "apex-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Anti-cheat-safe Windows 10/11 system optimizer for CPU, GPU, and RAM"
 authors = ["perlyer"]
 repository = "https://github.com/perlyer/ApexCore"
@@ -40,6 +40,7 @@ windows = { version = "0.58", features = [
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 [workspace]

@@ -1,8 +1,13 @@
 pub mod modules;
 
 use modules::cpu_manager::{
-    CpuManagerState, CpuTopology, CpuUsageSnapshot, RunningProcessInfo, WatchdogPreset,
-    WatchdogRule, WatchdogStateSnapshot,
+    CpuManagerState, CpuTopology, CpuUsageSnapshot, RunningProcessInfo, SmartActivitySnapshot,
+    WatchdogPreset, WatchdogRule, WatchdogStateSnapshot,
+};
+use modules::diagnostics::{
+    build_system_audit, run_latency_benchmark as run_latency_benchmark_impl,
+    scan_installed_games as scan_installed_games_impl, InstalledGameInfo, LatencyBenchmarkReport,
+    SystemAuditReport,
 };
 use modules::gpu_interrupts::{
     read_gaming_features, scan_pci_devices as scan_pci_devices_impl, set_interrupt_affinity,
@@ -12,12 +17,14 @@ use modules::gpu_interrupts::{
 use modules::memory_timer::{
     AutoPurgeConfig, MemorySnapshot, MemoryTimerState, PurgeMode, PurgeResult, TimerResolutionInfo,
 };
+use modules::power_plan::PowerPlanState;
 use modules::safety_vault::{
     get_autostart_enabled, open_external_url, relaunch_as_admin, try_acquire_single_instance,
     AuditLogEntry, BackupSnapshot, RevertReport, SafetyStatus, SafetyVault,
 };
 use modules::settings::{
-    check_github_updates, AppSettings, SettingsState, UpdateCheckResult, GITHUB_REPO_URL,
+    check_github_updates, resolve_is_english, AppSettings, SettingsState, UpdateCheckResult,
+    GITHUB_REPO_URL,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +45,13 @@ pub struct BoostStepResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionStats {
+    pub boost_started_at_unix: Option<i64>,
+    pub games_boosted_count: usize,
+    pub standby_reclaimed_mb: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BoostStatusReport {
     pub active: bool,
     pub dry_run: bool,
@@ -46,20 +60,67 @@ pub struct BoostStatusReport {
     pub total_count: usize,
     pub summary: String,
     pub steps: Vec<BoostStepResult>,
+    pub boosted_games: Vec<String>,
+    pub offloaded_apps: Vec<String>,
+    pub active_profile: String,
+    #[serde(default)]
+    pub session_stats: SessionStats,
 }
 
 pub struct AppState {
     pub safety: Arc<SafetyVault>,
     pub cpu: Arc<CpuManagerState>,
     pub memory: Arc<MemoryTimerState>,
+    pub power: Arc<PowerPlanState>,
     pub settings: Arc<SettingsState>,
+    pub lang_override: Option<String>,
     pub gaming_mode_active: Arc<Mutex<bool>>,
+    pub boost_started_at_unix: Mutex<Option<i64>>,
     pub allow_quit: Arc<AtomicBool>,
     pub started_minimized: bool,
     pub initial_show_skipped: AtomicBool,
     pub tray_status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub tray_toggle_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub tray_show_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub tray_revert_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub tray_quit_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub last_boost_report: Mutex<BoostStatusReport>,
+}
+
+fn current_session_stats(state: &AppState) -> SessionStats {
+    SessionStats {
+        boost_started_at_unix: *state
+            .boost_started_at_unix
+            .lock()
+            .expect("boost_started_at_unix mutex"),
+        games_boosted_count: state.cpu.session_boosted_games_count(),
+        standby_reclaimed_mb: state.memory.session_reclaimed_mb(),
+    }
+}
+
+fn state_is_english(state: &AppState) -> bool {
+    let cfg = state.settings.get();
+    resolve_is_english(&cfg.language, state.lang_override.as_deref())
+}
+
+fn parse_lang_override_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--lang=") {
+            let norm = val.trim().to_ascii_lowercase();
+            if norm == "en" || norm == "ru" {
+                return Some(norm);
+            }
+        } else if arg == "--lang" {
+            if let Some(val) = args.next() {
+                let norm = val.trim().to_ascii_lowercase();
+                if norm == "en" || norm == "ru" {
+                    return Some(norm);
+                }
+            }
+        }
+    }
+    None
 }
 
 const TRAY_ID: &str = "apexcore-tray";
@@ -102,19 +163,36 @@ pub fn build_tray_icon_with_status_dot(
     Ok(Image::new_owned(rgba.into_raw(), w, h))
 }
 
-pub fn sync_tray_visuals(app: &AppHandle, report: &BoostStatusReport) {
+pub fn sync_tray_visuals(app: &AppHandle, report: &BoostStatusReport, is_en: bool) {
+    let quantum = if report.active_profile == "laptop" {
+        "1.000"
+    } else {
+        "0.500"
+    };
+    let unit = if is_en { "ms" } else { "мс" };
+
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         if let Ok(icon) = build_tray_icon_with_status_dot(report.active, report.dry_run) {
             let _ = tray.set_icon(Some(icon));
         }
         let tip = if report.active && !report.dry_run {
-            "ApexCore · Boost АКТИВЕН (0.500 мс · Watchdog)"
+            if is_en {
+                format!("ApexCore · Boost ACTIVE ({} ms · Watchdog)", quantum)
+            } else {
+                format!("ApexCore · Boost АКТИВЕН ({} мс · Watchdog)", quantum)
+            }
         } else if report.active && report.dry_run {
-            "ApexCore · Boost [Dry-Run симуляция]"
+            if is_en {
+                "ApexCore · Boost [Dry-Run simulation]".to_string()
+            } else {
+                "ApexCore · Boost [Dry-Run симуляция]".to_string()
+            }
+        } else if is_en {
+            "ApexCore · Idle (in tray)".to_string()
         } else {
-            "ApexCore · Ожидание (в трее)"
+            "ApexCore · Ожидание (в трее)".to_string()
         };
-        let _ = tray.set_tooltip(Some(tip));
+        let _ = tray.set_tooltip(Some(&tip));
     }
 
     if let Some(st) = app.try_state::<AppState>() {
@@ -125,13 +203,23 @@ pub fn sync_tray_visuals(app: &AppHandle, report: &BoostStatusReport) {
             .as_ref()
         {
             let status_txt = if report.active && !report.dry_run {
-                "● Статус: Boost АКТИВЕН (0.500 мс)"
+                if is_en {
+                    format!("● Status: Boost ACTIVE ({} {})", quantum, unit)
+                } else {
+                    format!("● Статус: Boost АКТИВЕН ({} {})", quantum, unit)
+                }
             } else if report.active && report.dry_run {
-                "● Статус: Симуляция (Dry-Run)"
+                if is_en {
+                    "● Status: Simulation (Dry-Run)".to_string()
+                } else {
+                    "● Статус: Симуляция (Dry-Run)".to_string()
+                }
+            } else if is_en {
+                "○ Status: Idle".to_string()
             } else {
-                "○ Статус: Ожидание"
+                "○ Статус: Ожидание".to_string()
             };
-            let _ = item.set_text(status_txt);
+            let _ = item.set_text(&status_txt);
         }
         if let Some(item) = st
             .tray_toggle_item
@@ -140,11 +228,49 @@ pub fn sync_tray_visuals(app: &AppHandle, report: &BoostStatusReport) {
             .as_ref()
         {
             let toggle_txt = if report.active {
-                "Выключить Boost"
+                if is_en {
+                    "Disable Boost"
+                } else {
+                    "Выключить Boost"
+                }
+            } else if is_en {
+                "Enable Boost"
             } else {
                 "Включить Boost"
             };
             let _ = item.set_text(toggle_txt);
+        }
+        if let Some(item) = st
+            .tray_show_item
+            .lock()
+            .expect("tray_show_item mutex")
+            .as_ref()
+        {
+            let _ = item.set_text(if is_en {
+                "Open ApexCore"
+            } else {
+                "Открыть ApexCore"
+            });
+        }
+        if let Some(item) = st
+            .tray_revert_item
+            .lock()
+            .expect("tray_revert_item mutex")
+            .as_ref()
+        {
+            let _ = item.set_text(if is_en {
+                "Restore All Defaults"
+            } else {
+                "Сбросить всё по умолчанию"
+            });
+        }
+        if let Some(item) = st
+            .tray_quit_item
+            .lock()
+            .expect("tray_quit_item mutex")
+            .as_ref()
+        {
+            let _ = item.set_text(if is_en { "Quit" } else { "Выход" });
         }
     }
 }
@@ -160,6 +286,7 @@ fn get_safety_status(state: State<'_, AppState>) -> SafetyStatus {
 fn set_dry_run(enabled: bool, app: AppHandle, state: State<'_, AppState>) -> SafetyStatus {
     let status = state.safety.set_dry_run(enabled);
     let active = *state.gaming_mode_active.lock().expect("gaming_mode mutex");
+    let is_en = state_is_english(&state);
     if active {
         apply_gaming_mode_state(&app, &state, true);
     } else {
@@ -168,12 +295,20 @@ fn set_dry_run(enabled: bool, app: AppHandle, state: State<'_, AppState>) -> Saf
             dry_run: enabled,
             is_elevated: status.is_elevated,
             applied_count: 0,
-            total_count: 3,
-            summary: "Ожидание активации Boost".to_string(),
+            total_count: 4,
+            summary: if is_en {
+                "Ready to engage Boost".to_string()
+            } else {
+                "Ожидание активации Boost".to_string()
+            },
             steps: Vec::new(),
+            boosted_games: Vec::new(),
+            offloaded_apps: Vec::new(),
+            active_profile: state.settings.get().boost_profile,
+            session_stats: current_session_stats(&state),
         };
         *state.last_boost_report.lock().expect("boost_report mutex") = report.clone();
-        sync_tray_visuals(&app, &report);
+        sync_tray_visuals(&app, &report, is_en);
         let _ = app.emit("boost-status-changed", &report);
     }
     status
@@ -245,27 +380,39 @@ fn set_autostart(enabled: bool, state: State<'_, AppState>) -> Result<bool, Stri
 }
 
 #[tauri::command]
-async fn check_for_updates() -> UpdateCheckResult {
+async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
     let ver = env!("CARGO_PKG_VERSION").to_string();
-    tokio::task::spawn_blocking(move || check_github_updates(&ver))
-        .await
-        .unwrap_or_else(|_| UpdateCheckResult {
-            current_version: env!("CARGO_PKG_VERSION").to_string(),
-            latest_version: None,
-            update_available: false,
-            release_url: format!("{}/releases", GITHUB_REPO_URL),
-            message: "Не удалось проверить обновления".to_string(),
-        })
+    let is_en = state_is_english(&state);
+    Ok(
+        tokio::task::spawn_blocking(move || check_github_updates(&ver, is_en))
+            .await
+            .unwrap_or_else(|_| UpdateCheckResult {
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                latest_version: None,
+                update_available: false,
+                release_url: format!("{}/releases", GITHUB_REPO_URL),
+                message: if is_en {
+                    "Failed to check for updates".to_string()
+                } else {
+                    "Не удалось проверить обновления".to_string()
+                },
+            }),
+    )
 }
 
 #[tauri::command]
 fn get_app_settings(state: State<'_, AppState>) -> AppSettings {
-    state.settings.get()
+    let mut cfg = state.settings.get();
+    if let Some(ref lang) = state.lang_override {
+        cfg.language = lang.clone();
+    }
+    cfg
 }
 
 #[tauri::command]
 fn update_app_settings(
     settings: AppSettings,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, String> {
     let saved = state.settings.update(settings)?;
@@ -276,10 +423,27 @@ fn update_app_settings(
         state.safety.is_dry_run(),
         true,
         format!(
-            "auto_boost={}, silent_mode={}, minimize_to_tray={}",
-            saved.auto_boost_enabled, saved.silent_mode, saved.minimize_to_tray
+            "auto_boost={}, silent_mode={}, minimize_to_tray={}, language={}",
+            saved.auto_boost_enabled, saved.silent_mode, saved.minimize_to_tray, saved.language
         ),
     );
+    let is_en = resolve_is_english(&saved.language, state.lang_override.as_deref());
+    let active = *state.gaming_mode_active.lock().expect("gaming_mode mutex");
+    if active {
+        apply_gaming_mode_state(&app, &state, true);
+    } else {
+        let mut rep = state.last_boost_report.lock().expect("boost_report mutex");
+        rep.active_profile = saved.boost_profile.clone();
+        rep.summary = if is_en {
+            "Ready to engage Boost".to_string()
+        } else {
+            "Ожидание активации Boost".to_string()
+        };
+        let snapshot = rep.clone();
+        drop(rep);
+        sync_tray_visuals(&app, &snapshot, is_en);
+        let _ = app.emit("boost-status-changed", &snapshot);
+    }
     Ok(saved)
 }
 
@@ -465,11 +629,109 @@ fn get_gaming_mode(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 fn get_boost_status(state: State<'_, AppState>) -> BoostStatusReport {
-    state
+    let mut rep = state
         .last_boost_report
         .lock()
         .expect("boost_report mutex")
-        .clone()
+        .clone();
+    rep.session_stats = current_session_stats(&state);
+    rep
+}
+
+#[tauri::command]
+fn run_system_audit(state: State<'_, AppState>) -> Result<SystemAuditReport, String> {
+    let devices = scan_pci_devices_impl()?;
+    let features = read_gaming_features(&devices);
+    let timer = state.memory.query_timer_resolution()?;
+    let power = state.power.query_active_scheme();
+    let (guid, name) = match &power {
+        Some((g, n)) => (Some(g.as_str()), Some(n.as_str())),
+        None => (None, None),
+    };
+    Ok(build_system_audit(&devices, &features, &timer, guid, name))
+}
+
+#[tauri::command]
+fn apply_audit_fix(
+    action: String,
+    target: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<RegistryActionOutcome, String> {
+    let is_en = state_is_english(&state);
+    match action.as_str() {
+        "enable_gpu_msi" => {
+            let reg_path = target.ok_or_else(|| "Missing GPU device registry path".to_string())?;
+            set_msi_mode(&reg_path, true, &state.safety)
+        }
+        "move_gpu_irq" => {
+            let reg_path = target.ok_or_else(|| "Missing GPU device registry path".to_string())?;
+            let topo = state.cpu.get_topology();
+            let candidate = topo
+                .cores
+                .iter()
+                .find(|c| {
+                    c.core_index != 0 && c.cppc_rank >= 3 && format!("{:?}", c.core_kind) == "PCore"
+                })
+                .or_else(|| topo.cores.iter().find(|c| c.core_index != 0))
+                .or_else(|| topo.cores.first());
+            let logical_idx = candidate
+                .and_then(|c| c.threads.first())
+                .map(|t| t.logical_index)
+                .unwrap_or(2);
+            set_interrupt_affinity(&reg_path, &[logical_idx], false, &state.safety)
+        }
+        "enable_global_timer" => {
+            let dry_run = state.safety.is_dry_run();
+            state
+                .memory
+                .toggle_global_timer_requests(true, &state.safety)?;
+            Ok(RegistryActionOutcome {
+                dry_run,
+                reboot_required: true,
+                message: if dry_run {
+                    if is_en {
+                        "[Dry-Run] Simulated GlobalTimerResolutionRequests=1".to_string()
+                    } else {
+                        "[Dry-Run] Симуляция GlobalTimerResolutionRequests=1".to_string()
+                    }
+                } else if is_en {
+                    "Enabled GlobalTimerResolutionRequests=1 (reboot required)".to_string()
+                } else {
+                    "Включён GlobalTimerResolutionRequests=1 (нужна перезагрузка)".to_string()
+                },
+            })
+        }
+        "boost_power_plan" => {
+            let dry_run = state.safety.is_dry_run();
+            let status = state.power.engage_boost(&state.safety, is_en);
+            Ok(RegistryActionOutcome {
+                dry_run,
+                reboot_required: false,
+                message: status.detail,
+            })
+        }
+        _ => Err(format!("Unsupported audit fix action: {action}")),
+    }
+}
+
+#[tauri::command]
+async fn run_latency_benchmark(
+    state: State<'_, AppState>,
+) -> Result<LatencyBenchmarkReport, String> {
+    let active = *state.gaming_mode_active.lock().expect("gaming_mode mutex");
+    tokio::task::spawn_blocking(move || run_latency_benchmark_impl(active))
+        .await
+        .map_err(|e| format!("Latency benchmark task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn scan_installed_games(
+    state: State<'_, AppState>,
+) -> Result<Vec<InstalledGameInfo>, String> {
+    let rules = state.cpu.get_watchdog_state().rules;
+    tokio::task::spawn_blocking(move || scan_installed_games_impl(&rules))
+        .await
+        .map_err(|e| format!("Game scanner task failed: {e}"))
 }
 
 fn reveal_main_window(app: &AppHandle) {
@@ -480,6 +742,101 @@ fn reveal_main_window(app: &AppHandle) {
     }
 }
 
+fn build_watchdog_step(
+    enabled: bool,
+    dry_run: bool,
+    smart_detect: bool,
+    rules_count: usize,
+    activity: &SmartActivitySnapshot,
+    is_en: bool,
+) -> BoostStepResult {
+    let label = if is_en {
+        "CPU & Games".to_string()
+    } else {
+        "CPU и Игры".to_string()
+    };
+
+    if !enabled {
+        return BoostStepResult {
+            key: "watchdog".to_string(),
+            label,
+            applied: false,
+            simulated: false,
+            needs_admin: false,
+            detail: if is_en {
+                "Stopped".to_string()
+            } else {
+                "Остановлен".to_string()
+            },
+        };
+    }
+
+    let detail = if dry_run {
+        if is_en {
+            format!("Simulated ({} rules)", rules_count)
+        } else {
+            format!("Симуляция ({} правил)", rules_count)
+        }
+    } else if !activity.boosted_games.is_empty() && !activity.offloaded_apps.is_empty() {
+        if is_en {
+            format!(
+                "{} · offloaded: {} apps",
+                activity.boosted_games.join(", "),
+                activity.offloaded_apps.len()
+            )
+        } else {
+            format!(
+                "{} · фон: {} проц.",
+                activity.boosted_games.join(", "),
+                activity.offloaded_apps.len()
+            )
+        }
+    } else if !activity.boosted_games.is_empty() {
+        if is_en {
+            format!("Game: {}", activity.boosted_games.join(", "))
+        } else {
+            format!("Игра: {}", activity.boosted_games.join(", "))
+        }
+    } else if !activity.offloaded_apps.is_empty() {
+        if is_en {
+            format!(
+                "Offloaded: {} · watching games",
+                activity.offloaded_apps.len()
+            )
+        } else {
+            format!(
+                "Фон разгружен: {} · ждёт игру",
+                activity.offloaded_apps.len()
+            )
+        }
+    } else if smart_detect {
+        if is_en {
+            format!("Auto game detect · {} rules", rules_count)
+        } else {
+            format!("Авто-поиск игр · {} правил", rules_count)
+        }
+    } else if rules_count > 0 {
+        if is_en {
+            format!("Active · {} rules", rules_count)
+        } else {
+            format!("Активен · {} правил", rules_count)
+        }
+    } else if is_en {
+        "Active · Watching games".to_string()
+    } else {
+        "Активен · Ожидает игры".to_string()
+    };
+
+    BoostStepResult {
+        key: "watchdog".to_string(),
+        label,
+        applied: !dry_run,
+        simulated: dry_run,
+        needs_admin: false,
+        detail,
+    }
+}
+
 pub fn apply_gaming_mode_state(
     app: &AppHandle,
     state: &AppState,
@@ -487,56 +844,101 @@ pub fn apply_gaming_mode_state(
 ) -> BoostStatusReport {
     let dry_run = state.safety.is_dry_run();
     let is_elevated = state.safety.is_admin();
+    let is_en = state_is_english(state);
+    let cfg = state.settings.get();
+    let is_laptop = cfg.boost_profile == "laptop";
+    let desired_timer_ms = if is_laptop { 1.0 } else { 0.5 };
 
+    let prev_enabled = *state.gaming_mode_active.lock().expect("gaming_mode mutex");
     *state.gaming_mode_active.lock().expect("gaming_mode mutex") = enabled;
+    if enabled && !prev_enabled {
+        *state
+            .boost_started_at_unix
+            .lock()
+            .expect("boost_started_at_unix mutex") = Some(chrono::Utc::now().timestamp());
+        state.cpu.reset_session_boosted_games();
+    } else if !enabled {
+        *state
+            .boost_started_at_unix
+            .lock()
+            .expect("boost_started_at_unix mutex") = None;
+    }
     state.cpu.set_watchdog_enabled(enabled, &state.safety);
 
     let timer_res = state.memory.set_timer_resolution(
-        0.5,
+        desired_timer_ms,
         enabled,
         if enabled {
-            "1-Click Gaming Mode"
+            if is_laptop {
+                "Laptop Mode (1.000 ms)"
+            } else {
+                "Desktop Boost (0.500 ms)"
+            }
         } else {
             "Gaming Mode deactivated"
         },
         &state.safety,
     );
 
+    let timer_label = if is_en {
+        "System Timer".to_string()
+    } else {
+        "Системный таймер".to_string()
+    };
+
     let timer_step = if enabled {
         match timer_res {
             Ok(info) => BoostStepResult {
                 key: "timer".to_string(),
-                label: "Системный таймер".to_string(),
+                label: timer_label,
                 applied: !dry_run && info.active_by_apexcore,
                 simulated: dry_run,
                 needs_admin: false,
                 detail: if dry_run {
-                    "Симуляция Dry-Run (0.500 мс)".to_string()
+                    if is_en {
+                        format!("Dry-Run simulated ({:.3} ms)", desired_timer_ms)
+                    } else {
+                        format!("Симуляция Dry-Run ({:.3} мс)", desired_timer_ms)
+                    }
+                } else if is_en {
+                    format!(
+                        "{:.3} ms active (OS: {:.3} ms)",
+                        info.requested_ms.unwrap_or(desired_timer_ms),
+                        info.current_ms
+                    )
                 } else {
                     format!(
                         "{:.3} мс активен (ОС: {:.3} мс)",
-                        info.requested_ms.unwrap_or(0.5),
+                        info.requested_ms.unwrap_or(desired_timer_ms),
                         info.current_ms
                     )
                 },
             },
             Err(err) => BoostStepResult {
                 key: "timer".to_string(),
-                label: "Системный таймер".to_string(),
+                label: timer_label,
                 applied: false,
                 simulated: false,
                 needs_admin: false,
-                detail: format!("Ошибка NTAPI: {err}"),
+                detail: if is_en {
+                    format!("NTAPI error: {err}")
+                } else {
+                    format!("Ошибка NTAPI: {err}")
+                },
             },
         }
     } else {
         BoostStepResult {
             key: "timer".to_string(),
-            label: "Системный таймер".to_string(),
+            label: timer_label,
             applied: false,
             simulated: false,
             needs_admin: false,
-            detail: "Возвращён стандарт ОС".to_string(),
+            detail: if is_en {
+                "Restored OS default".to_string()
+            } else {
+                "Возвращён стандарт ОС".to_string()
+            },
         }
     };
 
@@ -548,49 +950,87 @@ pub fn apply_gaming_mode_state(
         .filter(|r| r.enabled)
         .count();
 
-    let watchdog_step = if enabled {
-        let matched = if !dry_run {
-            state.cpu.tick_watchdog(&state.safety)
-        } else {
-            None
-        };
-        let detail = if dry_run {
-            format!("Симуляция ({} правил)", watchdog_rules_count)
-        } else if let Some(exe) = matched {
-            format!("Применено к {}", exe)
-        } else if watchdog_rules_count > 0 {
-            format!(
-                "Активен · {} правил (CPPC2 / P-Cores)",
-                watchdog_rules_count
+    let activity = if enabled {
+        if !dry_run {
+            state.cpu.tick_smart_boost(
+                cfg.smart_game_detect,
+                cfg.smart_background_offload,
+                &cfg.offload_exclusions,
+                &state.safety,
             )
         } else {
-            "Активен · Готов к правилам Watchdog".to_string()
-        };
-        BoostStepResult {
-            key: "watchdog".to_string(),
-            label: "CPU Watchdog".to_string(),
-            applied: !dry_run,
-            simulated: dry_run,
-            needs_admin: false,
-            detail,
+            SmartActivitySnapshot::default()
         }
     } else {
+        state.cpu.restore_all_modified_processes(&state.safety);
+        SmartActivitySnapshot::default()
+    };
+
+    let watchdog_step = build_watchdog_step(
+        enabled,
+        dry_run,
+        cfg.smart_game_detect,
+        watchdog_rules_count,
+        &activity,
+        is_en,
+    );
+
+    let power_label = if is_en {
+        "Power Plan".to_string()
+    } else {
+        "Схема питания".to_string()
+    };
+
+    let power_step = if enabled {
+        if is_laptop || !cfg.power_plan_boost {
+            let reason = if is_laptop {
+                if is_en {
+                    "Laptop profile (OS plan)".to_string()
+                } else {
+                    "Профиль Ноутбук (схема ОС)".to_string()
+                }
+            } else if is_en {
+                "Disabled in settings".to_string()
+            } else {
+                "Переключение отключено в настройках".to_string()
+            };
+            BoostStepResult {
+                key: "power".to_string(),
+                label: power_label,
+                applied: !dry_run,
+                simulated: dry_run,
+                needs_admin: false,
+                detail: reason,
+            }
+        } else {
+            let p_status = state.power.engage_boost(&state.safety, is_en);
+            BoostStepResult {
+                key: "power".to_string(),
+                label: power_label,
+                applied: !dry_run && p_status.boost_applied,
+                simulated: dry_run,
+                needs_admin: false,
+                detail: p_status.detail,
+            }
+        }
+    } else {
+        let p_status = state.power.restore_previous(&state.safety, is_en);
         BoostStepResult {
-            key: "watchdog".to_string(),
-            label: "CPU Watchdog".to_string(),
+            key: "power".to_string(),
+            label: power_label,
             applied: false,
             simulated: false,
             needs_admin: false,
-            detail: "Остановлен".to_string(),
+            detail: p_status.detail,
         }
     };
 
     let standby_step = if enabled {
-        let cfg = state.memory.get_auto_purge_config();
+        let purge_cfg = state.memory.get_auto_purge_config();
         match state.memory.sample_memory() {
             Ok(snap) => {
-                if snap.standby_total_mb > cfg.standby_threshold_mb
-                    && snap.free_mb < cfg.free_threshold_mb
+                if snap.standby_total_mb > purge_cfg.standby_threshold_mb
+                    && snap.free_mb < purge_cfg.free_threshold_mb
                 {
                     if dry_run {
                         BoostStepResult {
@@ -599,10 +1039,11 @@ pub fn apply_gaming_mode_state(
                             applied: false,
                             simulated: true,
                             needs_admin: false,
-                            detail: format!(
-                                "Симуляция очистки ({} МБ Standby)",
-                                snap.standby_total_mb
-                            ),
+                            detail: if is_en {
+                                format!("Simulated purge ({} MB Standby)", snap.standby_total_mb)
+                            } else {
+                                format!("Симуляция очистки ({} МБ Standby)", snap.standby_total_mb)
+                            },
                         }
                     } else {
                         match state
@@ -615,7 +1056,11 @@ pub fn apply_gaming_mode_state(
                                 applied: true,
                                 simulated: false,
                                 needs_admin: false,
-                                detail: format!("Очищено {} МБ Standby", res.reclaimed_mb),
+                                detail: if is_en {
+                                    format!("Purged {} MB Standby", res.reclaimed_mb)
+                                } else {
+                                    format!("Очищено {} МБ Standby", res.reclaimed_mb)
+                                },
                             },
                             Err(_) => BoostStepResult {
                                 key: "standby".to_string(),
@@ -623,7 +1068,11 @@ pub fn apply_gaming_mode_state(
                                 applied: false,
                                 simulated: false,
                                 needs_admin: !is_elevated,
-                                detail: "Нужны права Админа для очистки Standby".to_string(),
+                                detail: if is_en {
+                                    "Admin rights required for Standby purge".to_string()
+                                } else {
+                                    "Нужны права Админа для очистки Standby".to_string()
+                                },
                             },
                         }
                     }
@@ -634,10 +1083,17 @@ pub fn apply_gaming_mode_state(
                         applied: !dry_run,
                         simulated: dry_run,
                         needs_admin: false,
-                        detail: format!(
-                            "В норме · свободно {} МБ (Standby {} МБ)",
-                            snap.free_mb, snap.standby_total_mb
-                        ),
+                        detail: if is_en {
+                            format!(
+                                "Healthy · Free {} MB (Standby {} MB)",
+                                snap.free_mb, snap.standby_total_mb
+                            )
+                        } else {
+                            format!(
+                                "В норме · свободно {} МБ (Standby {} МБ)",
+                                snap.free_mb, snap.standby_total_mb
+                            )
+                        },
                     }
                 }
             }
@@ -647,7 +1103,11 @@ pub fn apply_gaming_mode_state(
                 applied: false,
                 simulated: dry_run,
                 needs_admin: false,
-                detail: "Мониторинг активен".to_string(),
+                detail: if is_en {
+                    "Monitoring active".to_string()
+                } else {
+                    "Мониторинг активен".to_string()
+                },
             },
         }
     } else {
@@ -657,17 +1117,34 @@ pub fn apply_gaming_mode_state(
             applied: false,
             simulated: false,
             needs_admin: false,
-            detail: "Фоновый мониторинг".to_string(),
+            detail: if is_en {
+                "Background monitoring".to_string()
+            } else {
+                "Фоновый мониторинг".to_string()
+            },
         }
     };
 
-    let steps = vec![timer_step, watchdog_step, standby_step];
+    let steps = vec![timer_step, watchdog_step, power_step, standby_step];
     let applied_count = steps.iter().filter(|s| s.applied).count();
     let total_count = steps.len();
     let summary = if !enabled {
-        "Boost выключен — параметры возвращены в стандарт ОС".to_string()
+        if is_en {
+            "Boost disabled — processes, timer, and power plan restored".to_string()
+        } else {
+            "Boost выключен — процессы, таймер и питание возвращены в норму".to_string()
+        }
     } else if dry_run {
-        "Режим Dry-Run: Boost только симулирован (переключите в Live)".to_string()
+        if is_en {
+            "Dry-Run mode: Boost only simulated (switch to Live)".to_string()
+        } else {
+            "Режим Dry-Run: Boost только симулирован (переключите в Live)".to_string()
+        }
+    } else if is_en {
+        format!(
+            "Optimization live ({}/{} modules active)",
+            applied_count, total_count
+        )
     } else {
         format!(
             "Ускорение реально применено ({}/{} модулей активно)",
@@ -683,13 +1160,52 @@ pub fn apply_gaming_mode_state(
         total_count,
         summary,
         steps,
+        boosted_games: activity.boosted_games,
+        offloaded_apps: activity.offloaded_apps,
+        active_profile: cfg.boost_profile,
+        session_stats: current_session_stats(state),
     };
 
     *state.last_boost_report.lock().expect("boost_report mutex") = report.clone();
-    sync_tray_visuals(app, &report);
+    sync_tray_visuals(app, &report, is_en);
     let _ = app.emit("gaming-mode-changed", enabled);
     let _ = app.emit("boost-status-changed", &report);
     report
+}
+
+fn spawn_global_hotkey_listener(app: AppHandle) {
+    std::thread::spawn(move || {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+        unsafe {
+            // Ctrl + Shift + B (0x42)
+            let ok = RegisterHotKey(
+                HWND::default(),
+                1,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                0x42,
+            );
+            if ok.is_err() {
+                return;
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                if msg.message == WM_HOTKEY && msg.wParam.0 == 1 {
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if st.settings.get().global_hotkey_enabled {
+                            let next = !*st.gaming_mode_active.lock().expect("gaming_mode mutex");
+                            apply_gaming_mode_state(&app, &st, next);
+                        }
+                    }
+                }
+            }
+            let _ = UnregisterHotKey(HWND::default(), 1);
+        }
+    });
 }
 
 #[tauri::command]
@@ -707,36 +1223,57 @@ pub fn run() {
         return;
     };
     let started_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
+    let lang_override = parse_lang_override_arg();
 
     let safety = Arc::new(SafetyVault::new());
     let cpu = Arc::new(CpuManagerState::new(safety.base_dir()));
     let memory = Arc::new(MemoryTimerState::new(safety.base_dir()));
+    let power = Arc::new(PowerPlanState::new());
     let settings = Arc::new(SettingsState::new(safety.base_dir()));
+    let initial_cfg = settings.get();
+    let initial_is_en = resolve_is_english(&initial_cfg.language, lang_override.as_deref());
     let initial_report = BoostStatusReport {
         active: false,
         dry_run: safety.is_dry_run(),
         is_elevated: safety.is_admin(),
         applied_count: 0,
-        total_count: 3,
-        summary: "Ожидание активации Boost".to_string(),
+        total_count: 4,
+        summary: if initial_is_en {
+            "Ready to engage Boost".to_string()
+        } else {
+            "Ожидание активации Boost".to_string()
+        },
         steps: Vec::new(),
+        boosted_games: Vec::new(),
+        offloaded_apps: Vec::new(),
+        active_profile: initial_cfg.boost_profile,
+        session_stats: SessionStats::default(),
     };
 
     let app_state = AppState {
         safety: Arc::clone(&safety),
         cpu: Arc::clone(&cpu),
         memory: Arc::clone(&memory),
+        power: Arc::clone(&power),
         settings: Arc::clone(&settings),
+        lang_override,
         gaming_mode_active: Arc::new(Mutex::new(false)),
+        boost_started_at_unix: Mutex::new(None),
         allow_quit: Arc::new(AtomicBool::new(false)),
         started_minimized,
         initial_show_skipped: AtomicBool::new(false),
         tray_status_item: Mutex::new(None),
         tray_toggle_item: Mutex::new(None),
+        tray_show_item: Mutex::new(None),
+        tray_revert_item: Mutex::new(None),
+        tray_quit_item: Mutex::new(None),
         last_boost_report: Mutex::new(initial_report),
     };
 
     let memory_on_exit = Arc::clone(&memory);
+    let cpu_on_exit = Arc::clone(&cpu);
+    let power_on_exit = Arc::clone(&power);
+    let safety_on_exit = Arc::clone(&safety);
 
     let app = tauri::Builder::default()
         .manage(app_state)
@@ -773,7 +1310,7 @@ pub fn run() {
                     let manual_gaming = *gaming_bg.lock().expect("gaming_mode mutex");
 
                     if cfg.auto_boost_enabled {
-                        if let Some(exe) = cpu_bg.detect_running_gaming_rule() {
+                        if let Some(exe) = cpu_bg.detect_any_running_game(cfg.smart_game_detect) {
                             if !manual_gaming && !autopilot_engaged {
                                 if let Some(st) = app_bg.try_state::<AppState>() {
                                     apply_gaming_mode_state(&app_bg, &st, true);
@@ -784,7 +1321,10 @@ pub fn run() {
                                         &exe,
                                         safety_bg.is_dry_run(),
                                         true,
-                                        format!("Detected watched game {}, Boost engaged automatically.", exe),
+                                        format!(
+                                            "Detected game {}, Boost engaged automatically.",
+                                            exe
+                                        ),
                                     );
                                 }
                             }
@@ -798,39 +1338,93 @@ pub fn run() {
                                     "Watchdog",
                                     safety_bg.is_dry_run(),
                                     true,
-                                    "Watched game exited; reverted Boost to idle.".to_string(),
+                                    "Game exited; reverted Boost to idle.".to_string(),
                                 );
                             }
                         }
                     }
 
-                    let active_game = cpu_bg.tick_watchdog(&safety_bg);
                     let current_gaming = *gaming_bg.lock().expect("gaming_mode mutex");
-                    if mem_bg.is_auto_during_watched_games() {
-                        if let Some(exe) = active_game {
-                            if !game_timer_held {
-                                let _ = mem_bg.set_timer_resolution(
-                                    0.5,
+                    if current_gaming && !safety_bg.is_dry_run() {
+                        let activity = cpu_bg.tick_smart_boost(
+                            cfg.smart_game_detect,
+                            cfg.smart_background_offload,
+                            &cfg.offload_exclusions,
+                            &safety_bg,
+                        );
+                        if let Some(st) = app_bg.try_state::<AppState>() {
+                            let new_stats = current_session_stats(&st);
+                            let mut rep = st.last_boost_report.lock().expect("boost_report mutex");
+                            if rep.boosted_games != activity.boosted_games
+                                || rep.offloaded_apps != activity.offloaded_apps
+                                || rep.session_stats.games_boosted_count
+                                    != new_stats.games_boosted_count
+                                || rep.session_stats.standby_reclaimed_mb
+                                    != new_stats.standby_reclaimed_mb
+                            {
+                                let rules_cnt = cpu_bg
+                                    .get_watchdog_state()
+                                    .rules
+                                    .iter()
+                                    .filter(|r| r.enabled)
+                                    .count();
+                                let is_en = state_is_english(&st);
+                                let new_wd = build_watchdog_step(
                                     true,
-                                    &format!("Watched game: {}", exe),
-                                    &safety_bg,
-                                );
-                                game_timer_held = true;
-                            }
-                        } else if game_timer_held {
-                            if !current_gaming {
-                                let _ = mem_bg.set_timer_resolution(
-                                    0.5,
                                     false,
-                                    "Watched game exited",
-                                    &safety_bg,
+                                    cfg.smart_game_detect,
+                                    rules_cnt,
+                                    &activity,
+                                    is_en,
                                 );
+                                if let Some(slot) =
+                                    rep.steps.iter_mut().find(|s| s.key == "watchdog")
+                                {
+                                    *slot = new_wd;
+                                }
+                                rep.boosted_games = activity.boosted_games;
+                                rep.offloaded_apps = activity.offloaded_apps;
+                                rep.session_stats = new_stats;
+                                let snapshot_rep = rep.clone();
+                                drop(rep);
+                                let _ = app_bg.emit("boost-status-changed", &snapshot_rep);
                             }
-                            game_timer_held = false;
+                        }
+                    } else {
+                        let active_game = cpu_bg.tick_watchdog(&safety_bg);
+                        if mem_bg.is_auto_during_watched_games() {
+                            let timer_ms = if cfg.boost_profile == "laptop" {
+                                1.0
+                            } else {
+                                0.5
+                            };
+                            if let Some(exe) = active_game {
+                                if !game_timer_held {
+                                    let _ = mem_bg.set_timer_resolution(
+                                        timer_ms,
+                                        true,
+                                        &format!("Watched game: {}", exe),
+                                        &safety_bg,
+                                    );
+                                    game_timer_held = true;
+                                }
+                            } else if game_timer_held {
+                                if !current_gaming {
+                                    let _ = mem_bg.set_timer_resolution(
+                                        timer_ms,
+                                        false,
+                                        "Watched game exited",
+                                        &safety_bg,
+                                    );
+                                }
+                                game_timer_held = false;
+                            }
                         }
                     }
                 }
             });
+
+            spawn_global_hotkey_listener(app.handle().clone());
 
             // Background Smart Memory Auto-Purge Guard (5s poll)
             let mem_purge_bg = Arc::clone(&state.memory);
@@ -844,25 +1438,58 @@ pub fn run() {
             });
 
             // Windows System Tray with dynamic Green/Amber/Red status dot
+            let tray_is_en = state_is_english(&state);
             let status_item = MenuItem::with_id(
                 app,
                 "status_label",
-                "○ Статус: Ожидание",
+                if tray_is_en {
+                    "○ Status: Idle"
+                } else {
+                    "○ Статус: Ожидание"
+                },
                 false,
                 None::<&str>,
             )?;
-            let toggle_item =
-                MenuItem::with_id(app, "toggle_gaming", "Включить Boost", true, None::<&str>)?;
-            let show_item =
-                MenuItem::with_id(app, "show", "Открыть ApexCore", true, None::<&str>)?;
-            let revert_item = MenuItem::with_id(
+            let toggle_item = MenuItem::with_id(
                 app,
-                "revert_all",
-                "Сбросить всё по умолчанию",
+                "toggle_gaming",
+                if tray_is_en {
+                    "Enable Boost"
+                } else {
+                    "Включить Boost"
+                },
                 true,
                 None::<&str>,
             )?;
-            let quit_item = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(
+                app,
+                "show",
+                if tray_is_en {
+                    "Open ApexCore"
+                } else {
+                    "Открыть ApexCore"
+                },
+                true,
+                None::<&str>,
+            )?;
+            let revert_item = MenuItem::with_id(
+                app,
+                "revert_all",
+                if tray_is_en {
+                    "Restore All Defaults"
+                } else {
+                    "Сбросить всё по умолчанию"
+                },
+                true,
+                None::<&str>,
+            )?;
+            let quit_item = MenuItem::with_id(
+                app,
+                "quit",
+                if tray_is_en { "Quit" } else { "Выход" },
+                true,
+                None::<&str>,
+            )?;
             let menu = Menu::with_items(
                 app,
                 &[
@@ -882,11 +1509,21 @@ pub fn run() {
                 .tray_toggle_item
                 .lock()
                 .expect("tray_toggle_item mutex") = Some(toggle_item);
+            *state.tray_show_item.lock().expect("tray_show_item mutex") = Some(show_item);
+            *state
+                .tray_revert_item
+                .lock()
+                .expect("tray_revert_item mutex") = Some(revert_item);
+            *state.tray_quit_item.lock().expect("tray_quit_item mutex") = Some(quit_item);
 
             if let Ok(icon) = build_tray_icon_with_status_dot(false, state.safety.is_dry_run()) {
                 let _ = TrayIconBuilder::with_id(TRAY_ID)
                     .icon(icon)
-                    .tooltip("ApexCore · Ожидание (в трее)")
+                    .tooltip(if tray_is_en {
+                        "ApexCore · Idle (in tray)"
+                    } else {
+                        "ApexCore · Ожидание (в трее)"
+                    })
                     .menu(&menu)
                     .show_menu_on_left_click(false)
                     .on_tray_icon_event(|tray, event| match event {
@@ -907,10 +1544,8 @@ pub fn run() {
                         "show" => reveal_main_window(app),
                         "toggle_gaming" => {
                             if let Some(st) = app.try_state::<AppState>() {
-                                let next = !*st
-                                    .gaming_mode_active
-                                    .lock()
-                                    .expect("gaming_mode mutex");
+                                let next =
+                                    !*st.gaming_mode_active.lock().expect("gaming_mode mutex");
                                 apply_gaming_mode_state(app, &st, next);
                             }
                         }
@@ -924,6 +1559,8 @@ pub fn run() {
                             if let Some(st) = app.try_state::<AppState>() {
                                 st.allow_quit.store(true, Ordering::SeqCst);
                                 st.memory.release_timer_on_exit();
+                                st.cpu.restore_all_modified_processes(&st.safety);
+                                st.power.restore_on_exit();
                             }
                             app.exit(0);
                         }
@@ -974,6 +1611,10 @@ pub fn run() {
             get_gaming_mode,
             get_boost_status,
             set_gaming_mode,
+            run_system_audit,
+            apply_audit_fix,
+            run_latency_benchmark,
+            scan_installed_games,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ApexCore");
@@ -981,6 +1622,8 @@ pub fn run() {
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
             memory_on_exit.release_timer_on_exit();
+            cpu_on_exit.restore_all_modified_processes(&safety_on_exit);
+            power_on_exit.restore_on_exit();
         }
     });
 }

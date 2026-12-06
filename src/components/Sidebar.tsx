@@ -2,6 +2,7 @@ import { motion } from "framer-motion";
 import { Activity, ArrowUpRight, Cpu, HardDrive, Home, Settings, ShieldCheck } from "lucide-react";
 import { BrandMark, GitHubIcon } from "./BrandMark";
 import { APEX_SPRING } from "./UiMotion";
+import { useLang, type AppLang } from "../lib/i18n";
 import type { NavTab } from "../types/apex";
 
 interface SidebarProps {
@@ -9,19 +10,21 @@ interface SidebarProps {
   onSelect: (tab: NavTab) => void;
   gamingModeActive: boolean;
   dryRun: boolean;
+  onChangeLanguage: (lang: AppLang) => void;
   onOpenGithub: () => void;
 }
 
 const NAV_ITEMS: Array<{
   id: NavTab;
-  label: string;
+  labelEn: string;
+  labelRu: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: "dashboard", label: "Главная", icon: Home },
-  { id: "cpu", label: "Ядра CPU", icon: Cpu },
-  { id: "gpu", label: "GPU и IRQ", icon: HardDrive },
-  { id: "memory", label: "RAM и Таймер", icon: Activity },
-  { id: "backups", label: "Настройки", icon: Settings },
+  { id: "dashboard", labelEn: "Overview", labelRu: "Главная", icon: Home },
+  { id: "cpu", labelEn: "CPU Cores", labelRu: "Ядра CPU", icon: Cpu },
+  { id: "gpu", labelEn: "GPU & IRQ", labelRu: "GPU и IRQ", icon: HardDrive },
+  { id: "memory", labelEn: "RAM & Timer", labelRu: "RAM и Таймер", icon: Activity },
+  { id: "backups", labelEn: "Settings", labelRu: "Настройки", icon: Settings },
 ];
 
 export function Sidebar({
@@ -29,8 +32,11 @@ export function Sidebar({
   onSelect,
   gamingModeActive,
   dryRun,
+  onChangeLanguage,
   onOpenGithub,
 }: SidebarProps) {
+  const { lang, t } = useLang();
+
   return (
     <aside className="w-56 shrink-0 border-r border-white/[0.08] bg-[#0b0c10] flex flex-col justify-between select-none">
       <div>
@@ -40,7 +46,7 @@ export function Sidebar({
             <div className="flex items-center gap-1.5">
               <span className="apex-hero-title text-[15px] text-zinc-100">ApexCore</span>
               <span className="apex-micro-badge px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400">
-                0.1
+                0.2
               </span>
             </div>
             <p className="text-[11px] text-zinc-500 truncate">User-Mode Optimizer</p>
@@ -83,7 +89,7 @@ export function Sidebar({
                   }`}
                 />
                 <span className="relative z-10 apex-card-title text-[13px] truncate">
-                  {item.label}
+                  {t(item.labelEn, item.labelRu)}
                 </span>
               </motion.button>
             );
@@ -92,15 +98,18 @@ export function Sidebar({
       </div>
 
       <div className="p-3 border-t border-white/[0.08] space-y-2.5">
-        <div className="rounded-lg border border-white/[0.08] bg-[#101116] px-3 py-2.5 flex items-center gap-2">
+        <div className="rounded-lg border border-white/[0.08] bg-[#101116] px-3 py-2.5 flex items-center gap-2.5">
           <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
-          <span className="text-[11px] text-zinc-300 leading-tight">
-            Zero Ring-0 · Античит-безопасно
-          </span>
+          <div className="min-w-0 leading-tight">
+            <div className="text-[11px] font-medium text-zinc-200 leading-tight">Zero Ring-0</div>
+            <div className="text-[10px] text-zinc-500 leading-tight mt-0.5">
+              {t("Anti-Cheat Safe", "Античит-безопасно")}
+            </div>
+          </div>
         </div>
 
         <div className="flex items-center justify-between px-1">
-          <span className="text-[11px] text-zinc-500">Статус</span>
+          <span className="text-[11px] text-zinc-500">{t("Status", "Статус")}</span>
           <span
             className={`apex-micro-badge flex items-center gap-1.5 ${
               gamingModeActive
@@ -121,8 +130,31 @@ export function Sidebar({
                 gamingModeActive ? "bg-emerald-400" : dryRun ? "bg-amber-400" : "bg-red-500"
               }`}
             />
-            {gamingModeActive ? "BOOST ON" : dryRun ? "DRY-RUN" : "ОЖИДАНИЕ"}
+            {gamingModeActive ? "BOOST ON" : dryRun ? "DRY-RUN" : t("IDLE", "ОЖИДАНИЕ")}
           </span>
+        </div>
+
+        <div className="flex items-center justify-between px-1">
+          <span className="text-[11px] text-zinc-500">{t("Language", "Язык")}</span>
+          <div className="inline-flex items-center rounded-md border border-white/10 bg-[#101116] p-0.5 text-[10px] font-mono">
+            {(["en", "ru"] as const).map((code) => {
+              const selected = lang === code;
+              return (
+                <button
+                  key={code}
+                  type="button"
+                  onClick={() => onChangeLanguage(code)}
+                  className={`px-2 py-0.5 rounded transition-colors ${
+                    selected
+                      ? "bg-blue-500/25 text-blue-200 font-semibold"
+                      : "text-zinc-500 hover:text-zinc-200"
+                  }`}
+                >
+                  {code.toUpperCase()}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         <motion.button
@@ -130,7 +162,10 @@ export function Sidebar({
           whileHover={{ y: -1 }}
           whileTap={{ scale: 0.97 }}
           onClick={onOpenGithub}
-          title="Открыть репозиторий на GitHub (perlyer/ApexCore)"
+          title={t(
+            "Open GitHub repository (perlyer/ApexCore)",
+            "Открыть репозиторий на GitHub (perlyer/ApexCore)"
+          )}
           className="w-full rounded-lg border border-white/[0.08] bg-[#101116] px-3 py-2 flex items-center justify-between text-xs text-zinc-300 hover:border-blue-500/45 hover:text-zinc-100"
         >
           <span className="inline-flex items-center gap-2 min-w-0">

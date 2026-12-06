@@ -8,6 +8,8 @@ import type {
   CpuTopology,
   CpuUsageSnapshot,
   GamingFeaturesStatus,
+  InstalledGameInfo,
+  LatencyBenchmarkReport,
   MemorySnapshot,
   PciDeviceInfo,
   PurgeMode,
@@ -16,6 +18,7 @@ import type {
   RevertReport,
   RunningProcessInfo,
   SafetyStatus,
+  SystemAuditReport,
   TimerResolutionInfo,
   UpdateCheckResult,
   WatchdogPreset,
@@ -107,8 +110,13 @@ export const api = {
   toggleGlobalTimerRequests: (enable: boolean) =>
     callBackend<RegistryActionOutcome>("toggle_global_timer_requests", { enable }),
 
-  // Gaming Mode
+  // Gaming Mode & Diagnostics
   getGamingMode: () => callBackend<boolean>("get_gaming_mode"),
   getBoostStatus: () => callBackend<BoostStatusReport>("get_boost_status"),
   setGamingMode: (enabled: boolean) => callBackend<BoostStatusReport>("set_gaming_mode", { enabled }),
+  runSystemAudit: () => callBackend<SystemAuditReport>("run_system_audit"),
+  applyAuditFix: (action: string, target?: string | null) =>
+    callBackend<RegistryActionOutcome>("apply_audit_fix", { action, target: target ?? null }),
+  runLatencyBenchmark: () => callBackend<LatencyBenchmarkReport>("run_latency_benchmark"),
+  scanInstalledGames: () => callBackend<InstalledGameInfo[]>("scan_installed_games"),
 };

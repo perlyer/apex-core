@@ -9,13 +9,20 @@ import {
   ChevronRight,
   Download,
   FolderOpen,
+  Gamepad2,
   History,
+  Keyboard,
+  Layers,
   Minimize2,
+  Plus,
   Power,
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldCheck,
   Trash2,
+  X,
+  Zap,
 } from "lucide-react";
 import { GitHubIcon } from "../components/BrandMark";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
@@ -26,6 +33,7 @@ import {
   AnimatedModal,
   ToggleSwitch,
 } from "../components/UiMotion";
+import { useLang } from "../lib/i18n";
 import type {
   AppSettings,
   AuditLogEntry,
@@ -54,8 +62,17 @@ interface BackupsLogsPageProps {
 
 type LogFilter = "all" | "dry_run" | "live" | "errors";
 
-function formatRegValue(val: RegistryValueData | null): string {
-  if (!val) return "<отсутствовал>";
+const COMMON_OFFLOAD_CANDIDATES = [
+  "obs64.exe",
+  "Discord.exe",
+  "chrome.exe",
+  "Telegram.exe",
+  "Spotify.exe",
+  "msedge.exe",
+];
+
+function formatRegValue(val: RegistryValueData | null, missingLabel: string): string {
+  if (!val) return missingLabel;
   if (val.kind === "Dword")
     return `REG_DWORD = ${val.value} (0x${val.value.toString(16).toUpperCase()})`;
   if (val.kind === "String") return `REG_SZ = "${val.value}"`;
@@ -77,6 +94,7 @@ export function BackupsLogsPage({
   onRestoreSnapshot,
   onClearLogs,
 }: BackupsLogsPageProps) {
+  const { t } = useLang();
   const [confirmRevert, setConfirmRevert] = useState(false);
   const [report, setReport] = useState<RevertReport | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -86,6 +104,34 @@ export function BackupsLogsPage({
   const [refreshSpin, setRefreshSpin] = useState(0);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [exclInput, setExclInput] = useState("");
+
+  const exclusions = settings?.offload_exclusions ?? [];
+
+  async function toggleExclusion(exe: string) {
+    if (!settings) return;
+    const norm = exe.trim();
+    if (!norm) return;
+    const exists = exclusions.some((x) => x.toLowerCase() === norm.toLowerCase());
+    const nextList = exists
+      ? exclusions.filter((x) => x.toLowerCase() !== norm.toLowerCase())
+      : [...exclusions, norm];
+    await onUpdateSettings({ ...settings, offload_exclusions: nextList });
+  }
+
+  async function handleAddCustomExclusion(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = exclInput.trim();
+    if (!cleaned || !settings) return;
+    const withExt = cleaned.toLowerCase().endsWith(".exe") ? cleaned : `${cleaned}.exe`;
+    if (!exclusions.some((x) => x.toLowerCase() === withExt.toLowerCase())) {
+      await onUpdateSettings({
+        ...settings,
+        offload_exclusions: [...exclusions, withExt],
+      });
+    }
+    setExclInput("");
+  }
 
   async function handleCheckUpdates() {
     setCheckingUpdates(true);
@@ -138,11 +184,29 @@ export function BackupsLogsPage({
 
   return (
     <div className="space-y-5">
-      {/* Autopilot & Silent Mode Settings */}
+      {/* Autopilot & Behavior Settings */}
       <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
-        <div className="flex items-center justify-between">
-          <h2 className="apex-card-title text-sm text-zinc-100">Поведение и автопилот</h2>
-          <span className="apex-micro-badge text-blue-400">AUTOPILOT</span>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <h2 className="apex-card-title text-sm text-zinc-100">
+              {t("Behavior & Autopilot", "Поведение и автопилот")}
+            </h2>
+            <span className="apex-micro-badge text-blue-400">AUTOPILOT</span>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <span className="text-zinc-400">{t("Interface Language:", "Язык интерфейса:")}</span>
+            <select
+              value={settings?.language ?? "auto"}
+              onChange={(e) =>
+                settings && onUpdateSettings({ ...settings, language: e.target.value })
+              }
+              className="rounded-lg border border-zinc-700 bg-[#090A0D] px-2.5 py-1 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+            >
+              <option value="auto">{t("Auto (Windows UI)", "Авто (язык Windows)")}</option>
+              <option value="en">English</option>
+              <option value="ru">Русский</option>
+            </select>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
@@ -165,7 +229,7 @@ export function BackupsLogsPage({
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
                 <Bot className="h-4 w-4 text-blue-400" />
-                Автоматический режим
+                {t("Autopilot Mode", "Автоматический режим")}
               </span>
               <ToggleSwitch
                 checked={Boolean(settings?.auto_boost_enabled)}
@@ -173,11 +237,14 @@ export function BackupsLogsPage({
                   settings && onUpdateSettings({ ...settings, auto_boost_enabled: next })
                 }
                 accent="blue"
-                ariaLabel="Автоматический режим"
+                ariaLabel={t("Autopilot Mode", "Автоматический режим")}
               />
             </div>
             <p className="mt-1.5 text-[11px] text-zinc-400">
-              Авто-включение Boost при запуске игры из правил Watchdog и откат при выходе.
+              {t(
+                "Auto-engages Boost when a watched game launches and restores everything on exit.",
+                "Авто-включение Boost при запуске игры и полный откат при выходе."
+              )}
             </p>
           </motion.div>
 
@@ -200,7 +267,7 @@ export function BackupsLogsPage({
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
                 <BellOff className="h-4 w-4 text-blue-400" />
-                Тихий режим
+                {t("Silent Mode", "Тихий режим")}
               </span>
               <ToggleSwitch
                 checked={Boolean(settings?.silent_mode)}
@@ -208,11 +275,14 @@ export function BackupsLogsPage({
                   settings && onUpdateSettings({ ...settings, silent_mode: next })
                 }
                 accent="blue"
-                ariaLabel="Тихий режим"
+                ariaLabel={t("Silent Mode", "Тихий режим")}
               />
             </div>
             <p className="mt-1.5 text-[11px] text-zinc-400">
-              Без всплывающих тостов и звуковых сигналов во время работы.
+              {t(
+                "Suppresses popup toast notifications and sound alerts while running.",
+                "Без всплывающих тостов и звуковых сигналов во время работы."
+              )}
             </p>
           </motion.div>
 
@@ -235,7 +305,7 @@ export function BackupsLogsPage({
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
                 <Minimize2 className="h-4 w-4 text-blue-400" />
-                Сворачивать в трей
+                {t("Minimize to Tray", "Сворачивать в трей")}
               </span>
               <ToggleSwitch
                 checked={settings?.minimize_to_tray ?? true}
@@ -243,11 +313,14 @@ export function BackupsLogsPage({
                   settings && onUpdateSettings({ ...settings, minimize_to_tray: next })
                 }
                 accent="blue"
-                ariaLabel="Сворачивать в трей при закрытии"
+                ariaLabel={t("Minimize to Tray on close", "Сворачивать в трей при закрытии")}
               />
             </div>
             <p className="mt-1.5 text-[11px] text-zinc-400">
-              При закрытии окна (×) программа остаётся в трее и удерживает Boost. Выход — через трей.
+              {t(
+                "Closing (×) keeps ApexCore in the tray holding Boost. Quit via tray menu.",
+                "При закрытии окна (×) программа остаётся в трее и удерживает Boost. Выход — через трей."
+              )}
             </p>
           </motion.div>
 
@@ -264,19 +337,246 @@ export function BackupsLogsPage({
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
                 <Power className="h-4 w-4 text-emerald-400" />
-                Автозапуск Windows
+                {t("Windows Autostart", "Автозапуск Windows")}
               </span>
               <ToggleSwitch
                 checked={autostartEnabled}
                 onChange={(next) => void onToggleAutostart(next)}
                 accent="emerald"
-                ariaLabel="Автозапуск с Windows"
+                ariaLabel={t("Start with Windows", "Автозапуск с Windows")}
               />
             </div>
             <p className="mt-1.5 text-[11px] text-zinc-400">
-              Запускать ApexCore свёрнутым в трей вместе с Windows (без прав Админа).
+              {t(
+                "Launches ApexCore minimized to tray at Windows sign-in (no Admin prompt).",
+                "Запускать ApexCore свёрнутым в трей вместе с Windows (без прав Админа)."
+              )}
             </p>
           </motion.div>
+
+          <motion.div
+            whileHover={{ y: -2 }}
+            transition={APEX_SPRING}
+            onClick={() =>
+              settings &&
+              onUpdateSettings({
+                ...settings,
+                smart_game_detect: !settings.smart_game_detect,
+              })
+            }
+            className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+              settings?.smart_game_detect ?? true
+                ? "border-blue-500/45 bg-blue-500/10"
+                : "border-white/[0.08] bg-[#0b0c10] hover:border-white/[0.16]"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <Gamepad2 className="h-4 w-4 text-blue-400" />
+                {t("Auto Game Detect", "Авто-детект игр")}
+              </span>
+              <ToggleSwitch
+                checked={settings?.smart_game_detect ?? true}
+                onChange={(next) =>
+                  settings && onUpdateSettings({ ...settings, smart_game_detect: next })
+                }
+                accent="blue"
+                ariaLabel={t("Auto Game Detect", "Авто-детект любых игр")}
+              />
+            </div>
+            <p className="mt-1.5 text-[11px] text-zinc-400">
+              {t(
+                "Automatically detects popular & fullscreen games and applies Pure Physical + High Priority with zero setup.",
+                "Сам находит популярные и полноэкранные игры и даёт Pure Physical + High Priority без ручного списка."
+              )}
+            </p>
+          </motion.div>
+
+          <motion.div
+            whileHover={{ y: -2 }}
+            transition={APEX_SPRING}
+            onClick={() =>
+              settings &&
+              onUpdateSettings({
+                ...settings,
+                smart_background_offload: !settings.smart_background_offload,
+              })
+            }
+            className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+              settings?.smart_background_offload ?? true
+                ? "border-blue-500/45 bg-blue-500/10"
+                : "border-white/[0.08] bg-[#0b0c10] hover:border-white/[0.16]"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <Layers className="h-4 w-4 text-blue-400" />
+                {t("Background Offload", "Разгрузка фона")}
+              </span>
+              <ToggleSwitch
+                checked={settings?.smart_background_offload ?? true}
+                onChange={(next) =>
+                  settings && onUpdateSettings({ ...settings, smart_background_offload: next })
+                }
+                accent="blue"
+                ariaLabel={t("Background Offload", "Автоматическая разгрузка фона")}
+              />
+            </div>
+            <p className="mt-1.5 text-[11px] text-zinc-400">
+              {t(
+                "Moves browsers, Discord, Telegram, and OBS onto tail threads while Boost is active.",
+                "Во время Boost уводит браузеры, Discord, Telegram и OBS на хвостовые потоки CPU."
+              )}
+            </p>
+          </motion.div>
+
+          <motion.div
+            whileHover={{ y: -2 }}
+            transition={APEX_SPRING}
+            onClick={() =>
+              settings &&
+              onUpdateSettings({
+                ...settings,
+                power_plan_boost: !settings.power_plan_boost,
+              })
+            }
+            className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+              settings?.power_plan_boost ?? true
+                ? "border-blue-500/45 bg-blue-500/10"
+                : "border-white/[0.08] bg-[#0b0c10] hover:border-white/[0.16]"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <Zap className="h-4 w-4 text-blue-400" />
+                {t("High Perf Power", "Питание High Perf")}
+              </span>
+              <ToggleSwitch
+                checked={settings?.power_plan_boost ?? true}
+                onChange={(next) =>
+                  settings && onUpdateSettings({ ...settings, power_plan_boost: next })
+                }
+                accent="blue"
+                ariaLabel={t("High Perf Power Plan", "Схема электропитания Boost")}
+              />
+            </div>
+            <p className="mt-1.5 text-[11px] text-zinc-400">
+              {t(
+                "In Desktop profile, engages High/Ultimate Performance plan and restores yours after exit.",
+                "В профиле «ПК» включает высокую/максимальную схему питания и возвращает обратно после игры."
+              )}
+            </p>
+          </motion.div>
+
+          <motion.div
+            whileHover={{ y: -2 }}
+            transition={APEX_SPRING}
+            onClick={() =>
+              settings &&
+              onUpdateSettings({
+                ...settings,
+                global_hotkey_enabled: !settings.global_hotkey_enabled,
+              })
+            }
+            className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+              settings?.global_hotkey_enabled ?? true
+                ? "border-blue-500/45 bg-blue-500/10"
+                : "border-white/[0.08] bg-[#0b0c10] hover:border-white/[0.16]"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <Keyboard className="h-4 w-4 text-blue-400" />
+                {t("Hotkey Ctrl+Shift+B", "Хоткей Ctrl+Shift+B")}
+              </span>
+              <ToggleSwitch
+                checked={settings?.global_hotkey_enabled ?? true}
+                onChange={(next) =>
+                  settings && onUpdateSettings({ ...settings, global_hotkey_enabled: next })
+                }
+                accent="blue"
+                ariaLabel={t("Global Hotkey Ctrl+Shift+B", "Глобальный хоткей Ctrl+Shift+B")}
+              />
+            </div>
+            <p className="mt-1.5 text-[11px] text-zinc-400">
+              {t(
+                "Toggles Boost on/off anytime, even directly inside fullscreen games.",
+                "Включает и выключает Boost в любой момент прямо поверх полноэкранной игры."
+              )}
+            </p>
+          </motion.div>
+        </div>
+      </div>
+
+      {/* Background Offload Exclusions Card */}
+      <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="apex-card-title text-sm text-zinc-100 flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-emerald-400" />
+              {t("Background Offload Exclusions", "Исключения разгрузки фона")}
+            </h2>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              {t(
+                "Protected apps keep full CPU access during Boost (useful for OBS streaming or low-latency calls).",
+                "Защищённые приложения не ограничиваются во время Boost (полезно для стрима в OBS или звонков)."
+              )}
+            </p>
+          </div>
+          <form onSubmit={handleAddCustomExclusion} className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={exclInput}
+              onChange={(e) => setExclInput(e.target.value)}
+              placeholder={t("e.g. vlc.exe", "например vlc.exe")}
+              className="rounded-lg border border-zinc-700 bg-[#090A0D] px-2.5 py-1 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none w-36"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1 rounded-lg border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-xs font-medium text-blue-200 hover:bg-blue-500/25"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{t("Protect", "Добавить")}</span>
+            </button>
+          </form>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {COMMON_OFFLOAD_CANDIDATES.map((exe) => {
+            const active = exclusions.some((x) => x.toLowerCase() === exe.toLowerCase());
+            return (
+              <button
+                key={exe}
+                type="button"
+                onClick={() => void toggleExclusion(exe)}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-mono transition-colors ${
+                  active
+                    ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200"
+                    : "border-white/10 bg-[#0b0c10] text-zinc-400 hover:text-zinc-200 hover:border-white/20"
+                }`}
+              >
+                <span>{exe}</span>
+                {active && <X className="h-3 w-3 text-emerald-300" />}
+              </button>
+            );
+          })}
+
+          {exclusions
+            .filter(
+              (custom) =>
+                !COMMON_OFFLOAD_CANDIDATES.some((c) => c.toLowerCase() === custom.toLowerCase())
+            )
+            .map((custom) => (
+              <button
+                key={custom}
+                type="button"
+                onClick={() => void toggleExclusion(custom)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-mono text-emerald-200"
+              >
+                <span>{custom}</span>
+                <X className="h-3 w-3 text-emerald-300" />
+              </button>
+            ))}
         </div>
       </div>
 
@@ -285,14 +585,16 @@ export function BackupsLogsPage({
         <div className="space-y-1 min-w-0">
           <div className="flex items-center gap-2">
             <GitHubIcon className="h-4 w-4 text-zinc-200" />
-            <h2 className="apex-card-title text-sm text-zinc-100">О программе и обновления</h2>
+            <h2 className="apex-card-title text-sm text-zinc-100">
+              {t("About & Updates", "О программе и обновления")}
+            </h2>
             <span className="apex-micro-badge px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30">
-              v0.1.0
+              v0.2.0
             </span>
           </div>
           <p className="text-xs text-zinc-400">
-            ApexCore by <span className="font-mono text-zinc-200">perlyer</span> · Open-Source MIT ·
-            Без драйверов ядра (Zero Ring-0)
+            ApexCore by <span className="font-mono text-zinc-200">perlyer</span> · Open-Source MIT ·{" "}
+            {t("Zero Kernel Drivers (User-Mode)", "Без драйверов ядра (Zero Ring-0)")}
           </p>
           <AnimatePresence>
             {updateInfo && (
@@ -316,7 +618,7 @@ export function BackupsLogsPage({
                     className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25"
                   >
                     <Download className="h-3 w-3" />
-                    Скачать релиз
+                    {t("Download Release", "Скачать релиз")}
                   </button>
                 )}
               </motion.div>
@@ -334,7 +636,11 @@ export function BackupsLogsPage({
             className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3.5 py-2 text-xs font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
-            <span>{checkingUpdates ? "Проверка..." : "Проверить обновления"}</span>
+            <span>
+              {checkingUpdates
+                ? t("Checking...", "Проверка...")
+                : t("Check for Updates", "Проверить обновления")}
+            </span>
           </motion.button>
 
           <motion.button
@@ -357,16 +663,24 @@ export function BackupsLogsPage({
           <div className="flex items-center gap-2">
             <History className="h-4 w-4 text-amber-400" />
             <h2 className="apex-card-title text-sm text-zinc-100">
-              Резервные копии и откат реестра Windows
+              {t(
+                "Windows Registry Backups & Rollback",
+                "Резервные копии и откат реестра Windows"
+              )}
             </h2>
             <TechInfoTooltip
               spec={{
                 title: "Safety Vault Auto-Backup & Baseline Revert",
-                mechanism:
-                  "Перед первой записью любого ключа реестра оригинальное значение сохраняется в baseline.json и snapshot_*.json.",
+                mechanism: t(
+                  "Saves the exact original value to baseline.json and snapshot_*.json before the first write to any registry key.",
+                  "Перед первой записью любого ключа реестра оригинальное значение сохраняется в baseline.json и snapshot_*.json."
+                ),
                 apiOrKey:
                   "advapi32!RegQueryValueExW -> baseline.json -> RegSetValueExW / RegDeleteValueW",
-                safetyNote: "Учитывает Dry-Run для безопасного предпросмотра.",
+                safetyNote: t(
+                  "Honors Dry-Run mode for safe simulation preview.",
+                  "Учитывает Dry-Run для безопасного предпросмотра."
+                ),
               }}
             />
           </div>
@@ -377,9 +691,10 @@ export function BackupsLogsPage({
             </span>
           </div>
           <div className="text-xs text-zinc-400">
-            Ключей в эталоне:{" "}
-            <span className="font-mono text-zinc-100">{safety?.baseline_entry_count ?? 0}</span> ·
-            Снапшотов: <span className="font-mono text-zinc-100">{snapshots.length}</span>
+            {t("Baseline keys:", "Ключей в эталоне:")}{" "}
+            <span className="font-mono text-zinc-100">{safety?.baseline_entry_count ?? 0}</span> ·{" "}
+            {t("Snapshots:", "Снапшотов:")}{" "}
+            <span className="font-mono text-zinc-100">{snapshots.length}</span>
           </div>
         </div>
 
@@ -403,7 +718,7 @@ export function BackupsLogsPage({
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </motion.span>
-            <span>Обновить</span>
+            <span>{t("Refresh", "Обновить")}</span>
           </motion.button>
 
           <motion.button
@@ -414,7 +729,7 @@ export function BackupsLogsPage({
             className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/45 bg-red-500/15 px-4 py-2 text-xs font-semibold text-red-200 hover:bg-red-500/25"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            <span>Сбросить всё по умолчанию</span>
+            <span>{t("Restore All Defaults", "Сбросить всё по умолчанию")}</span>
           </motion.button>
         </div>
       </div>
@@ -432,17 +747,25 @@ export function BackupsLogsPage({
             </div>
             <div>
               <div className="apex-micro-badge text-red-400">
-                {safety?.dry_run ? "DRY-RUN СИМУЛЯЦИЯ" : "ПОДТВЕРЖДЕНИЕ ОТКАТА"}
+                {safety?.dry_run
+                  ? t("DRY-RUN SIMULATION", "DRY-RUN СИМУЛЯЦИЯ")
+                  : t("REVERT CONFIRMATION", "ПОДТВЕРЖДЕНИЕ ОТКАТА")}
               </div>
               <h3 className="apex-card-title text-base text-zinc-100 mt-1">
                 {safety?.dry_run
-                  ? "Симулировать полный откат?"
-                  : "Вернуть все ключи Windows?"}
+                  ? t("Simulate full rollback?", "Симулировать полный откат?")
+                  : t("Restore all Windows registry keys?", "Вернуть все ключи Windows?")}
               </h3>
               <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
                 {safety?.dry_run
-                  ? "В режиме Dry-Run реестр Windows не изменится — будет проверена цепочка восстановления из baseline.json."
-                  : "Все изменённые параметры реестра и системного таймера будут возвращены к исходному эталону из Safety Vault."}
+                  ? t(
+                      "In Dry-Run mode the Windows Registry stays untouched — only the baseline.json recovery chain will be verified.",
+                      "В режиме Dry-Run реестр Windows не изменится — будет проверена цепочка восстановления из baseline.json."
+                    )
+                  : t(
+                      "All modified registry entries and system timer settings will be restored from the Safety Vault baseline.",
+                      "Все изменённые параметры реестра и системного таймера будут возвращены к исходному эталону из Safety Vault."
+                    )}
               </p>
             </div>
           </div>
@@ -453,7 +776,7 @@ export function BackupsLogsPage({
               onClick={() => setConfirmRevert(false)}
               className="rounded-lg border border-white/15 px-3.5 py-1.5 text-xs text-zinc-300 hover:text-white"
             >
-              Отмена
+              {t("Cancel", "Отмена")}
             </button>
             <motion.button
               type="button"
@@ -461,7 +784,7 @@ export function BackupsLogsPage({
               onClick={handleRevertAll}
               className="rounded-lg bg-red-500 px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-400 shadow-[0_0_20px_rgba(239,68,68,0.28)]"
             >
-              {safety?.dry_run ? "Симулировать" : "Подтвердить откат"}
+              {safety?.dry_run ? t("Simulate", "Симулировать") : t("Confirm Restore", "Подтвердить откат")}
             </motion.button>
           </div>
         </div>
@@ -476,16 +799,19 @@ export function BackupsLogsPage({
           <>
             <div className="flex items-center justify-between">
               <span className="font-semibold text-emerald-300">
-                {report.dry_run ? "[Dry-Run] Симуляция отката" : "Откат выполнен"} — записей:{" "}
-                {report.processed_entries} (Восстановлено: {report.restored_count}, Удалено:{" "}
-                {report.deleted_count}, Ошибок: {report.failed_count})
+                {report.dry_run
+                  ? t("[Dry-Run] Rollback Simulation", "[Dry-Run] Симуляция отката")
+                  : t("Rollback Completed", "Откат выполнен")}{" "}
+                — {t("entries:", "записей:")} {report.processed_entries} ({t("Restored:", "Восстановлено:")}{" "}
+                {report.restored_count}, {t("Deleted:", "Удалено:")} {report.deleted_count},{" "}
+                {t("Failed:", "Ошибок:")} {report.failed_count})
               </span>
               <button
                 type="button"
                 onClick={() => setReport(null)}
                 className="text-emerald-300 underline"
               >
-                Скрыть
+                {t("Hide", "Скрыть")}
               </button>
             </div>
             {report.messages.length > 0 && (
@@ -501,11 +827,16 @@ export function BackupsLogsPage({
 
       {/* JSON Backup Snapshots */}
       <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3">
-        <h3 className="apex-card-title text-sm text-zinc-100">JSON-снапшоты реестра</h3>
+        <h3 className="apex-card-title text-sm text-zinc-100">
+          {t("Registry JSON Snapshots", "JSON-снапшоты реестра")}
+        </h3>
 
         {snapshots.length === 0 ? (
           <div className="rounded-lg border border-dashed border-white/10 p-5 text-center text-xs text-zinc-500">
-            Живых изменений реестра ещё не было (в Dry-Run снапшоты не создаются).
+            {t(
+              "No live registry modifications recorded yet (Dry-Run does not create snapshots).",
+              "Живых изменений реестра ещё не было (в Dry-Run снапшоты не создаются)."
+            )}
           </div>
         ) : (
           <div className="space-y-2">
@@ -542,7 +873,7 @@ export function BackupsLogsPage({
                       onClick={() => handleRestoreSnap(snap.filename)}
                       className="rounded border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20"
                     >
-                      Восстановить
+                      {t("Restore", "Восстановить")}
                     </button>
                   </div>
 
@@ -562,7 +893,10 @@ export function BackupsLogsPage({
                                 {entry.hive}\{entry.subkey}\{entry.value_name}
                               </div>
                               <div className="text-amber-300">
-                                Было: {entry.existed ? formatRegValue(entry.original_value) : "<не было>"}
+                                {t("Before:", "Было:")}{" "}
+                                {entry.existed
+                                  ? formatRegValue(entry.original_value, t("<missing>", "<не было>"))
+                                  : t("<missing>", "<не было>")}
                               </div>
                             </div>
                           ))}
@@ -580,16 +914,18 @@ export function BackupsLogsPage({
       {/* Audit Log Console */}
       <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="apex-card-title text-sm text-zinc-100">Аудит-лог API и реестра</h3>
+          <h3 className="apex-card-title text-sm text-zinc-100">
+            {t("API & Registry Audit Log", "Аудит-лог API и реестра")}
+          </h3>
 
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center rounded-lg border border-white/[0.08] bg-[#090A0D] p-0.5 text-[11px]">
               {(
                 [
-                  { id: "all", label: "Все" },
+                  { id: "all", label: t("All", "Все") },
                   { id: "dry_run", label: "Dry-Run" },
                   { id: "live", label: "Live" },
-                  { id: "errors", label: "Ошибки" },
+                  { id: "errors", label: t("Errors", "Ошибки") },
                 ] as const
               ).map((f) => {
                 const active = logFilter === f.id;
@@ -621,7 +957,7 @@ export function BackupsLogsPage({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Фильтр API..."
+                placeholder={t("Filter API...", "Фильтр API...")}
                 className="rounded-lg border border-white/10 bg-[#090A0D] pl-8 pr-3 py-1 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
               />
             </div>
@@ -632,7 +968,7 @@ export function BackupsLogsPage({
               className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0b0c10] px-2.5 py-1 text-xs text-zinc-300 hover:text-red-300"
             >
               <Trash2 className="h-3 w-3" />
-              <span>Очистить</span>
+              <span>{t("Clear", "Очистить")}</span>
             </button>
           </div>
         </div>
@@ -640,7 +976,7 @@ export function BackupsLogsPage({
         <div className="max-h-80 overflow-y-auto rounded-lg border border-white/[0.08] bg-[#090A0D] divide-y divide-white/[0.05] font-mono text-[11px]">
           {filteredLogs.length === 0 ? (
             <div className="p-6 text-center text-zinc-500 font-sans text-xs">
-              Нет записей по фильтру.
+              {t("No log entries match this filter.", "Нет записей по фильтру.")}
             </div>
           ) : (
             filteredLogs.map((log) => (

@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, MAX_PATH};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, MAX_PATH, RECT};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -24,6 +24,138 @@ use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, REALTIME_PRIORITY_CLASS,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, SM_CXSCREEN,
+    SM_CYSCREEN,
+};
+
+const KNOWN_GAME_EXES: &[&str] = &[
+    "cs2.exe",
+    "valorant-win64-shipping.exe",
+    "dota2.exe",
+    "r5apex.exe",
+    "fortniteclient-win64-shipping.exe",
+    "cyberpunk2077.exe",
+    "rustclient.exe",
+    "tslgame.exe",
+    "pubg.exe",
+    "gta5.exe",
+    "gta5_enhanced.exe",
+    "escapefromtarkov.exe",
+    "overwatch.exe",
+    "cod.exe",
+    "bf2042.exe",
+    "rainbowsix.exe",
+    "eldenring.exe",
+    "witcher3.exe",
+    "rdr2.exe",
+    "helldivers2.exe",
+    "deadlock.exe",
+    "league of legends.exe",
+    "minecraft.windows.exe",
+    "worldofwarcraft.exe",
+    "destiny2.exe",
+    "warframe.x64.exe",
+    "starfield.exe",
+    "bg3.exe",
+    "bg3_dx11.exe",
+    "stalker2-win64-shipping.exe",
+    "marvel-win64-shipping.exe",
+    "pathofexilesteam.exe",
+    "pathofexile2steam.exe",
+    "b1-win64-shipping.exe",
+    "forzahorizon5.exe",
+    "rocketleague.exe",
+    "dayz_x64.exe",
+    "squadgame.exe",
+    "palworld-win64-shipping.exe",
+    "readyornot-win64-shipping.exe",
+];
+
+const KNOWN_BACKGROUND_APPS: &[&str] = &[
+    "discord.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "opera.exe",
+    "brave.exe",
+    "telegram.exe",
+    "spotify.exe",
+    "steamwebhelper.exe",
+    "epicwebhelper.exe",
+    "obs64.exe",
+];
+
+const NON_GAME_FULLSCREEN_EXCLUSIONS: &[&str] = &[
+    "explorer.exe",
+    "apexcore.exe",
+    "dwm.exe",
+    "applicationframehost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "lockapp.exe",
+    "code.exe",
+    "devenv.exe",
+    "vlc.exe",
+    "mpv.exe",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SmartActivitySnapshot {
+    pub boosted_games: Vec<String>,
+    pub offloaded_apps: Vec<String>,
+}
+
+pub fn is_known_game_exe(exe: &str) -> bool {
+    let lower = exe.trim().to_ascii_lowercase();
+    KNOWN_GAME_EXES.iter().any(|&g| g == lower)
+}
+
+pub fn is_known_background_exe(exe: &str) -> bool {
+    let lower = exe.trim().to_ascii_lowercase();
+    KNOWN_BACKGROUND_APPS.iter().any(|&b| b == lower)
+}
+
+pub fn is_fullscreen_game_candidate(exe: &str, memory_mb: f64) -> bool {
+    let lower = exe.trim().to_ascii_lowercase();
+    if lower.is_empty() || memory_mb < 300.0 {
+        return false;
+    }
+    if KNOWN_BACKGROUND_APPS.iter().any(|&b| b == lower)
+        || NON_GAME_FULLSCREEN_EXCLUSIONS.iter().any(|&x| x == lower)
+    {
+        return false;
+    }
+    true
+}
+
+fn detect_foreground_fullscreen_pid() -> Option<u32> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        if screen_w <= 0 || screen_h <= 0 {
+            return None;
+        }
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        if win_w * 100 >= screen_w * 95 && win_h * 100 >= screen_h * 95 {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid > 4 {
+                return Some(pid);
+            }
+        }
+        None
+    }
+}
 
 #[link(name = "ntdll")]
 extern "system" {
@@ -231,6 +363,9 @@ pub struct CpuManagerState {
     watchdog_enabled: Mutex<bool>,
     applied_pids: Mutex<HashSet<(u32, String)>>,
     active_gaming_match: Mutex<Option<String>>,
+    modified_pids: Mutex<HashMap<u32, (String, bool)>>,
+    smart_activity: Mutex<SmartActivitySnapshot>,
+    session_boosted_games: Mutex<HashSet<String>>,
 }
 
 impl CpuManagerState {
@@ -266,6 +401,9 @@ impl CpuManagerState {
             watchdog_enabled: Mutex::new(false),
             applied_pids: Mutex::new(HashSet::new()),
             active_gaming_match: Mutex::new(None),
+            modified_pids: Mutex::new(HashMap::new()),
+            smart_activity: Mutex::new(SmartActivitySnapshot::default()),
+            session_boosted_games: Mutex::new(HashSet::new()),
         }
     }
 
@@ -460,17 +598,19 @@ impl CpuManagerState {
     }
 
     pub fn detect_running_gaming_rule(&self) -> Option<String> {
+        self.detect_any_running_game(false)
+    }
+
+    pub fn detect_any_running_game(&self, smart_detect: bool) -> Option<String> {
         let rules_snapshot = self.rules.lock().expect("rules mutex").clone();
         let game_rules: Vec<&WatchdogRule> = rules_snapshot
             .iter()
             .filter(|r| r.enabled && r.trigger_gaming_timer)
             .collect();
-        if game_rules.is_empty() {
-            return None;
-        }
         let Ok(procs) = enumerate_running_processes(&rules_snapshot) else {
             return None;
         };
+
         for proc in &procs {
             if game_rules
                 .iter()
@@ -479,7 +619,233 @@ impl CpuManagerState {
                 return Some(proc.name.clone());
             }
         }
+
+        if !smart_detect {
+            return None;
+        }
+
+        for proc in &procs {
+            if is_known_game_exe(&proc.name) {
+                return Some(proc.name.clone());
+            }
+        }
+
+        if let Some(fg_pid) = detect_foreground_fullscreen_pid() {
+            if let Some(proc) = procs.iter().find(|p| p.pid == fg_pid) {
+                if is_fullscreen_game_candidate(&proc.name, proc.memory_mb) {
+                    return Some(proc.name.clone());
+                }
+            }
+        }
+
         None
+    }
+
+    pub fn get_smart_activity(&self) -> SmartActivitySnapshot {
+        self.smart_activity
+            .lock()
+            .expect("smart_activity mutex")
+            .clone()
+    }
+
+    pub fn session_boosted_games_count(&self) -> usize {
+        self.session_boosted_games
+            .lock()
+            .expect("session_boosted_games mutex")
+            .len()
+    }
+
+    pub fn reset_session_boosted_games(&self) {
+        self.session_boosted_games
+            .lock()
+            .expect("session_boosted_games mutex")
+            .clear();
+    }
+
+    pub fn tick_smart_boost(
+        &self,
+        smart_game_detect: bool,
+        smart_bg_offload: bool,
+        offload_exclusions: &[String],
+        safety: &SafetyVault,
+    ) -> SmartActivitySnapshot {
+        let _ = self.tick_watchdog(safety);
+        let enabled = *self.watchdog_enabled.lock().expect("watchdog mutex");
+        if !enabled {
+            let empty = SmartActivitySnapshot::default();
+            *self.smart_activity.lock().expect("smart_activity mutex") = empty.clone();
+            return empty;
+        }
+
+        let rules_snapshot = self.rules.lock().expect("rules mutex").clone();
+        let Ok(procs) = enumerate_running_processes(&rules_snapshot) else {
+            return self.get_smart_activity();
+        };
+
+        let live_pid_set: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+        {
+            let mut mods = self.modified_pids.lock().expect("modified_pids mutex");
+            mods.retain(|pid, _| live_pid_set.contains(pid));
+        }
+
+        let fg_pid = if smart_game_detect {
+            detect_foreground_fullscreen_pid()
+        } else {
+            None
+        };
+        let topo = self.get_topology();
+
+        let mut games_seen: Vec<String> = Vec::new();
+        let mut offload_seen: Vec<String> = Vec::new();
+
+        for proc in &procs {
+            let matched_user_rule = rules_snapshot
+                .iter()
+                .find(|r| r.enabled && r.exe_name.eq_ignore_ascii_case(&proc.name));
+
+            if let Some(rule) = matched_user_rule {
+                match rule.preset {
+                    WatchdogPreset::BackgroundOffload => {
+                        if !offload_seen
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&proc.name))
+                        {
+                            offload_seen.push(proc.name.clone());
+                        }
+                    }
+                    _ => {
+                        if rule.trigger_gaming_timer
+                            && !games_seen
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&proc.name))
+                        {
+                            games_seen.push(proc.name.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let is_auto_game = smart_game_detect
+                && (is_known_game_exe(&proc.name)
+                    || (fg_pid == Some(proc.pid)
+                        && is_fullscreen_game_candidate(&proc.name, proc.memory_mb)));
+
+            if is_auto_game {
+                if !games_seen
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&proc.name))
+                {
+                    games_seen.push(proc.name.clone());
+                }
+                self.session_boosted_games
+                    .lock()
+                    .expect("session_boosted_games mutex")
+                    .insert(proc.name.to_ascii_lowercase());
+                let already = self
+                    .modified_pids
+                    .lock()
+                    .expect("modified_pids mutex")
+                    .contains_key(&proc.pid);
+                if !already
+                    && apply_process_rule(
+                        proc.pid,
+                        &proc.name,
+                        &WatchdogPreset::PurePhysical,
+                        &topo,
+                        safety,
+                    )
+                    .is_ok()
+                {
+                    self.modified_pids
+                        .lock()
+                        .expect("modified_pids mutex")
+                        .insert(proc.pid, (proc.name.clone(), true));
+                }
+                continue;
+            }
+
+            if smart_bg_offload && is_known_background_exe(&proc.name) {
+                if is_excluded_from_offload(&proc.name, offload_exclusions) {
+                    let was_offloaded = {
+                        let mut mods = self.modified_pids.lock().expect("modified_pids mutex");
+                        matches!(mods.get(&proc.pid), Some((_, false)))
+                            && mods.remove(&proc.pid).is_some()
+                    };
+                    if was_offloaded {
+                        let _ = restore_process_defaults(proc.pid, &proc.name, &topo, safety);
+                    }
+                    continue;
+                }
+                if !offload_seen
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&proc.name))
+                {
+                    offload_seen.push(proc.name.clone());
+                }
+                let already = self
+                    .modified_pids
+                    .lock()
+                    .expect("modified_pids mutex")
+                    .contains_key(&proc.pid);
+                if !already
+                    && apply_process_rule(
+                        proc.pid,
+                        &proc.name,
+                        &WatchdogPreset::BackgroundOffload,
+                        &topo,
+                        safety,
+                    )
+                    .is_ok()
+                {
+                    self.modified_pids
+                        .lock()
+                        .expect("modified_pids mutex")
+                        .insert(proc.pid, (proc.name.clone(), false));
+                }
+            }
+        }
+
+        let snap = SmartActivitySnapshot {
+            boosted_games: games_seen,
+            offloaded_apps: offload_seen,
+        };
+        *self.smart_activity.lock().expect("smart_activity mutex") = snap.clone();
+        snap
+    }
+
+    pub fn restore_all_modified_processes(&self, safety: &SafetyVault) -> usize {
+        let entries: Vec<(u32, (String, bool))> = {
+            let mut mods = self.modified_pids.lock().expect("modified_pids mutex");
+            mods.drain().collect()
+        };
+        let mut applied_rules_entries: Vec<(u32, String)> = Vec::new();
+        {
+            let mut app_pids = self.applied_pids.lock().expect("applied_pids mutex");
+            for (pid, _) in app_pids.drain() {
+                applied_rules_entries.push((pid, "watchdog".to_string()));
+            }
+        }
+
+        *self.smart_activity.lock().expect("smart_activity mutex") =
+            SmartActivitySnapshot::default();
+        *self.active_gaming_match.lock().expect("gaming match mutex") = None;
+
+        let topo = self.get_topology();
+        let mut seen = HashSet::new();
+        let mut restored = 0usize;
+
+        for (pid, (exe, _)) in entries {
+            if seen.insert(pid) && restore_process_defaults(pid, &exe, &topo, safety).is_ok() {
+                restored += 1;
+            }
+        }
+        for (pid, tag) in applied_rules_entries {
+            if seen.insert(pid) && restore_process_defaults(pid, &tag, &topo, safety).is_ok() {
+                restored += 1;
+            }
+        }
+        restored
     }
 
     pub fn apply_preset_to_pid(
@@ -1081,6 +1447,59 @@ pub fn apply_process_rule(
     }
 }
 
+pub fn is_excluded_from_offload(exe_name: &str, exclusions: &[String]) -> bool {
+    let norm = exe_name.trim().to_ascii_lowercase();
+    exclusions.iter().any(|item| {
+        let ex = item.trim().to_ascii_lowercase();
+        !ex.is_empty()
+            && (ex == norm || ex.trim_end_matches(".exe") == norm.trim_end_matches(".exe"))
+    })
+}
+
+pub fn restore_process_defaults(
+    pid: u32,
+    exe_name: &str,
+    topology: &CpuTopology,
+    safety: &SafetyVault,
+) -> Result<(), String> {
+    if safety.is_dry_run() {
+        return Ok(());
+    }
+    let full_mask: usize =
+        if topology.logical_threads_count == 0 || topology.logical_threads_count >= 64 {
+            usize::MAX
+        } else {
+            ((1u64 << topology.logical_threads_count) - 1) as usize
+        };
+
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+        .map_err(|e| format!("OpenProcess({}) failed: {}", pid, e))?;
+
+        let _ = SetProcessDefaultCpuSets(handle, None);
+        let _ = SetProcessAffinityMask(handle, full_mask);
+        let _ = SetPriorityClass(
+            handle,
+            windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(NORMAL_PRIORITY_CLASS.0),
+        );
+        let _ = CloseHandle(handle);
+    }
+
+    safety.record_log(
+        "cpu",
+        "Restored Process Scheduling",
+        &format!("PID {} ({})", pid, exe_name),
+        false,
+        true,
+        "Cleared CpuSets, restored full affinity mask & Normal priority".to_string(),
+    );
+    Ok(())
+}
+
 pub fn enumerate_running_processes(
     rules: &[WatchdogRule],
 ) -> Result<Vec<RunningProcessInfo>, String> {
@@ -1410,5 +1829,26 @@ mod tests {
         assert_eq!(pure_ids, vec![256, 258]);
         assert_eq!(pure_mask, (1 << 0) | (1 << 2));
         assert_eq!(pure_prio, ProcessPriority::High);
+    }
+
+    #[test]
+    fn known_game_and_background_classifiers_work() {
+        assert!(is_known_game_exe("CS2.EXE"));
+        assert!(is_known_game_exe("VALORANT-Win64-Shipping.exe"));
+        assert!(!is_known_game_exe("discord.exe"));
+
+        assert!(is_known_background_exe("Discord.exe"));
+        assert!(is_known_background_exe("chrome.exe"));
+        assert!(!is_known_background_exe("cs2.exe"));
+
+        assert!(is_fullscreen_game_candidate("MyIndieGame.exe", 640.0));
+        assert!(!is_fullscreen_game_candidate("chrome.exe", 1200.0));
+        assert!(!is_fullscreen_game_candidate("explorer.exe", 900.0));
+        assert!(!is_fullscreen_game_candidate("tiny.exe", 50.0));
+
+        let excl = vec!["obs64.exe".to_string(), "discord".to_string()];
+        assert!(is_excluded_from_offload("OBS64.EXE", &excl));
+        assert!(is_excluded_from_offload("Discord.exe", &excl));
+        assert!(!is_excluded_from_offload("chrome.exe", &excl));
     }
 }

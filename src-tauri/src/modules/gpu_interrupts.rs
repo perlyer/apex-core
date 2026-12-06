@@ -114,6 +114,7 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
 
             let location = read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "LocationInformation")
                 .map(|l| clean_inf_display_name(&l))
+                .filter(|l| !l.contains("%1") && !l.contains("%2") && !l.contains("%3"))
                 .unwrap_or_default();
 
             let msi_subkey = format!("{}\\MessageSignaledInterruptProperties", im_subkey);

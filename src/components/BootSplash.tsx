@@ -1,7 +1,9 @@
 import { motion } from "framer-motion";
 import { BrandMark } from "./BrandMark";
+import { useLang } from "../lib/i18n";
 
 export function BootSplash({ cpuName }: { cpuName?: string }) {
+  const { t } = useLang();
   return (
     <motion.div
       initial={{ opacity: 1 }}
@@ -25,7 +27,9 @@ export function BootSplash({ cpuName }: { cpuName?: string }) {
       >
         <div className="apex-hero-title text-xl text-zinc-100">ApexCore</div>
         <div className="mt-1 font-mono text-[11px] text-zinc-400">
-          {cpuName ? `Сканирование: ${cpuName}` : "Инициализация телеметрии..."}
+          {cpuName
+            ? t(`Scanning: ${cpuName}`, `Сканирование: ${cpuName}`)
+            : t("Initializing telemetry...", "Инициализация телеметрии...")}
         </div>
       </motion.div>
     </motion.div>

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -237,6 +238,7 @@ pub struct MemoryTimerState {
     auto_purge: Mutex<AutoPurgeConfig>,
     last_auto_purge: Mutex<Option<Instant>>,
     timer_hold: Mutex<TimerHoldState>,
+    session_reclaimed_mb: AtomicU64,
 }
 
 impl MemoryTimerState {
@@ -258,7 +260,12 @@ impl MemoryTimerState {
                 reason: "Default OS quantum".into(),
                 auto_during_watched_games: true,
             }),
+            session_reclaimed_mb: AtomicU64::new(0),
         }
+    }
+
+    pub fn session_reclaimed_mb(&self) -> u64 {
+        self.session_reclaimed_mb.load(Ordering::Relaxed)
     }
 
     pub fn sample_memory(&self) -> Result<MemorySnapshot, String> {
@@ -401,6 +408,10 @@ impl MemoryTimerState {
 
         let after = self.sample_memory().unwrap_or_else(|_| before.clone());
         let reclaimed_mb = before.standby_total_mb as i64 - after.standby_total_mb as i64;
+        if reclaimed_mb > 0 {
+            self.session_reclaimed_mb
+                .fetch_add(reclaimed_mb as u64, Ordering::Relaxed);
+        }
         let msg = format!(
             "Executed {}: Standby {} MB -> {} MB (reclaimed {} MB), Free {} MB -> {} MB",
             mode.label(),

@@ -7,6 +7,7 @@ import { Sidebar } from "./components/Sidebar";
 import { ToastContainer, type ToastMessage } from "./components/Toast";
 import { TopBar } from "./components/TopBar";
 import { APEX_EASE } from "./components/UiMotion";
+import { LanguageProvider, resolveAppLang, type AppLang } from "./lib/i18n";
 import { BackupsLogsPage } from "./pages/BackupsLogsPage";
 import { CpuCoresPage } from "./pages/CpuCoresPage";
 import { DashboardPage } from "./pages/DashboardPage";
@@ -31,18 +32,19 @@ import type {
   RevertReport,
   RunningProcessInfo,
   SafetyStatus,
+  SystemAuditReport,
   TimerResolutionInfo,
   WatchdogPreset,
   WatchdogRule,
   WatchdogStateSnapshot,
 } from "./types/apex";
 
-const TAB_TITLES: Record<NavTab, string> = {
-  dashboard: "Главная",
-  cpu: "Ядра CPU и Watchdog",
-  gpu: "Видеокарта и IRQ",
-  memory: "RAM и Системный таймер",
-  backups: "Настройки и Откат",
+const TAB_TITLES: Record<NavTab, { en: string; ru: string }> = {
+  dashboard: { en: "Overview", ru: "Главная" },
+  cpu: { en: "CPU Cores & Watchdog", ru: "Ядра CPU и Watchdog" },
+  gpu: { en: "GPU & IRQ Affinity", ru: "Видеокарта и IRQ" },
+  memory: { en: "RAM & System Timer", ru: "RAM и Системный таймер" },
+  backups: { en: "Settings & Rollback", ru: "Настройки и Откат" },
 };
 
 export default function App() {
@@ -65,6 +67,7 @@ export default function App() {
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [gamingMode, setGamingMode] = useState(false);
   const [boostReport, setBoostReport] = useState<BoostStatusReport | null>(null);
+  const [systemAudit, setSystemAudit] = useState<SystemAuditReport | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const pushToast = useCallback(
@@ -93,24 +96,41 @@ export default function App() {
 
   const loadCoreData = useCallback(async () => {
     if (!isTauriRuntime()) return;
-    const [s, cfg, autoRun, topo, wd, procs, pci, gf, mem, apCfg, tmr, gm, br, snaps, audit] =
-      await Promise.all([
-        api.getSafetyStatus(),
-        api.getAppSettings(),
-        api.getAutostart(),
-        api.getCpuTopology(),
-        api.getWatchdogState(),
-        api.listRunningProcesses(),
-        api.scanPciDevices(),
-        api.getGamingFeatures(),
-        api.getMemorySnapshot(),
-        api.getAutoPurgeConfig(),
-        api.getTimerResolution(),
-        api.getGamingMode(),
-        api.getBoostStatus(),
-        api.listBackupSnapshots(),
-        api.getAuditLogs(),
-      ]);
+    const [
+      s,
+      cfg,
+      autoRun,
+      topo,
+      wd,
+      procs,
+      pci,
+      gf,
+      mem,
+      apCfg,
+      tmr,
+      gm,
+      br,
+      snaps,
+      audit,
+      sysAudit,
+    ] = await Promise.all([
+      api.getSafetyStatus(),
+      api.getAppSettings(),
+      api.getAutostart(),
+      api.getCpuTopology(),
+      api.getWatchdogState(),
+      api.listRunningProcesses(),
+      api.scanPciDevices(),
+      api.getGamingFeatures(),
+      api.getMemorySnapshot(),
+      api.getAutoPurgeConfig(),
+      api.getTimerResolution(),
+      api.getGamingMode(),
+      api.getBoostStatus(),
+      api.listBackupSnapshots(),
+      api.getAuditLogs(),
+      api.runSystemAudit().catch(() => null),
+    ]);
     setSafety(s);
     setSettings(cfg);
     setAutostartEnabled(autoRun);
@@ -127,6 +147,7 @@ export default function App() {
     setBoostReport(br);
     setSnapshots(snaps);
     setLogs(audit);
+    setSystemAudit(sysAudit);
   }, []);
 
   useEffect(() => {
@@ -197,11 +218,26 @@ export default function App() {
     await refreshSafetyAndLogs();
   }
 
+  const resolvedLang = resolveAppLang(settings?.language);
+  const isEn = resolvedLang === "en";
+  const tr = useCallback((en: string, ru: string) => (isEn ? en : ru), [isEn]);
+
   async function handleToggleAutoBoost() {
     if (!settings) return;
     const next = !settings.auto_boost_enabled;
     await handleUpdateSettings({ ...settings, auto_boost_enabled: next });
-    pushToast("green", next ? "Автопилот включён" : "Автопилот выключен");
+    pushToast("green", next ? tr("Autopilot enabled", "Автопилот включён") : tr("Autopilot disabled", "Автопилот выключен"));
+  }
+
+  async function handleChangeLanguage(nextLang: AppLang) {
+    if (!settings) {
+      return;
+    }
+    if (settings.language === nextLang) return;
+    const saved = await api.updateAppSettings({ ...settings, language: nextLang });
+    setSettings(saved);
+    setBoostReport(await api.getBoostStatus());
+    await refreshSafetyAndLogs();
   }
 
   async function handleToggleSilentMode() {
@@ -218,7 +254,9 @@ export default function App() {
     await refreshSafetyAndLogs();
     pushToast(
       safety?.dry_run ? "amber" : "green",
-      applied ? "Автозапуск с Windows включён (--minimized)" : "Автозапуск с Windows отключён"
+      applied
+        ? tr("Windows autostart enabled (--minimized)", "Автозапуск с Windows включён (--minimized)")
+        : tr("Windows autostart disabled", "Автозапуск с Windows отключён")
     );
   }
 
@@ -236,7 +274,9 @@ export default function App() {
     await refreshSafetyAndLogs();
     pushToast(
       updated.dry_run ? "amber" : "green",
-      updated.dry_run ? "Режим Dry-Run включён" : "Режим Live включён — изменения применяются к ОС"
+      updated.dry_run
+        ? tr("Dry-Run mode enabled", "Режим Dry-Run включён")
+        : tr("Live mode enabled — changes apply to OS", "Режим Live включён — изменения применяются к ОС")
     );
   }
 
@@ -268,7 +308,7 @@ export default function App() {
     await api.upsertWatchdogRule(rule);
     setWatchdog(await api.getWatchdogState());
     await refreshSafetyAndLogs();
-    pushToast("green", `Правило для ${rule.exe_name} сохранено`);
+    pushToast("green", tr(`Rule saved for ${rule.exe_name}`, `Правило для ${rule.exe_name} сохранено`));
   }
 
   async function handleDeleteRule(ruleId: string) {
@@ -285,7 +325,7 @@ export default function App() {
     const res = await api.applyProcessPreset(pid, exeName, preset);
     setProcesses(await api.listRunningProcesses());
     await refreshSafetyAndLogs();
-    pushToast("green", `Применено к ${exeName}`);
+    pushToast("green", tr(`Applied to ${exeName}`, `Применено к ${exeName}`));
     return res;
   }
 
@@ -327,9 +367,24 @@ export default function App() {
   async function handlePurgeMemory(mode: PurgeMode): Promise<PurgeResult> {
     const res = await api.purgeMemory(mode);
     setMemory(await api.getMemorySnapshot());
+    setBoostReport(await api.getBoostStatus());
     await refreshSafetyAndLogs();
     pushToast(res.dry_run ? "amber" : "green", res.message);
     return res;
+  }
+
+  async function handleRefreshAudit() {
+    if (!isTauriRuntime()) return;
+    const rep = await api.runSystemAudit();
+    setSystemAudit(rep);
+  }
+
+  async function handleApplyAuditFix(action: string, target?: string | null) {
+    const out = await api.applyAuditFix(action, target);
+    await refreshGpuData();
+    setTimerInfo(await api.getTimerResolution());
+    setSystemAudit(await api.runSystemAudit());
+    pushToast(out.dry_run ? "amber" : "green", out.message);
   }
 
   async function handleSaveAutoPurge(cfg: AutoPurgeConfig): Promise<AutoPurgeConfig> {
@@ -375,16 +430,43 @@ export default function App() {
     if (!report.active) {
       pushToast("amber", report.summary);
     } else if (report.dry_run) {
-      pushToast("amber", "Dry-Run: Boost только симулирован (переключите в Live)");
+      pushToast(
+        "amber",
+        tr(
+          "Dry-Run: Boost simulated only (switch to Live)",
+          "Dry-Run: Boost только симулирован (переключите в Live)"
+        )
+      );
     } else {
       pushToast("green", report.summary);
     }
   }
 
+  async function handleChangeProfile(profile: "esports" | "laptop") {
+    if (!settings || settings.boost_profile === profile) return;
+    const saved = await api.updateAppSettings({ ...settings, boost_profile: profile });
+    setSettings(saved);
+    if (gamingMode) {
+      const report = await api.setGamingMode(true);
+      setBoostReport(report);
+      setTimerInfo(await api.getTimerResolution());
+    }
+    await refreshSafetyAndLogs();
+    pushToast(
+      "green",
+      profile === "laptop"
+        ? tr("Profile «Laptop · 1.0 ms» active", "Профиль «Ноутбук · 1.0 мс» активен")
+        : tr("Profile «Desktop · 0.5 ms» active", "Профиль «ПК · 0.5 мс» активен")
+    );
+  }
+
   async function handleRevertAll(): Promise<RevertReport> {
     const rep = await api.revertAllToDefaults();
     await loadCoreData();
-    pushToast(rep.dry_run ? "amber" : "green", `Откат завершён (${rep.processed_entries})`);
+    pushToast(
+      rep.dry_run ? "amber" : "green",
+      tr(`Revert finished (${rep.processed_entries})`, `Откат завершён (${rep.processed_entries})`)
+    );
     return rep;
   }
 
@@ -402,47 +484,49 @@ export default function App() {
   const inTauri = isTauriRuntime();
 
   return (
-    <MotionConfig reducedMotion="user">
-      <div className="h-screen w-screen bg-[#090A0D] text-zinc-100 flex overflow-hidden">
-        <AnimatePresence>
-          {showSplash && <BootSplash cpuName={topology?.brand_name} />}
-        </AnimatePresence>
-        <ToastContainer
-          toasts={toasts}
-          onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
-        />
-
-        <Sidebar
-          activeTab={activeTab}
-          onSelect={setActiveTab}
-          gamingModeActive={gamingMode}
-          dryRun={safety?.dry_run ?? true}
-          onOpenGithub={() => void handleOpenGithub()}
-        />
-
-        <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          <TopBar
-            title={TAB_TITLES[activeTab]}
-            safety={safety}
-            settings={settings}
-            gamingModeActive={gamingMode}
-            onToggleDryRun={handleToggleDryRun}
-            onRequestElevation={handleRequestElevation}
-            onToggleSilentMode={handleToggleSilentMode}
-            onToggleGamingMode={handleToggleGamingMode}
+    <LanguageProvider lang={resolvedLang}>
+      <MotionConfig reducedMotion="user">
+        <div className="h-screen w-screen bg-[#090A0D] text-zinc-100 flex overflow-hidden">
+          <AnimatePresence>
+            {showSplash && <BootSplash cpuName={topology?.brand_name} />}
+          </AnimatePresence>
+          <ToastContainer
+            toasts={toasts}
+            onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
           />
 
-          <main className="flex-1 overflow-y-auto p-5">
-            {!inTauri && (
-              <div className="mb-5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200 flex items-center gap-2.5">
-                <AlertCircle className="h-4 w-4 shrink-0" />
-                <span>
-                  Предпросмотр в браузере — запустите через{" "}
-                  <code className="font-mono text-amber-100">npm run tauri dev</code> или{" "}
-                  <code className="font-mono text-amber-100">ApexCore.exe</code>.
-                </span>
-              </div>
-            )}
+          <Sidebar
+            activeTab={activeTab}
+            onSelect={setActiveTab}
+            gamingModeActive={gamingMode}
+            dryRun={safety?.dry_run ?? true}
+            onChangeLanguage={(code) => void handleChangeLanguage(code)}
+            onOpenGithub={() => void handleOpenGithub()}
+          />
+
+          <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+            <TopBar
+              title={isEn ? TAB_TITLES[activeTab].en : TAB_TITLES[activeTab].ru}
+              safety={safety}
+              settings={settings}
+              gamingModeActive={gamingMode}
+              onToggleDryRun={handleToggleDryRun}
+              onRequestElevation={handleRequestElevation}
+              onToggleSilentMode={handleToggleSilentMode}
+              onToggleGamingMode={handleToggleGamingMode}
+            />
+
+            <main className="flex-1 overflow-y-auto p-5">
+              {!inTauri && (
+                <div className="mb-5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200 flex items-center gap-2.5">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>
+                    {tr("Browser preview — launch via ", "Предпросмотр в браузере — запустите через ")}
+                    <code className="font-mono text-amber-100">npm run tauri dev</code>{" "}
+                    {tr("or", "или")} <code className="font-mono text-amber-100">ApexCore.exe</code>.
+                  </span>
+                </div>
+              )}
 
             <AnimatePresence mode="wait" initial={false}>
               <motion.div
@@ -464,11 +548,16 @@ export default function App() {
                     gamingModeActive={gamingMode}
                     dryRun={safety?.dry_run ?? false}
                     boostReport={boostReport}
+                    systemAudit={systemAudit}
                     onToggleGamingMode={handleToggleGamingMode}
                     onSwitchToLiveAndBoost={handleSwitchToLiveAndBoost}
+                    onChangeProfile={handleChangeProfile}
                     onRequestElevation={handleRequestElevation}
                     onToggleAutoBoost={handleToggleAutoBoost}
                     onToggleSilentMode={handleToggleSilentMode}
+                    onRefreshAudit={handleRefreshAudit}
+                    onApplyAuditFix={handleApplyAuditFix}
+                    onRunBenchmark={() => api.runLatencyBenchmark()}
                     onNavigate={setActiveTab}
                   />
                 )}
@@ -481,6 +570,7 @@ export default function App() {
                     processes={processes}
                     onRefreshTopology={async () => setTopology(await api.refreshCpuTopology())}
                     onRefreshProcesses={async () => setProcesses(await api.listRunningProcesses())}
+                    onScanInstalledGames={() => api.scanInstalledGames()}
                     onToggleWatchdog={handleToggleWatchdog}
                     onSaveRule={handleSaveRule}
                     onDeleteRule={handleDeleteRule}
@@ -537,5 +627,6 @@ export default function App() {
         </div>
       </div>
     </MotionConfig>
+    </LanguageProvider>
   );
 }

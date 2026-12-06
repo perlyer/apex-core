@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
 import { APEX_EASE, APEX_SPRING, AnimatedBanner, AnimatedModal } from "../components/UiMotion";
+import { useLang } from "../lib/i18n";
 import type {
   CpuTopology,
   GamingFeaturesStatus,
@@ -37,13 +38,13 @@ interface GpuInterruptsPageProps {
   onToggleHags: (enable: boolean) => Promise<RegistryActionOutcome>;
 }
 
-const CATEGORY_TABS: Array<{ id: "all" | PciDeviceCategory; label: string }> = [
-  { id: "all", label: "Все устройства" },
-  { id: "gpu", label: "Видеокарты" },
-  { id: "storage", label: "Накопители / NVMe" },
-  { id: "audio", label: "Аудио" },
-  { id: "network", label: "Сеть" },
-  { id: "usb", label: "USB xHCI" },
+const CATEGORY_TABS: Array<{ id: "all" | PciDeviceCategory; labelEn: string; labelRu: string }> = [
+  { id: "all", labelEn: "All Devices", labelRu: "Все устройства" },
+  { id: "gpu", labelEn: "GPUs", labelRu: "Видеокарты" },
+  { id: "storage", labelEn: "Storage / NVMe", labelRu: "Накопители / NVMe" },
+  { id: "audio", labelEn: "Audio", labelRu: "Аудио" },
+  { id: "network", labelEn: "Network", labelRu: "Сеть" },
+  { id: "usb", labelEn: "USB xHCI", labelRu: "USB xHCI" },
 ];
 
 function decodeMaskCores(mask: number | null): number[] {
@@ -74,6 +75,38 @@ function CategoryIcon({ cat }: { cat: PciDeviceCategory }) {
   }
 }
 
+function formatThreadCount(count: number, isEn: boolean): string {
+  if (isEn) {
+    return count === 1 ? "1 thread" : `${count} threads`;
+  }
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${count} поток`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} потока`;
+  return `${count} потоков`;
+}
+
+function formatDevicePolicy(policy: number | null, isEn: boolean): string {
+  switch (policy) {
+    case 0:
+      return "MachineDefault (0)";
+    case 1:
+      return "AllCloseProcessors (1)";
+    case 2:
+      return "OneCloseProcessor (2)";
+    case 3:
+      return "AllProcessors (3)";
+    case 4:
+      return "SpecifiedProcessors (4)";
+    case 5:
+      return "SpreadAllCores (5)";
+    case null:
+      return isEn ? "Default" : "По умолчанию";
+    default:
+      return `Windows Policy (${policy})`;
+  }
+}
+
 export function GpuInterruptsPage({
   devices,
   features,
@@ -83,6 +116,7 @@ export function GpuInterruptsPage({
   onSetAffinity,
   onToggleHags,
 }: GpuInterruptsPageProps) {
+  const { isEn, t } = useLang();
   const [filterCat, setFilterCat] = useState<"all" | PciDeviceCategory>("all");
   const [editingDevice, setEditingDevice] = useState<PciDeviceInfo | null>(null);
   const [selectedCores, setSelectedCores] = useState<number[]>([]);
@@ -162,15 +196,20 @@ export function GpuInterruptsPage({
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-zinc-400">HAGS (Планирование GPU)</span>
+            <span className="text-xs text-zinc-400">{t("HAGS (GPU Scheduling)", "HAGS (Планирование GPU)")}</span>
             <TechInfoTooltip
               spec={{
                 title: "Hardware-Accelerated GPU Scheduling",
-                mechanism:
-                  "Переносит планирование команд GPU с планировщика CPU на выделенный аппаратный контроллер видеокарты.",
+                mechanism: t(
+                  "Moves GPU command scheduling from the CPU scheduler onto the GPU's dedicated hardware scheduling processor.",
+                  "Переносит планирование команд GPU с планировщика CPU на выделенный аппаратный контроллер видеокарты."
+                ),
                 apiOrKey:
-                  "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\HwSchMode (2 = ВКЛ, 1 = ВЫКЛ)",
-                safetyNote: "Стандартная политика драйвера Windows; сохраняется в Safety Vault перед записью.",
+                  "HKLM\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\HwSchMode (2 = ON, 1 = OFF)",
+                safetyNote: t(
+                  "Standard Windows driver policy; backed up to Safety Vault before write.",
+                  "Стандартная политика драйвера Windows; сохраняется в Safety Vault перед записью."
+                ),
               }}
             />
           </div>
@@ -181,17 +220,17 @@ export function GpuInterruptsPage({
               }`}
             >
               {features?.hags_enabled === null
-                ? "Не задано"
+                ? t("Unset", "Не задано")
                 : features?.hags_enabled
-                  ? "Включён (HwSchMode=2)"
-                  : "Выключен (HwSchMode=1)"}
+                  ? t("Enabled (HwSchMode=2)", "Включён (HwSchMode=2)")
+                  : t("Disabled (HwSchMode=1)", "Выключен (HwSchMode=1)")}
             </span>
             <button
               type="button"
               onClick={handleToggleHags}
               className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-blue-500/50"
             >
-              Перекл.
+              {t("Toggle", "Перекл.")}
             </button>
           </div>
         </div>
@@ -201,12 +240,14 @@ export function GpuInterruptsPage({
             <span className="text-xs text-zinc-400">Resizable BAR (Above 4G)</span>
             <TechInfoTooltip
               spec={{
-                title: "Определение PCIe Resizable BAR",
-                mechanism:
-                  "Проверяет выделенные окна памяти PCIe BAR через Windows Configuration Manager (CfgMgr32). Окно > 256 МБ подтверждает активный ReBAR.",
+                title: t("PCIe Resizable BAR Detection", "Определение PCIe Resizable BAR"),
+                mechanism: t(
+                  "Reads allocated PCIe BAR memory ranges via Windows Configuration Manager (CfgMgr32). A range > 256 MB confirms active ReBAR.",
+                  "Проверяет выделенные окна памяти PCIe BAR через Windows Configuration Manager (CfgMgr32). Окно > 256 МБ подтверждает активный ReBAR."
+                ),
                 apiOrKey:
                   "cfgmgr32.dll!CM_Locate_DevNodeW + CM_Get_First_Log_Conf + ResType_MemLarge",
-                safetyNote: "Чтение ресурсов шины PCIe; при отключении включается в BIOS.",
+                safetyNote: t("Read-only PCIe bus scan; toggleable in motherboard BIOS.", "Чтение ресурсов шины PCIe; при отключении включается в BIOS."),
               }}
             />
           </div>
@@ -219,26 +260,28 @@ export function GpuInterruptsPage({
               <CheckCircle2 className="h-4 w-4" />
               <span>
                 {features?.resizable_bar_enabled
-                  ? `Активен (${features.resizable_bar_mb ?? 0} МБ BAR)`
-                  : "Стандарт 256 МБ / Выкл"}
+                  ? t(`Active (${features.resizable_bar_mb ?? 0} MB BAR)`, `Активен (${features.resizable_bar_mb ?? 0} МБ BAR)`)
+                  : t("Default 256 MB / Off", "Стандарт 256 МБ / Выкл")}
               </span>
             </div>
             <div className="text-[11px] text-zinc-500 truncate mt-0.5">
-              {features?.resizable_bar_gpu ?? "Основная видеокарта"}
+              {features?.resizable_bar_gpu ?? t("Primary GPU", "Основная видеокарта")}
             </div>
           </div>
         </div>
 
         <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-zinc-400">Игровой режим Windows</span>
+            <span className="text-xs text-zinc-400">{t("Windows Game Mode", "Игровой режим Windows")}</span>
             <TechInfoTooltip
               spec={{
                 title: "Windows Game Mode",
-                mechanism:
-                  "Повышает приоритет потоков активной игры и подавляет фоновые задачи Windows Update во время сессии.",
+                mechanism: t(
+                  "Prioritizes active game threads and suppresses background Windows Update tasks during gameplay.",
+                  "Повышает приоритет потоков активной игры и подавляет фоновые задачи Windows Update во время сессии."
+                ),
                 apiOrKey: "HKCU\\Software\\Microsoft\\GameBar\\AutoGameModeEnabled",
-                safetyNote: "Чтение политики GameBar текущего пользователя.",
+                safetyNote: t("Read-only GameBar policy inspection.", "Чтение политики GameBar текущего пользователя."),
               }}
             />
           </div>
@@ -248,23 +291,27 @@ export function GpuInterruptsPage({
                 features?.game_mode_enabled ? "text-emerald-400" : "text-zinc-400"
               }`}
             >
-              {features?.game_mode_enabled ? "Включён" : "Выключен"}
+              {features?.game_mode_enabled ? t("Enabled", "Включён") : t("Disabled", "Выключен")}
             </span>
-            <div className="text-[11px] text-zinc-500 mt-0.5">Приоритет активного окна ОС</div>
+            <div className="text-[11px] text-zinc-500 mt-0.5">
+              {t("OS foreground focus priority", "Приоритет активного окна ОС")}
+            </div>
           </div>
         </div>
 
         <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
           <div className="flex items-center justify-between">
-            <span className="text-xs text-zinc-400">Оптимизация в окне</span>
+            <span className="text-xs text-zinc-400">{t("Windowed Optimizations", "Оптимизация в окне")}</span>
             <TechInfoTooltip
               spec={{
-                title: "DXGI Flip Model (Оптимизация игр в окне)",
-                mechanism:
-                  "Переводит legacy BitBlt в режим DirectFlip / Independent Flip, убирая лишнюю задержку композитора DWM в окне без рамки.",
+                title: t("DXGI Flip Model (Windowed Optimizations)", "DXGI Flip Model (Оптимизация игр в окне)"),
+                mechanism: t(
+                  "Promotes legacy BitBlt games to DirectFlip / Independent Flip to remove extra DWM compositor frame latency in borderless mode.",
+                  "Переводит legacy BitBlt в режим DirectFlip / Independent Flip, убирая лишнюю задержку композитора DWM в окне без рамки."
+                ),
                 apiOrKey:
                   "HKCU\\Software\\Microsoft\\DirectX\\UserGpuPreferences\\DirectXUserGlobalSettings",
-                safetyNote: "Чтение глобальных параметров DirectX.",
+                safetyNote: t("Read-only DirectX global preference inspection.", "Чтение глобальных параметров DirectX."),
               }}
             />
           </div>
@@ -274,7 +321,9 @@ export function GpuInterruptsPage({
                 features?.windowed_optimizations_enabled ? "text-emerald-400" : "text-amber-300"
               }`}
             >
-              {features?.windowed_optimizations_enabled ? "Flip Model активен" : "Отключено"}
+              {features?.windowed_optimizations_enabled
+                ? t("Flip Model active", "Flip Model активен")
+                : t("Disabled", "Отключено")}
             </span>
             <div className="text-[11px] text-zinc-500 truncate mt-0.5">
               {features?.windowed_optimizations_note ?? ""}
@@ -291,14 +340,14 @@ export function GpuInterruptsPage({
       >
         <span className="font-mono">{banner?.message}</span>
         <button type="button" onClick={() => setBanner(null)} className="text-[11px] underline">
-          Скрыть
+          {t("Hide", "Скрыть")}
         </button>
       </AnimatedBanner>
 
       <AnimatedBanner show={Boolean(errorMsg)} tone="red" className="flex items-center justify-between">
         <span>{errorMsg}</span>
         <button type="button" onClick={() => setErrorMsg(null)} className="text-[11px] underline">
-          Скрыть
+          {t("Hide", "Скрыть")}
         </button>
       </AnimatedBanner>
 
@@ -326,7 +375,7 @@ export function GpuInterruptsPage({
                     className="absolute inset-0 rounded-lg bg-blue-500/15"
                   />
                 )}
-                <span className="relative z-10">{tab.label}</span>
+                <span className="relative z-10">{t(tab.labelEn, tab.labelRu)}</span>
               </motion.button>
             );
           })}
@@ -351,7 +400,7 @@ export function GpuInterruptsPage({
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </motion.span>
-          <span>Сканировать шину PCIe</span>
+          <span>{t("Scan PCIe Bus", "Сканировать шину PCIe")}</span>
         </motion.button>
       </div>
 
@@ -363,6 +412,8 @@ export function GpuInterruptsPage({
           const core0Warning =
             (dev.device_policy === 4 && overrideCores.includes(0)) ||
             (dev.device_policy !== 4 &&
+              dev.device_policy !== 5 &&
+              dev.device_policy !== 3 &&
               temporalCores.length > 0 &&
               temporalCores.every((c) => c === 0));
 
@@ -384,7 +435,7 @@ export function GpuInterruptsPage({
                     <span className="text-sm font-semibold text-zinc-100">{dev.name}</span>
                     {dev.is_discrete_gpu && (
                       <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-blue-500/15 text-blue-300 border border-blue-500/30">
-                        Дискретный GPU
+                        {t("Discrete GPU", "Дискретный GPU")}
                       </span>
                     )}
                     <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400">
@@ -409,15 +460,24 @@ export function GpuInterruptsPage({
                           : "border-zinc-700 bg-zinc-800 text-zinc-400"
                       }`}
                     >
-                      {dev.msi_supported ? "ВКЛ" : dev.msi_supported === false ? "ВЫКЛ" : "НЕ ЗАДАНО"}
+                      {dev.msi_supported
+                        ? t("ON", "ВКЛ")
+                        : dev.msi_supported === false
+                          ? t("OFF", "ВЫКЛ")
+                          : t("UNSET", "НЕ ЗАДАНО")}
                     </button>
                     <TechInfoTooltip
                       spec={{
                         title: "MSI Mode (Message Signaled Interrupts)",
-                        mechanism:
-                          "Переключает устройство PCIe со старых разделяемых прерываний IRQ на выделенные Message Signaled Interrupts, снижая DPC-задержку.",
+                        mechanism: t(
+                          "Switches the PCIe device from legacy shared line-based IRQs to dedicated Message Signaled Interrupts to cut DPC latency.",
+                          "Переключает устройство PCIe со старых разделяемых прерываний IRQ на выделенные Message Signaled Interrupts, снижая DPC-задержку."
+                        ),
                         apiOrKey: `HKLM\\${dev.registry_path}\\Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties\\MSISupported`,
-                        safetyNote: "Бэкап в Safety Vault до записи. Требуется перезагрузка.",
+                        safetyNote: t(
+                          "Backed up to Safety Vault before write. Reboot required.",
+                          "Бэкап в Safety Vault до записи. Требуется перезагрузка."
+                        ),
                       }}
                     />
                   </div>
@@ -433,16 +493,21 @@ export function GpuInterruptsPage({
                       <span>
                         {dev.device_policy === 4 && overrideCores.length > 0
                           ? `IRQ: CPU ${overrideCores.join(",")}`
-                          : "Настроить IRQ"}
+                          : t("Configure IRQ", "Настроить IRQ")}
                       </span>
                     </button>
                     <TechInfoTooltip
                       spec={{
-                        title: "Привязка прерываний (Interrupt Affinity)",
-                        mechanism:
-                          "Направляет DPC/ISR-прерывания устройства с CPU 0 на выбранные физические P-ядра через DevicePolicy=4 (IrqPolicySpecifiedProcessors).",
+                        title: t("Interrupt Affinity Routing", "Привязка прерываний (Interrupt Affinity)"),
+                        mechanism: t(
+                          "Steers device DPC/ISR interrupts away from CPU 0 onto chosen physical P-Cores using DevicePolicy=4 (IrqPolicySpecifiedProcessors).",
+                          "Направляет DPC/ISR-прерывания устройства с CPU 0 на выбранные физические P-ядра через DevicePolicy=4 (IrqPolicySpecifiedProcessors)."
+                        ),
                         apiOrKey: `HKLM\\${dev.registry_path}\\Device Parameters\\Interrupt Management\\Affinity Policy`,
-                        safetyNote: "Автобэкап до записи. Применяется после перезагрузки.",
+                        safetyNote: t(
+                          "Auto-backed up before write. Applies after reboot.",
+                          "Автобэкап до записи. Применяется после перезагрузки."
+                        ),
                       }}
                     />
                   </div>
@@ -453,26 +518,22 @@ export function GpuInterruptsPage({
               <div className="mt-3 pt-2.5 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
                 <div className="flex items-center gap-4 text-zinc-400">
                   <span>
-                    Политика:{" "}
+                    {t("Policy:", "Политика:")}{" "}
                     <span className="text-zinc-200">
-                      {dev.device_policy === 4
-                        ? "SpecifiedProcessors (4)"
-                        : dev.device_policy !== null
-                          ? `Windows Policy (${dev.device_policy})`
-                          : "По умолчанию"}
+                      {formatDevicePolicy(dev.device_policy, isEn)}
                     </span>
                   </span>
                   <span>
-                    Активная маска:{" "}
+                    {t("Active mask:", "Активная маска:")}{" "}
                     <span className="text-zinc-200">
                       {dev.active_target_mask !== null
-                        ? `0x${dev.active_target_mask.toString(16).toUpperCase()} (${temporalCores.length} потоков)`
-                        : "Динамическая"}
+                        ? `0x${dev.active_target_mask.toString(16).toUpperCase()} (${formatThreadCount(temporalCores.length, isEn)})`
+                        : t("Dynamic", "Динамическая")}
                     </span>
                   </span>
                   {dev.message_limit !== null && (
                     <span>
-                      Лимит MSI: <span className="text-zinc-200">{dev.message_limit}</span>
+                      {t("MSI limit:", "Лимит MSI:")} <span className="text-zinc-200">{dev.message_limit}</span>
                     </span>
                   )}
                 </div>
@@ -480,7 +541,10 @@ export function GpuInterruptsPage({
                 {core0Warning && (
                   <span className="inline-flex items-center gap-1 text-amber-300">
                     <AlertTriangle className="h-3.5 w-3.5" />
-                    Обнаружен маршрут через CPU 0 — рекомендуем перенести на свободное P-ядро
+                    {t(
+                      "Routed through CPU 0 — recommend moving to a free P-Core",
+                      "Обнаружен маршрут через CPU 0 — рекомендуем перенести на свободное P-ядро"
+                    )}
                   </span>
                 )}
               </div>
@@ -500,13 +564,16 @@ export function GpuInterruptsPage({
             <div className="flex items-start justify-between border-b border-white/[0.08] pb-3">
               <div>
                 <div className="text-[11px] uppercase tracking-wider text-blue-400 font-semibold">
-                  Настройка прерываний (IRQ Affinity)
+                  {t("Interrupt Affinity Policy (IRQ)", "Настройка прерываний (IRQ Affinity)")}
                 </div>
                 <h3 className="text-base font-semibold text-zinc-100 mt-0.5">
                   {editingDevice.name}
                 </h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Выберите логические ядра CPU для обработки аппаратных прерываний устройства.
+                  {t(
+                    "Select logical CPU cores to handle hardware interrupts for this device.",
+                    "Выберите логические ядра CPU для обработки аппаратных прерываний устройства."
+                  )}
                 </p>
               </div>
               <button
@@ -514,7 +581,7 @@ export function GpuInterruptsPage({
                 onClick={() => setEditingDevice(null)}
                 className="text-xs text-zinc-400 hover:text-zinc-100"
               >
-                Закрыть
+                {t("Close", "Закрыть")}
               </button>
             </div>
 
@@ -527,10 +594,15 @@ export function GpuInterruptsPage({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                <span>Рекомендуемое свободное P-ядро (CPU {recommendedFreePCore})</span>
+                <span>
+                  {t(
+                    `Recommended free P-Core (CPU ${recommendedFreePCore})`,
+                    `Рекомендуемое свободное P-ядро (CPU ${recommendedFreePCore})`
+                  )}
+                </span>
               </motion.button>
               <span className="text-xs font-mono text-zinc-400">
-                Маска: 0x
+                {t("Mask:", "Маска:")} 0x
                 {selectedCores
                   .reduce((acc, c) => acc | (1n << BigInt(c)), 0n)
                   .toString(16)
@@ -549,8 +621,10 @@ export function GpuInterruptsPage({
                 >
                   <AlertTriangle className="h-4 w-4 shrink-0" />
                   <span>
-                    Предупреждение: CPU 0 обрабатывает системные таймеры ОС. Перенос прерываний GPU
-                    на другое физическое P-ядро обычно снижает DPC-задержку.
+                    {t(
+                      "Warning: CPU 0 handles OS system timers. Moving GPU interrupts to another physical P-Core usually lowers DPC latency.",
+                      "Предупреждение: CPU 0 обрабатывает системные таймеры ОС. Перенос прерываний GPU на другое физическое P-ядро обычно снижает DPC-задержку."
+                    )}
                   </span>
                 </motion.div>
               )}
@@ -558,14 +632,14 @@ export function GpuInterruptsPage({
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-64 overflow-y-auto">
               {(topology?.cores ?? []).map((core) =>
-                core.threads.map((t) => {
-                  const active = selectedCores.includes(t.logical_index);
+                core.threads.map((th) => {
+                  const active = selectedCores.includes(th.logical_index);
                   return (
                     <motion.button
-                      key={t.logical_index}
+                      key={th.logical_index}
                       type="button"
                       whileTap={{ scale: 0.94 }}
-                      onClick={() => toggleCoreSelection(t.logical_index)}
+                      onClick={() => toggleCoreSelection(th.logical_index)}
                       className={`rounded-lg border px-2.5 py-2 text-left text-xs font-mono ${
                         active
                           ? "border-blue-400 bg-blue-500/20 text-blue-100 shadow-[0_0_12px_rgba(59,130,246,0.2)]"
@@ -573,11 +647,11 @@ export function GpuInterruptsPage({
                       }`}
                     >
                       <div className="flex items-center justify-between">
-                        <span>CPU {t.logical_index}</span>
+                        <span>CPU {th.logical_index}</span>
                         {core.is_golden && <span className="text-amber-400 text-[10px]">★</span>}
                       </div>
                       <div className="text-[10px] text-zinc-500 mt-0.5">
-                        Ядро #{core.core_index} · {t.is_smt ? "SMT" : "Физ"}
+                        {t(`Core #${core.core_index}`, `Ядро #${core.core_index}`)} · {th.is_smt ? "SMT" : t("Phys", "Физ")}
                       </div>
                     </motion.button>
                   );
@@ -592,7 +666,7 @@ export function GpuInterruptsPage({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-600"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                <span>Сбросить в стандарт ОС</span>
+                <span>{t("Reset OS Default", "Сбросить в стандарт ОС")}</span>
               </button>
 
               <div className="flex items-center gap-2">
@@ -601,7 +675,7 @@ export function GpuInterruptsPage({
                   onClick={() => setEditingDevice(null)}
                   className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300"
                 >
-                  Отмена
+                  {t("Cancel", "Отмена")}
                 </button>
                 <button
                   type="button"
@@ -609,7 +683,7 @@ export function GpuInterruptsPage({
                   onClick={() => handleApplyAffinity(false)}
                   className="rounded-lg bg-blue-500/25 border border-blue-500/50 px-4 py-1.5 text-xs font-semibold text-blue-100 hover:bg-blue-500/35 disabled:opacity-40"
                 >
-                  Применить политику
+                  {t("Apply Policy", "Применить политику")}
                 </button>
               </div>
             </div>

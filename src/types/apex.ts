@@ -13,6 +13,19 @@ export interface AppSettings {
   auto_boost_enabled: boolean;
   silent_mode: boolean;
   minimize_to_tray: boolean;
+  smart_game_detect: boolean;
+  smart_background_offload: boolean;
+  power_plan_boost: boolean;
+  global_hotkey_enabled: boolean;
+  boost_profile: "esports" | "laptop" | string;
+  language: "auto" | "en" | "ru" | string;
+  offload_exclusions: string[];
+}
+
+export interface SessionStats {
+  boost_started_at_unix: number | null;
+  games_boosted_count: number;
+  standby_reclaimed_mb: number;
 }
 
 export interface BoostStepResult {
@@ -32,6 +45,55 @@ export interface BoostStatusReport {
   total_count: number;
   summary: string;
   steps: BoostStepResult[];
+  boosted_games: string[];
+  offloaded_apps: string[];
+  active_profile: string;
+  session_stats: SessionStats;
+}
+
+export interface LatencyPassMetrics {
+  samples: number;
+  timer_ms: number;
+  avg_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+  max_ms: number;
+  jitter_ms: number;
+}
+
+export interface LatencyBenchmarkReport {
+  boost_was_active: boolean;
+  hardware_default_ms: number;
+  current_pass: LatencyPassMetrics;
+  boosted_pass: LatencyPassMetrics | null;
+  p99_speedup_x: number | null;
+  elapsed_ms: number;
+}
+
+export interface AuditCheckItem {
+  id: string;
+  status: "ok" | "warn" | "info" | string;
+  title_en: string;
+  title_ru: string;
+  detail_en: string;
+  detail_ru: string;
+  fix_action: string | null;
+  fix_target: string | null;
+}
+
+export interface SystemAuditReport {
+  passed: number;
+  total: number;
+  items: AuditCheckItem[];
+}
+
+export interface InstalledGameInfo {
+  name: string;
+  exe_name: string;
+  launcher: string;
+  install_dir: string;
+  auto_recognized: boolean;
+  has_watchdog_rule: boolean;
 }
 
 export interface UpdateCheckResult {
