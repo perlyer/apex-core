@@ -5,13 +5,13 @@
 # ApexCore
 
 **Безопасный user-mode игровой оптимизатор и FPS-бустер для Windows 10/11 (Zero Ring-0)**  
-Снижает input lag и микрофризы, поднимает 1% Low FPS — до **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой в компактном установщике весом всего **2.89 МБ**.
+Снижает input lag и микрофризы, поднимает 1% Low FPS — до **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой в компактном установщике весом всего **2.93 МБ**.
 
 [![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#возможности-и-архитектура)
 [![Safety](https://img.shields.io/badge/Драйверы%20ядра-Zero%20Ring--0-10B981?style=flat-square)](#безопасность-и-откат)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.89%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.93%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [Скачать](https://github.com/perlyer/apex-core/releases/latest) · [Установка](#скачать-и-установить) · [Замеры](#реальные-замеры-на-железе-до--после) · [FAQ](#частые-вопросы) · [Сайт](https://perlyer.github.io/apex-core/) · [English](README.md) · [Changelog](CHANGELOG.md)
@@ -34,9 +34,9 @@
 
 | Пакет | Размер | Примечание |
 | :--- | :--- | :--- |
-| **[`ApexCore_0.2.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `2.89 MiB` | **Рекомендуется** — компактный NSIS-установщик |
-| **[`ApexCore_0.2.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `4.50 MiB` | Стандартный пакет Windows Installer |
-| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `11.21 MiB` | Портативная версия без установки |
+| **[`ApexCore_0.2.1_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `2.93 MiB` | **Рекомендуется** — компактный NSIS-установщик |
+| **[`ApexCore_0.2.1_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `4.57 MiB` | Стандартный пакет Windows Installer |
+| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `11.45 MiB` | Портативная версия без установки |
 
 > **Предупреждение Windows SmartScreen:** Open-source сборки не подписаны коммерческим EV-сертификатом. При первом запуске нажмите **Подробнее → Выполнить в любом случае**. Для проверки целостности в каждом релизе лежат `SHA256SUMS.txt` и отдельные `.sha256` файлы.
 
@@ -127,9 +127,9 @@ npm run tauri build
 ```
 
 Готовые артефакты:
-- `src-tauri/target/release/ApexCore.exe` (`11.21 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.0_x64-setup.exe` (`2.89 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.2.0_x64_en-US.msi` (`4.50 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`11.45 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.1_x64-setup.exe` (`2.93 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.2.1_x64_en-US.msi` (`4.57 MiB`)
 
 ## Лицензия
 

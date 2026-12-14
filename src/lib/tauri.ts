@@ -3,6 +3,7 @@ import type {
   AppSettings,
   AuditLogEntry,
   AutoPurgeConfig,
+  AutostartStatus,
   BackupSnapshot,
   BoostStatusReport,
   BusPowerStatus,
@@ -46,18 +47,23 @@ export const api = {
   // Window & Settings
   showMainWindow: () => callBackend<void>("show_main_window"),
   openGithubRepo: (url?: string) => callBackend<void>("open_github_repo", { url }),
+  getAppVersion: () => callBackend<string>("get_app_version"),
   getAutostart: () => callBackend<boolean>("get_autostart"),
-  setAutostart: (enabled: boolean) => callBackend<boolean>("set_autostart", { enabled }),
+  getAutostartStatus: () => callBackend<AutostartStatus>("get_autostart_status"),
+  setAutostart: (enabled: boolean) => callBackend<AutostartStatus>("set_autostart", { enabled }),
+  getCachedUpdateStatus: () => callBackend<UpdateCheckResult | null>("get_cached_update_status"),
   checkForUpdates: () => callBackend<UpdateCheckResult>("check_for_updates"),
   downloadAndInstallUpdate: (
     downloadUrl: string,
     assetName: string,
-    expectedSha256: string | null
+    expectedSha256: string | null,
+    silentRelaunch?: boolean
   ) =>
     callBackend<UpdateInstallResult>("download_and_install_update", {
       downloadUrl,
       assetName,
       expectedSha256,
+      silentRelaunch: silentRelaunch ?? false,
     }),
   exportProfileJson: () => callBackend<string>("export_profile_json"),
   importProfileJson: (json: string) =>

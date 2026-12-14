@@ -22,6 +22,15 @@ export interface AppSettings {
   boost_profile: "esports" | "laptop" | string;
   language: "auto" | "en" | "ru" | string;
   offload_exclusions: string[];
+  auto_check_updates: boolean;
+  auto_install_updates: boolean;
+}
+
+export interface AutostartStatus {
+  enabled: boolean;
+  elevated_task: boolean;
+  method: "task_scheduler" | "registry_run" | "none" | string;
+  target_path: string | null;
 }
 
 export interface SessionStats {
@@ -110,6 +119,24 @@ export interface UpdateCheckResult {
   download_url: string | null;
   expected_sha256: string | null;
   asset_size_bytes: number | null;
+  release_notes: string | null;
+  checked_at: string;
+  install_kind: string;
+}
+
+export interface UpdateProgressEvent {
+  stage:
+    | "checking"
+    | "available"
+    | "up_to_date"
+    | "downloading"
+    | "verifying"
+    | "installing"
+    | "deferred_in_game"
+    | "error"
+    | string;
+  message: string;
+  latest_version: string | null;
 }
 
 export interface UpdateInstallResult {

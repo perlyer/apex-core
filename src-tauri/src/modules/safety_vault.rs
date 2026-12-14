@@ -3,12 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-    HWND,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_SUCCESS, HANDLE, HWND,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Registry::{
@@ -16,7 +18,10 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
     REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
@@ -707,6 +712,43 @@ fn count_snapshot_files(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
+pub fn normalize_win_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+}
+
+pub fn append_startup_log(line: &str) {
+    let dir = resolve_app_data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let log_path = dir.join("startup.log");
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > 128 * 1024 {
+            let _ = fs::write(&log_path, "[startup.log rotated]\n");
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(
+            file,
+            "{} [pid:{}] {}",
+            Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+            std::process::id(),
+            line
+        );
+    }
+}
+
+pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, timeout_ms);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
 pub fn is_elevated() -> bool {
     unsafe {
         let mut token = HANDLE::default();
@@ -731,23 +773,42 @@ pub fn is_elevated() -> bool {
 pub fn relaunch_as_admin() -> Result<(), String> {
     let exe_path =
         std::env::current_exe().map_err(|e| format!("Unable to resolve executable path: {e}"))?;
-    let exe_wide = to_wide_null(&exe_path.to_string_lossy());
+    let exe_str = normalize_win_path(&exe_path);
+    let args = format!("--elevated-relaunch --wait-pid={}", std::process::id());
+    let dir_str = exe_path.parent().map(normalize_win_path);
+
+    let exe_wide = to_wide_null(&exe_str);
+    let args_wide = to_wide_null(&args);
+    let dir_wide = dir_str.as_deref().map(to_wide_null);
+    let lp_dir = dir_wide
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+
+    append_startup_log(&format!(
+        "relaunch_as_admin: ShellExecuteW(runas) '{}' '{}'",
+        exe_str, args
+    ));
+
     unsafe {
         let res = ShellExecuteW(
             HWND::default(),
             w!("runas"),
             PCWSTR(exe_wide.as_ptr()),
-            w!("--elevated-relaunch"),
-            PCWSTR::null(),
+            PCWSTR(args_wide.as_ptr()),
+            lp_dir,
             SW_SHOWNORMAL,
         );
         if (res.0 as isize) <= 32 {
-            return Err(format!(
+            let msg = format!(
                 "UAC elevation request was cancelled or failed (ShellExecuteW code {}).",
                 res.0 as isize
-            ));
+            );
+            append_startup_log(&msg);
+            return Err(msg);
         }
     }
+    append_startup_log("relaunch_as_admin: elevated child spawned successfully");
     Ok(())
 }
 
@@ -794,13 +855,20 @@ fn acquire_named_single_instance(name: PCWSTR, max_attempts: usize) -> Option<Si
     let attempts = max_attempts.max(1);
     for attempt in 0..attempts {
         unsafe {
-            let Ok(handle) = CreateMutexW(None, false, name) else {
-                return Some(SingleInstanceGuard(HANDLE::default()));
-            };
-            if GetLastError() != ERROR_ALREADY_EXISTS {
-                return Some(SingleInstanceGuard(handle));
+            match CreateMutexW(None, false, name) {
+                Ok(handle) => {
+                    if GetLastError() != ERROR_ALREADY_EXISTS {
+                        return Some(SingleInstanceGuard(handle));
+                    }
+                    let _ = CloseHandle(handle);
+                }
+                Err(err) => {
+                    // ERROR_ACCESS_DENIED happens when an elevated instance already holds the mutex.
+                    if err.code() != ERROR_ACCESS_DENIED.to_hresult() {
+                        return Some(SingleInstanceGuard(HANDLE::default()));
+                    }
+                }
             }
-            let _ = CloseHandle(handle);
         }
         if attempt + 1 < attempts {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -810,7 +878,7 @@ fn acquire_named_single_instance(name: PCWSTR, max_attempts: usize) -> Option<Si
 }
 
 pub fn try_acquire_single_instance(wait_for_relaunch: bool) -> Option<SingleInstanceGuard> {
-    let max_attempts = if wait_for_relaunch { 40 } else { 1 };
+    let max_attempts = if wait_for_relaunch { 80 } else { 1 };
     if let Some(guard) =
         acquire_named_single_instance(w!("Local\\ApexCore_SingleInstance_v1"), max_attempts)
     {
@@ -830,77 +898,390 @@ pub fn try_acquire_single_instance(wait_for_relaunch: bool) -> Option<SingleInst
 
 const AUTOSTART_RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const AUTOSTART_VALUE_NAME: &str = "ApexCore";
+const AUTOSTART_TASK_NAME: &str = "ApexCore";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub fn get_autostart_enabled() -> bool {
-    match read_registry_value_raw(
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutostartStatus {
+    pub enabled: bool,
+    pub elevated_task: bool,
+    pub method: String,
+    pub target_path: Option<String>,
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn current_windows_user_id() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "Interactive".to_string());
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    if domain.trim().is_empty() {
+        user
+    } else {
+        format!("{}\\{}", domain.trim(), user.trim())
+    }
+}
+
+pub fn build_autostart_task_xml(exe_path: &str, working_dir: &str, user_id: &str) -> String {
+    let exe_esc = xml_escape(exe_path);
+    let dir_esc = xml_escape(working_dir);
+    let user_esc = xml_escape(user_id);
+    format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n",
+            "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n",
+            "  <RegistrationInfo>\r\n",
+            "    <Author>ApexCore</Author>\r\n",
+            "    <Description>Start ApexCore minimized with Administrator privileges at user logon.</Description>\r\n",
+            "  </RegistrationInfo>\r\n",
+            "  <Triggers>\r\n",
+            "    <LogonTrigger>\r\n",
+            "      <Enabled>true</Enabled>\r\n",
+            "      <UserId>{user}</UserId>\r\n",
+            "      <Delay>PT3S</Delay>\r\n",
+            "    </LogonTrigger>\r\n",
+            "  </Triggers>\r\n",
+            "  <Principals>\r\n",
+            "    <Principal id=\"Author\">\r\n",
+            "      <UserId>{user}</UserId>\r\n",
+            "      <LogonType>InteractiveToken</LogonType>\r\n",
+            "      <RunLevel>HighestAvailable</RunLevel>\r\n",
+            "    </Principal>\r\n",
+            "  </Principals>\r\n",
+            "  <Settings>\r\n",
+            "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n",
+            "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n",
+            "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n",
+            "    <AllowHardTerminate>false</AllowHardTerminate>\r\n",
+            "    <StartWhenAvailable>true</StartWhenAvailable>\r\n",
+            "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n",
+            "    <IdleSettings>\r\n",
+            "      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n",
+            "      <RestartOnIdle>false</RestartOnIdle>\r\n",
+            "    </IdleSettings>\r\n",
+            "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n",
+            "    <Enabled>true</Enabled>\r\n",
+            "    <Hidden>false</Hidden>\r\n",
+            "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n",
+            "    <WakeToRun>false</WakeToRun>\r\n",
+            "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n",
+            "    <Priority>7</Priority>\r\n",
+            "  </Settings>\r\n",
+            "  <Actions Context=\"Author\">\r\n",
+            "    <Exec>\r\n",
+            "      <Command>{exe}</Command>\r\n",
+            "      <Arguments>--minimized</Arguments>\r\n",
+            "      <WorkingDirectory>{dir}</WorkingDirectory>\r\n",
+            "    </Exec>\r\n",
+            "  </Actions>\r\n",
+            "</Task>\r\n"
+        ),
+        user = user_esc,
+        exe = exe_esc,
+        dir = dir_esc
+    )
+}
+
+fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml_unescape(xml[start..end].trim()))
+}
+
+pub fn parse_task_xml_info(xml: &str) -> (bool, Option<String>) {
+    let elevated = extract_xml_tag_value(xml, "RunLevel")
+        .map(|v| v.eq_ignore_ascii_case("HighestAvailable"))
+        .unwrap_or(false);
+    let command = extract_xml_tag_value(xml, "Command").filter(|s| !s.is_empty());
+    (elevated, command)
+}
+
+fn query_scheduled_task_info() -> Option<(bool, Option<String>)> {
+    let out = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    Some(parse_task_xml_info(&xml))
+}
+
+pub fn get_autostart_status() -> AutostartStatus {
+    if let Some((elevated, target)) = query_scheduled_task_info() {
+        return AutostartStatus {
+            enabled: true,
+            elevated_task: elevated,
+            method: "task_scheduler".to_string(),
+            target_path: target,
+        };
+    }
+
+    if let Ok(Some(RegistryValueData::String(val))) = read_registry_value_raw(
         RegistryHive::Hkcu,
         AUTOSTART_RUN_SUBKEY,
         AUTOSTART_VALUE_NAME,
     ) {
-        Ok(Some(RegistryValueData::String(val))) => val.to_lowercase().contains("apexcore"),
-        _ => false,
+        if val.to_ascii_lowercase().contains("apexcore") {
+            return AutostartStatus {
+                enabled: true,
+                elevated_task: false,
+                method: "registry_run".to_string(),
+                target_path: Some(val),
+            };
+        }
+    }
+
+    AutostartStatus {
+        enabled: false,
+        elevated_task: false,
+        method: "none".to_string(),
+        target_path: None,
     }
 }
 
+pub fn get_autostart_enabled() -> bool {
+    get_autostart_status().enabled
+}
+
+fn write_utf16_le_bom(path: &Path, content: &str) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(2 + content.len() * 2);
+    bytes.push(0xFF);
+    bytes.push(0xFE);
+    for unit in content.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(path, bytes).map_err(|e| format!("Failed to write task XML: {e}"))
+}
+
+fn run_schtasks_create(xml_path: &Path, is_admin: bool) -> Result<(), String> {
+    let xml_str = normalize_win_path(xml_path);
+    let out = if is_admin {
+        Command::new("schtasks.exe")
+            .args([
+                "/Create",
+                "/TN",
+                AUTOSTART_TASK_NAME,
+                "/XML",
+                &xml_str,
+                "/F",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to run schtasks.exe: {e}"))?
+    } else {
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "$p = Start-Process -FilePath 'schtasks.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('/Create','/TN','ApexCore','/XML',$env:APEX_TASK_XML,'/F'); exit $p.ExitCode",
+            ])
+            .env("APEX_TASK_XML", &xml_str)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to request UAC for Task Scheduler: {e}"))?
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Administrator permission (UAC) is required to enable elevated Windows Autostart."
+                .to_string()
+        } else {
+            format!("Failed to create autostart scheduled task: {stderr}")
+        });
+    }
+    Ok(())
+}
+
+fn run_schtasks_delete(is_admin: bool) -> Result<(), String> {
+    let out = if is_admin {
+        Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to run schtasks.exe: {e}"))?
+    } else {
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "$p = Start-Process -FilePath 'schtasks.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('/Delete','/TN','ApexCore','/F'); exit $p.ExitCode",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to request UAC to remove Task Scheduler entry: {e}"))?
+    };
+
+    if !out.status.success() && query_scheduled_task_info().is_some() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Administrator permission (UAC) is required to remove the elevated autostart task."
+                .to_string()
+        } else {
+            format!("Failed to delete autostart scheduled task: {stderr}")
+        });
+    }
+    Ok(())
+}
+
 impl SafetyVault {
-    pub fn set_autostart_enabled(&self, enabled: bool) -> Result<bool, String> {
+    pub fn set_autostart_enabled(&self, enabled: bool) -> Result<AutostartStatus, String> {
         let dry_run = self.is_dry_run();
         if enabled {
             let exe_path = std::env::current_exe()
                 .map_err(|e| format!("Unable to resolve executable path: {e}"))?;
-            let cmd = format!("\"{}\" --minimized", exe_path.to_string_lossy());
+            let exe_str = normalize_win_path(&exe_path);
+            let dir_str = exe_path
+                .parent()
+                .map(normalize_win_path)
+                .unwrap_or_else(|| ".".to_string());
+            let cmd = format!("\"{}\" --minimized", exe_str);
             if dry_run {
                 self.record_log(
                     "settings",
                     "Enable Windows Autostart (Dry-Run)",
-                    "HKCU\\...\\Run\\ApexCore",
+                    "Task Scheduler \\ApexCore (HighestAvailable)",
                     true,
                     true,
                     cmd,
                 );
-                return Ok(true);
+                return Ok(AutostartStatus {
+                    enabled: true,
+                    elevated_task: true,
+                    method: "task_scheduler".to_string(),
+                    target_path: Some(exe_str),
+                });
             }
-            write_registry_value_raw(
+
+            let xml_content =
+                build_autostart_task_xml(&exe_str, &dir_str, &current_windows_user_id());
+            let xml_path = std::env::temp_dir().join("ApexCore_autostart_task.xml");
+            write_utf16_le_bom(&xml_path, &xml_content)?;
+            let create_res = run_schtasks_create(&xml_path, self.is_admin());
+            let _ = fs::remove_file(&xml_path);
+            if let Err(err) = create_res {
+                self.record_log(
+                    "settings",
+                    "Enable Windows Autostart",
+                    "Task Scheduler \\ApexCore (HighestAvailable)",
+                    false,
+                    false,
+                    err.clone(),
+                );
+                return Err(err);
+            }
+
+            // Remove any legacy non-elevated HKCU Run entry to avoid duplicate launches.
+            let _ = delete_registry_value_raw(
                 RegistryHive::Hkcu,
                 AUTOSTART_RUN_SUBKEY,
                 AUTOSTART_VALUE_NAME,
-                &RegistryValueData::String(cmd.clone()),
-            )?;
+            );
+
+            let status = get_autostart_status();
+            if !status.enabled {
+                let err =
+                    "Administrator permission (UAC) is required to enable elevated Windows Autostart."
+                        .to_string();
+                self.record_log(
+                    "settings",
+                    "Enable Windows Autostart",
+                    "Task Scheduler \\ApexCore (HighestAvailable)",
+                    false,
+                    false,
+                    err.clone(),
+                );
+                return Err(err);
+            }
+
             self.record_log(
                 "settings",
-                "Enable Windows Autostart",
-                "HKCU\\...\\Run\\ApexCore",
+                "Enable Elevated Windows Autostart",
+                "Task Scheduler \\ApexCore (HighestAvailable)",
                 false,
                 true,
                 cmd,
             );
-            Ok(true)
+            Ok(status)
         } else {
             if dry_run {
                 self.record_log(
                     "settings",
                     "Disable Windows Autostart (Dry-Run)",
-                    "HKCU\\...\\Run\\ApexCore",
+                    "Task Scheduler \\ApexCore & HKCU\\...\\Run\\ApexCore",
                     true,
                     true,
-                    "Would remove HKCU Run entry".to_string(),
+                    "Would remove scheduled task and HKCU Run entry".to_string(),
                 );
-                return Ok(false);
+                return Ok(AutostartStatus {
+                    enabled: false,
+                    elevated_task: false,
+                    method: "none".to_string(),
+                    target_path: None,
+                });
             }
-            delete_registry_value_raw(
+
+            let _ = delete_registry_value_raw(
                 RegistryHive::Hkcu,
                 AUTOSTART_RUN_SUBKEY,
                 AUTOSTART_VALUE_NAME,
-            )?;
+            );
+
+            if query_scheduled_task_info().is_some() {
+                if let Err(err) = run_schtasks_delete(self.is_admin()) {
+                    self.record_log(
+                        "settings",
+                        "Disable Windows Autostart",
+                        "Task Scheduler \\ApexCore",
+                        false,
+                        false,
+                        err.clone(),
+                    );
+                    return Err(err);
+                }
+            }
+
+            let status = get_autostart_status();
             self.record_log(
                 "settings",
                 "Disable Windows Autostart",
-                "HKCU\\...\\Run\\ApexCore",
+                "Task Scheduler \\ApexCore & HKCU\\...\\Run\\ApexCore",
                 false,
                 true,
                 "Removed ApexCore from Windows startup".to_string(),
             );
-            Ok(false)
+            Ok(status)
         }
     }
 }
@@ -1216,5 +1597,32 @@ mod tests {
         drop(first);
         let second = acquire_named_single_instance(PCWSTR(wide.as_ptr()), 1);
         assert!(second.is_some());
+    }
+
+    #[test]
+    fn normalize_win_path_strips_verbatim_prefix() {
+        assert_eq!(
+            normalize_win_path(Path::new(r"\\?\C:\Program Files\ApexCore\ApexCore.exe")),
+            r"C:\Program Files\ApexCore\ApexCore.exe"
+        );
+        assert_eq!(
+            normalize_win_path(Path::new(r"G:\ApexCore\ApexCore.exe")),
+            r"G:\ApexCore\ApexCore.exe"
+        );
+    }
+
+    #[test]
+    fn autostart_task_xml_escapes_and_sets_highest_run_level() {
+        let xml = build_autostart_task_xml(
+            r"G:\Apps & Tools\ApexCore.exe",
+            r"G:\Apps & Tools",
+            r"PC\Admin",
+        );
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<Arguments>--minimized</Arguments>"));
+        assert!(xml.contains("<Command>G:\\Apps &amp; Tools\\ApexCore.exe</Command>"));
+        let (elevated, cmd) = parse_task_xml_info(&xml);
+        assert!(elevated);
+        assert_eq!(cmd.as_deref(), Some(r"G:\Apps & Tools\ApexCore.exe"));
     }
 }

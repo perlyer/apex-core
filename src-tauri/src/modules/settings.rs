@@ -1,20 +1,18 @@
 use crate::modules::cpu_manager::WatchdogRule;
 use crate::modules::memory_timer::AutoPurgeConfig;
-use crate::modules::safety_vault::{to_wide_null, SafetyVault};
+use crate::modules::safety_vault::{normalize_win_path, SafetyVault};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-pub const GITHUB_REPO_URL: &str = "https://github.com/perlyer/ApexCore";
-pub const GITHUB_RELEASES_URL: &str = "https://github.com/perlyer/ApexCore/releases";
-pub const GITHUB_DOWNLOAD_PREFIX: &str = "https://github.com/perlyer/ApexCore/releases/download/";
+pub const GITHUB_REPO_URL: &str = "https://github.com/perlyer/apex-core";
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/perlyer/apex-core/releases";
+pub const GITHUB_DOWNLOAD_PREFIX: &str = "https://github.com/perlyer/apex-core/releases/download/";
+const GITHUB_DOWNLOAD_PREFIX_LEGACY: &str =
+    "https://github.com/perlyer/ApexCore/releases/download/";
 pub const PROFILE_SCHEMA_VERSION: u32 = 1;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_PROFILE_JSON_BYTES: usize = 2_000_000;
@@ -60,6 +58,10 @@ pub struct AppSettings {
     pub language: String,
     #[serde(default)]
     pub offload_exclusions: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_install_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -77,6 +79,8 @@ impl Default for AppSettings {
             boost_profile: default_profile(),
             language: default_language(),
             offload_exclusions: Vec::new(),
+            auto_check_updates: true,
+            auto_install_updates: true,
         }
     }
 }
@@ -174,6 +178,43 @@ pub fn resolve_is_english(setting: &str, cli_override: Option<&str>) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallKind {
+    Nsis { install_dir: PathBuf },
+    Portable { exe_path: PathBuf },
+}
+
+impl InstallKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Nsis { .. } => "nsis",
+            Self::Portable { .. } => "portable",
+        }
+    }
+}
+
+pub fn detect_install_kind_from_exe(exe_path: &Path) -> InstallKind {
+    if let Some(parent) = exe_path.parent() {
+        if parent.join("uninstall.exe").exists() {
+            return InstallKind::Nsis {
+                install_dir: PathBuf::from(normalize_win_path(parent)),
+            };
+        }
+    }
+    InstallKind::Portable {
+        exe_path: PathBuf::from(normalize_win_path(exe_path)),
+    }
+}
+
+pub fn detect_install_kind() -> InstallKind {
+    match std::env::current_exe() {
+        Ok(exe) => detect_install_kind_from_exe(&exe),
+        Err(_) => InstallKind::Portable {
+            exe_path: PathBuf::from("ApexCore.exe"),
+        },
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
     pub current_version: String,
@@ -185,6 +226,16 @@ pub struct UpdateCheckResult {
     pub download_url: Option<String>,
     pub expected_sha256: Option<String>,
     pub asset_size_bytes: Option<u64>,
+    pub release_notes: Option<String>,
+    pub checked_at: String,
+    pub install_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProgressEvent {
+    pub stage: String,
+    pub message: String,
+    pub latest_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,14 +460,16 @@ pub fn parse_sha256_from_digest_or_sums(
 }
 
 pub fn validate_update_download_url(url: &str) -> Result<(), String> {
+    let valid_prefix =
+        url.starts_with(GITHUB_DOWNLOAD_PREFIX) || url.starts_with(GITHUB_DOWNLOAD_PREFIX_LEGACY);
     if url.len() > 512
         || url
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"')
-        || !url.starts_with(GITHUB_DOWNLOAD_PREFIX)
+        || !valid_prefix
     {
         return Err(
-            "Update download URL must originate from https://github.com/perlyer/ApexCore/releases/download/"
+            "Update download URL must originate from https://github.com/perlyer/apex-core/releases/download/"
                 .to_string(),
         );
     }
@@ -444,6 +497,11 @@ pub fn sanitize_asset_filename(name: &str) -> Result<String, String> {
 }
 
 pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckResult {
+    let install_kind = detect_install_kind();
+    let kind_str = install_kind.as_str().to_string();
+    let prefer_portable = matches!(install_kind, InstallKind::Portable { .. });
+    let checked_at = chrono::Local::now().format("%H:%M:%S").to_string();
+
     let empty_err = |msg: String| UpdateCheckResult {
         current_version: current_version.to_string(),
         latest_version: None,
@@ -454,19 +512,26 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
         download_url: None,
         expected_sha256: None,
         asset_size_bytes: None,
+        release_notes: None,
+        checked_at: checked_at.clone(),
+        install_kind: kind_str.clone(),
     };
 
+    let prefer_flag = if prefer_portable { "$true" } else { "$false" };
     let script = format!(
         concat!(
             "$ProgressPreference='SilentlyContinue'; ",
+            "$preferPortable={}; ",
             "try {{ ",
             "$hdr = @{{ 'User-Agent' = 'ApexCore/{}'; 'Accept' = 'application/vnd.github+json' }}; ",
-            "$r = Invoke-RestMethod -Uri 'https://api.github.com/repos/perlyer/ApexCore/releases/latest' -Headers $hdr -TimeoutSec 6; ",
+            "$r = Invoke-RestMethod -Uri 'https://api.github.com/repos/perlyer/apex-core/releases/latest' -Headers $hdr -TimeoutSec 6; ",
             "$assets = @($r.assets); ",
-            "$asset = $assets | Where-Object {{ $_.name -like '*x64-setup.exe' }} | Select-Object -First 1; ",
-            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -like '*setup.exe' }} | Select-Object -First 1 }}; ",
-            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -like '*.exe' }} | Select-Object -First 1 }}; ",
-            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -like '*.msi' }} | Select-Object -First 1 }}; ",
+            "$asset = $null; ",
+            "if ($preferPortable) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*portable*.exe' }} | Select-Object -First 1 }}; ",
+            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*x64-setup.exe' }} | Select-Object -First 1 }}; ",
+            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*setup.exe' }} | Select-Object -First 1 }}; ",
+            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*.exe' }} | Select-Object -First 1 }}; ",
+            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*.msi' }} | Select-Object -First 1 }}; ",
             "$digest = if ($asset -and $asset.digest) {{ [string]$asset.digest }} else {{ $null }}; ",
             "$sums = $null; ",
             "if ($asset -and -not $digest) {{ ",
@@ -475,10 +540,13 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
             "    try {{ $resp = Invoke-WebRequest -UseBasicParsing -Uri $sa.browser_download_url -Headers $hdr -TimeoutSec 6; $sums = [string]$resp.Content }} catch {{}} ",
             "  }} ",
             "}}; ",
+            "$notes = $null; ",
+            "if ($r.body) {{ $b = [string]$r.body; $notes = if ($b.Length -gt 1200) {{ $b.Substring(0, 1200) }} else {{ $b }} }}; ",
             "[PSCustomObject]@{{ ",
             "  ok=$true; ",
             "  tag=$r.tag_name; ",
             "  url=$r.html_url; ",
+            "  body=$notes; ",
             "  asset_name=$(if ($asset) {{ [string]$asset.name }} else {{ $null }}); ",
             "  download_url=$(if ($asset) {{ [string]$asset.browser_download_url }} else {{ $null }}); ",
             "  asset_size=$(if ($asset) {{ [uint64]$asset.size }} else {{ $null }}); ",
@@ -490,7 +558,7 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
             "[PSCustomObject]@{{ ok=$false; code=$code }} | ConvertTo-Json -Compress ",
             "}}"
         ),
-        current_version
+        prefer_flag, current_version
     );
 
     let output = Command::new("powershell.exe")
@@ -549,6 +617,11 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
         let asset_size_bytes = parsed.get("asset_size").and_then(|v| v.as_u64());
         let asset_digest = parsed.get("asset_digest").and_then(|v| v.as_str());
         let sums_text = parsed.get("sums_text").and_then(|v| v.as_str());
+        let release_notes = parsed
+            .get("body")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
         let expected_sha256 = asset_name
             .as_deref()
             .and_then(|name| parse_sha256_from_digest_or_sums(asset_digest, sums_text, name));
@@ -575,6 +648,9 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
             download_url,
             expected_sha256,
             asset_size_bytes,
+            release_notes,
+            checked_at,
+            install_kind: kind_str,
         };
     }
 
@@ -594,13 +670,143 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
     empty_err(msg)
 }
 
-pub fn download_and_install_update(
+fn ps_sq_escape(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+pub fn build_apply_update_script(
+    install_kind: &InstallKind,
+    downloaded_path: &Path,
+    parent_pid: u32,
+    relaunch_minimized: bool,
+) -> String {
+    let dl_str = ps_sq_escape(&normalize_win_path(downloaded_path));
+    let mut arg_items = vec![format!("'--wait-pid={}'", parent_pid)];
+    if relaunch_minimized {
+        arg_items.push("'--minimized'".to_string());
+    }
+    let relaunch_args = format!("@({})", arg_items.join(", "));
+    let dl_name_lower = downloaded_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let body = match install_kind {
+        InstallKind::Nsis { install_dir } => {
+            let dir_str = ps_sq_escape(&normalize_win_path(install_dir));
+            let exe_target = ps_sq_escape(&normalize_win_path(&install_dir.join("ApexCore.exe")));
+            if dl_name_lower.ends_with(".msi") {
+                format!(
+                    concat!(
+                        "  $msiArgs = '/i \"' + $downloaded + '\" /passive /norestart'\n",
+                        "  $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru\n",
+                        "  if ($proc.ExitCode -ne 0) {{ throw \"MSI installer exited with code $($proc.ExitCode)\" }}\n",
+                        "  $relaunchExe = '{exe}'\n",
+                        "  $relaunchDir = '{dir}'\n"
+                    ),
+                    exe = exe_target,
+                    dir = dir_str,
+                )
+            } else {
+                format!(
+                    concat!(
+                        "  $installDir = '{dir}'\n",
+                        "  $proc = Start-Process -FilePath $downloaded -ArgumentList ('/S /D=' + $installDir) -Wait -PassThru\n",
+                        "  if ($proc.ExitCode -ne 0) {{ throw \"NSIS installer exited with code $($proc.ExitCode)\" }}\n",
+                        "  $relaunchExe = '{exe}'\n",
+                        "  $relaunchDir = $installDir\n"
+                    ),
+                    dir = dir_str,
+                    exe = exe_target,
+                )
+            }
+        }
+        InstallKind::Portable { exe_path } => {
+            let target_str = ps_sq_escape(&normalize_win_path(exe_path));
+            let work_dir = exe_path
+                .parent()
+                .map(normalize_win_path)
+                .unwrap_or_else(|| ".".to_string());
+            let dir_str = ps_sq_escape(&work_dir);
+            if dl_name_lower.contains("setup") || dl_name_lower.ends_with(".msi") {
+                format!(
+                    concat!(
+                        "  $proc = Start-Process -FilePath $downloaded -Wait -PassThru\n",
+                        "  if ($proc.ExitCode -ne 0) {{ throw \"Installer exited with code $($proc.ExitCode)\" }}\n",
+                        "  $relaunchExe = $null\n",
+                        "  $relaunchDir = '{dir}'\n"
+                    ),
+                    dir = dir_str,
+                )
+            } else {
+                format!(
+                    concat!(
+                        "  $targetExe = '{target}'\n",
+                        "  $backupExe = $targetExe + '.bak'\n",
+                        "  try {{\n",
+                        "    Copy-Item -LiteralPath $targetExe -Destination $backupExe -Force -ErrorAction SilentlyContinue\n",
+                        "    Move-Item -LiteralPath $downloaded -Destination $targetExe -Force\n",
+                        "    Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue\n",
+                        "  }} catch {{\n",
+                        "    if (Test-Path -LiteralPath $backupExe) {{\n",
+                        "      Move-Item -LiteralPath $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue\n",
+                        "    }}\n",
+                        "    throw\n",
+                        "  }}\n",
+                        "  $relaunchExe = $targetExe\n",
+                        "  $relaunchDir = '{dir}'\n"
+                    ),
+                    target = target_str,
+                    dir = dir_str,
+                )
+            }
+        }
+    };
+
+    format!(
+        concat!(
+            "$ErrorActionPreference = 'Stop'\n",
+            "$parentPid = {pid}\n",
+            "$downloaded = '{dl}'\n",
+            "for ($i = 0; $i -lt 120; $i++) {{\n",
+            "  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}\n",
+            "  Start-Sleep -Milliseconds 250\n",
+            "}}\n",
+            "Start-Sleep -Milliseconds 500\n",
+            "try {{\n",
+            "{body}",
+            "  if ($relaunchExe -and (Test-Path -LiteralPath $relaunchExe)) {{\n",
+            "    Start-Process -FilePath $relaunchExe -WorkingDirectory $relaunchDir -ArgumentList {args}\n",
+            "  }}\n",
+            "}} finally {{\n",
+            "  Remove-Item -LiteralPath $downloaded -Force -ErrorAction SilentlyContinue\n",
+            "  if ($MyInvocation.MyCommand.Path) {{\n",
+            "    Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\n",
+            "  }}\n",
+            "}}\n"
+        ),
+        pid = parent_pid,
+        dl = dl_str,
+        body = body,
+        args = relaunch_args,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn download_and_install_update<F>(
     download_url: &str,
     asset_name: &str,
     expected_sha256: Option<&str>,
+    require_sha256: bool,
+    relaunch_minimized: bool,
     safety: &SafetyVault,
     is_en: bool,
-) -> Result<UpdateInstallResult, String> {
+    on_stage: F,
+) -> Result<UpdateInstallResult, String>
+where
+    F: Fn(&str, &str),
+{
     validate_update_download_url(download_url)?;
     let safe_name = sanitize_asset_filename(asset_name)?;
     let normalized_expected = match expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
@@ -613,14 +819,23 @@ pub fn download_and_install_update(
         None => None,
     };
 
+    if require_sha256 && normalized_expected.is_none() {
+        return Err(if is_en {
+            "Auto-update skipped: release asset has no SHA-256 checksum."
+        } else {
+            "Автообновление пропущено: у релиза отсутствует SHA-256 хеш."
+        }
+        .to_string());
+    }
+
     let update_dir = std::env::temp_dir().join("ApexCore-Update");
     let dest_path = update_dir.join(&safe_name);
-    let dest_str = dest_path.to_string_lossy().to_string();
+    let dest_str = normalize_win_path(&dest_path);
 
     if safety.is_dry_run() {
         let msg = if is_en {
             format!(
-                "[SIMULATED] Would download {} to {}, verify SHA-256 ({}), and launch installer.",
+                "[SIMULATED] Would download {} to {}, verify SHA-256 ({}), apply update and restart.",
                 safe_name,
                 dest_str,
                 normalized_expected
@@ -630,7 +845,7 @@ pub fn download_and_install_update(
             )
         } else {
             format!(
-                "[СИМУЛЯЦИЯ] Загрузка {} в {}, проверка SHA-256 ({}) и запуск установщика.",
+                "[СИМУЛЯЦИЯ] Загрузка {} в {}, проверка SHA-256 ({}), обновление и перезапуск.",
                 safe_name,
                 dest_str,
                 normalized_expected
@@ -656,6 +871,15 @@ pub fn download_and_install_update(
             message: msg,
         });
     }
+
+    on_stage(
+        "downloading",
+        if is_en {
+            "Downloading update package..."
+        } else {
+            "Скачивание пакета обновления..."
+        },
+    );
 
     fs::create_dir_all(&update_dir)
         .map_err(|e| format!("Failed to create temp update folder: {e}"))?;
@@ -693,6 +917,15 @@ pub fn download_and_install_update(
         );
         return Err(err);
     }
+
+    on_stage(
+        "verifying",
+        if is_en {
+            "Verifying SHA-256 signature..."
+        } else {
+            "Проверка контрольной суммы SHA-256..."
+        },
+    );
 
     let bytes = fs::read(&dest_path).map_err(|e| format!("Failed to read installer file: {e}"))?;
     if bytes.len() < MIN_INSTALLER_SIZE_BYTES {
@@ -743,49 +976,77 @@ pub fn download_and_install_update(
         false
     };
 
-    let wide_path = to_wide_null(&dest_str);
-    unsafe {
-        let res = ShellExecuteW(
-            HWND::default(),
-            w!("open"),
-            PCWSTR(wide_path.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-        if (res.0 as isize) <= 32 {
-            let err = format!(
-                "Downloaded & verified installer, but ShellExecuteW failed (code {}). Path: {}",
-                res.0 as isize, dest_str
-            );
+    on_stage(
+        "installing",
+        if is_en {
+            "Installing update and restarting ApexCore..."
+        } else {
+            "Установка обновления и перезапуск ApexCore..."
+        },
+    );
+
+    let install_kind = detect_install_kind();
+    let script_content = build_apply_update_script(
+        &install_kind,
+        &dest_path,
+        std::process::id(),
+        relaunch_minimized,
+    );
+    let script_path = update_dir.join("apply-update.ps1");
+    let script_str = normalize_win_path(&script_path);
+    let mut script_bytes = vec![0xEF, 0xBB, 0xBF];
+    script_bytes.extend_from_slice(script_content.as_bytes());
+    fs::write(&script_path, script_bytes)
+        .map_err(|e| format!("Failed to write update helper script: {e}"))?;
+
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &script_str,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| {
+            let err = format!("Failed to launch background updater: {e}");
             safety.record_log(
                 "updater",
-                "Launch Installer",
-                &dest_str,
+                "Launch Background Updater",
+                &script_str,
                 false,
                 false,
                 err.clone(),
             );
-            return Err(err);
-        }
-    }
+            err
+        })?;
 
     let msg = if verified_sha256 {
         if is_en {
             format!(
-                "SHA-256 verified ({}...) — installer launched.",
+                "SHA-256 verified ({}...) — applying update & restarting...",
                 &computed[..16]
             )
         } else {
             format!(
-                "SHA-256 подтверждён ({}...) — установщик запущен.",
+                "SHA-256 подтверждён ({}...) — обновление и перезапуск...",
                 &computed[..16]
             )
         }
     } else if is_en {
-        format!("Downloaded ({}...) — installer launched.", &computed[..16])
+        format!(
+            "Downloaded ({}...) — applying update & restarting...",
+            &computed[..16]
+        )
     } else {
-        format!("Загружен ({}...) — установщик запущен.", &computed[..16])
+        format!(
+            "Загружен ({}...) — обновление и перезапуск...",
+            &computed[..16]
+        )
     };
 
     safety.record_log(
@@ -906,12 +1167,16 @@ mod tests {
     #[test]
     fn update_url_and_filename_validation_blocks_unsafe_inputs() {
         assert!(validate_update_download_url(
+            "https://github.com/perlyer/apex-core/releases/download/v0.2.1/ApexCore_0.2.1_x64-setup.exe"
+        )
+        .is_ok());
+        assert!(validate_update_download_url(
             "https://github.com/perlyer/ApexCore/releases/download/v0.2.1/ApexCore_0.2.1_x64-setup.exe"
         )
         .is_ok());
         assert!(validate_update_download_url("https://evil.example.com/setup.exe").is_err());
         assert!(validate_update_download_url(
-            "https://github.com/perlyer/ApexCore/releases/download/v0.2.1/a.exe; calc"
+            "https://github.com/perlyer/apex-core/releases/download/v0.2.1/a.exe; calc"
         )
         .is_err());
 
@@ -975,5 +1240,68 @@ mod tests {
         assert!(parse_hotkey_combo("F9").is_none());
         assert!(parse_hotkey_combo("Ctrl+").is_none());
         assert!(parse_hotkey_combo("").is_none());
+    }
+
+    #[test]
+    fn app_settings_defaults_enable_auto_updates() {
+        let defaults = AppSettings::default();
+        assert!(defaults.auto_check_updates);
+        assert!(defaults.auto_install_updates);
+
+        // Old settings.json without update fields must safely default both to true.
+        let legacy_json = r#"{"auto_boost_enabled":true}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.auto_check_updates);
+        assert!(parsed.auto_install_updates);
+    }
+
+    #[test]
+    fn detect_install_kind_distinguishes_nsis_and_portable() {
+        let dir = std::env::temp_dir().join(format!(
+            "apex_install_kind_{}",
+            chrono::Local::now().format("%Y%m%d%H%M%S%f")
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("ApexCore.exe");
+        fs::write(&exe, b"exe").unwrap();
+
+        assert!(matches!(
+            detect_install_kind_from_exe(&exe),
+            InstallKind::Portable { .. }
+        ));
+
+        fs::write(dir.join("uninstall.exe"), b"uninst").unwrap();
+        assert!(matches!(
+            detect_install_kind_from_exe(&exe),
+            InstallKind::Nsis { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_apply_update_script_handles_nsis_and_portable() {
+        let nsis_script = build_apply_update_script(
+            &InstallKind::Nsis {
+                install_dir: PathBuf::from(r"G:\My Apps\ApexCore"),
+            },
+            Path::new(r"C:\Temp\ApexCore_0.3.0_x64-setup.exe"),
+            4242,
+            true,
+        );
+        assert!(nsis_script.contains("'/S /D=' + $installDir"));
+        assert!(nsis_script.contains("'--wait-pid=4242', '--minimized'"));
+
+        let portable_script = build_apply_update_script(
+            &InstallKind::Portable {
+                exe_path: PathBuf::from(r"D:\Portable\ApexCore.exe"),
+            },
+            Path::new(r"C:\Temp\ApexCore-portable-x64.exe"),
+            1337,
+            false,
+        );
+        assert!(portable_script
+            .contains("Move-Item -LiteralPath $downloaded -Destination $targetExe -Force"));
+        assert!(portable_script.contains("@('--wait-pid=1337')"));
     }
 }

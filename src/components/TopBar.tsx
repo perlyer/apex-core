@@ -1,14 +1,31 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { BellOff, Lock, ShieldAlert, ShieldCheck, TerminalSquare, Zap } from "lucide-react";
+import {
+  BellOff,
+  Download,
+  Lock,
+  ShieldAlert,
+  ShieldCheck,
+  TerminalSquare,
+  Zap,
+} from "lucide-react";
 import { APEX_EASE } from "./UiMotion";
 import { useLang } from "../lib/i18n";
-import type { AppSettings, SafetyStatus } from "../types/apex";
+import type {
+  AppSettings,
+  SafetyStatus,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+} from "../types/apex";
 
 interface TopBarProps {
   title: string;
   safety: SafetyStatus | null;
   settings: AppSettings | null;
   gamingModeActive: boolean;
+  updateInfo?: UpdateCheckResult | null;
+  updateStage?: UpdateProgressEvent | null;
+  installingUpdate?: boolean;
+  onInstallUpdate?: () => void;
   onToggleDryRun: () => void;
   onRequestElevation: () => void;
   onToggleSilentMode: () => void;
@@ -20,6 +37,10 @@ export function TopBar({
   safety,
   settings,
   gamingModeActive,
+  updateInfo,
+  updateStage,
+  installingUpdate,
+  onInstallUpdate,
   onToggleDryRun,
   onRequestElevation,
   onToggleSilentMode,
@@ -29,6 +50,14 @@ export function TopBar({
   const isElevated = safety?.is_elevated ?? false;
   const dryRun = safety?.dry_run ?? true;
   const silent = settings?.silent_mode ?? false;
+  const hasUpdate = Boolean(
+    updateInfo?.update_available && updateInfo.download_url && updateInfo.asset_name
+  );
+  const busyStage =
+    installingUpdate ||
+    updateStage?.stage === "downloading" ||
+    updateStage?.stage === "verifying" ||
+    updateStage?.stage === "installing";
 
   return (
     <header className="h-14 shrink-0 border-b border-white/[0.08] bg-[#0b0c10]/95 backdrop-blur px-6 flex items-center justify-between gap-4">
@@ -48,6 +77,32 @@ export function TopBar({
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
+        {hasUpdate && onInstallUpdate && (
+          <motion.button
+            type="button"
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.95 }}
+            disabled={busyStage}
+            onClick={onInstallUpdate}
+            title={updateInfo?.message}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60"
+          >
+            <Download className={`h-3.5 w-3.5 ${busyStage ? "animate-bounce" : ""}`} />
+            <span>
+              {busyStage
+                ? updateStage?.stage === "verifying"
+                  ? t("Verifying...", "SHA-256...")
+                  : updateStage?.stage === "installing"
+                    ? t("Restarting...", "Перезапуск...")
+                    : t("Updating...", "Загрузка...")
+                : t(
+                    `Update ${updateInfo?.latest_version ?? ""}`.trim(),
+                    `Обновить ${updateInfo?.latest_version ?? ""}`.trim()
+                  )}
+            </span>
+          </motion.button>
+        )}
+
         {isElevated ? (
           <div className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300">
             <ShieldCheck className="h-3.5 w-3.5" />

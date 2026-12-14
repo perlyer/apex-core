@@ -30,14 +30,17 @@ use modules::power_plan::{
     set_usb_selective_suspend as set_usb_selective_suspend_impl, BusPowerStatus, PowerPlanState,
 };
 use modules::safety_vault::{
-    get_autostart_enabled, open_external_url, relaunch_as_admin, try_acquire_single_instance,
-    AuditLogEntry, BackupSnapshot, RevertReport, SafetyStatus, SafetyVault, SingleInstanceGuard,
+    append_startup_log, get_autostart_enabled, get_autostart_status as get_autostart_status_impl,
+    normalize_win_path, open_external_url, relaunch_as_admin, try_acquire_single_instance,
+    wait_for_pid_exit, AuditLogEntry, AutostartStatus, BackupSnapshot, RevertReport, SafetyStatus,
+    SafetyVault, SingleInstanceGuard,
 };
 use modules::settings::{
-    check_github_updates, download_and_install_update as download_and_install_update_impl,
+    check_github_updates, detect_install_kind,
+    download_and_install_update as download_and_install_update_impl,
     parse_and_validate_profile_json, parse_hotkey_combo, resolve_is_english, ApexCoreProfileBundle,
     AppSettings, ProfileImportResult, SettingsState, UpdateCheckResult, UpdateInstallResult,
-    GITHUB_REPO_URL, PROFILE_SCHEMA_VERSION,
+    UpdateProgressEvent, GITHUB_REPO_URL, PROFILE_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -100,6 +103,8 @@ pub struct AppState {
     pub tray_revert_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub tray_quit_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub last_boost_report: Mutex<BoostStatusReport>,
+    pub latest_update: Mutex<Option<UpdateCheckResult>>,
+    pub update_in_progress: Arc<AtomicBool>,
 }
 
 fn current_session_stats(state: &AppState) -> SessionStats {
@@ -116,6 +121,24 @@ fn current_session_stats(state: &AppState) -> SessionStats {
 fn state_is_english(state: &AppState) -> bool {
     let cfg = state.settings.get();
     resolve_is_english(&cfg.language, state.lang_override.as_deref())
+}
+
+fn parse_wait_pid_arg() -> Option<u32> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--wait-pid=") {
+            if let Ok(pid) = val.trim().parse::<u32>() {
+                return Some(pid);
+            }
+        } else if arg == "--wait-pid" {
+            if let Some(val) = args.next() {
+                if let Ok(pid) = val.trim().parse::<u32>() {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_lang_override_arg() -> Option<String> {
@@ -329,19 +352,34 @@ fn set_dry_run(enabled: bool, app: AppHandle, state: State<'_, AppState>) -> Saf
     status
 }
 
+fn release_runtime_guards(state: &AppState) {
+    *state
+        .single_instance_guard
+        .lock()
+        .expect("single_instance mutex") = None;
+    state.allow_quit.store(true, Ordering::SeqCst);
+    state.memory.release_timer_on_exit();
+    state.cpu.restore_all_modified_processes(&state.safety);
+    state.power.restore_on_exit();
+}
+
+fn schedule_process_exit(app: AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        app.exit(0);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        std::process::exit(0);
+    });
+}
+
 #[tauri::command]
 fn request_elevation(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if state.safety.is_admin() {
         return Ok(());
     }
     relaunch_as_admin()?;
-    // Release the single-instance mutex BEFORE tearing down WebView2 so the elevated child acquires it cleanly.
-    *state
-        .single_instance_guard
-        .lock()
-        .expect("single_instance mutex") = None;
-    state.allow_quit.store(true, Ordering::SeqCst);
-    app.exit(0);
+    release_runtime_guards(&state);
+    schedule_process_exit(app);
     Ok(())
 }
 
@@ -390,38 +428,110 @@ fn open_github_repo(url: Option<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
 fn get_autostart() -> bool {
     get_autostart_enabled()
 }
 
 #[tauri::command]
-fn set_autostart(enabled: bool, state: State<'_, AppState>) -> Result<bool, String> {
+fn get_autostart_status() -> AutostartStatus {
+    get_autostart_status_impl()
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool, state: State<'_, AppState>) -> Result<AutostartStatus, String> {
     state.safety.set_autostart_enabled(enabled)
 }
 
 #[tauri::command]
-async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+fn get_cached_update_status(state: State<'_, AppState>) -> Option<UpdateCheckResult> {
+    state
+        .latest_update
+        .lock()
+        .expect("latest_update mutex")
+        .clone()
+}
+
+async fn run_and_cache_update_check(
+    app: &AppHandle,
+    ver: String,
+    is_en: bool,
+) -> UpdateCheckResult {
+    let _ = app.emit(
+        "update-status",
+        UpdateProgressEvent {
+            stage: "checking".to_string(),
+            message: if is_en {
+                "Checking GitHub Releases...".to_string()
+            } else {
+                "Проверка обновлений на GitHub...".to_string()
+            },
+            latest_version: None,
+        },
+    );
+
+    let fallback_ver = ver.clone();
+    let res = tokio::task::spawn_blocking(move || check_github_updates(&ver, is_en))
+        .await
+        .unwrap_or_else(|_| UpdateCheckResult {
+            current_version: fallback_ver,
+            latest_version: None,
+            update_available: false,
+            release_url: format!("{}/releases", GITHUB_REPO_URL),
+            message: if is_en {
+                "Failed to check for updates".to_string()
+            } else {
+                "Не удалось проверить обновления".to_string()
+            },
+            asset_name: None,
+            download_url: None,
+            expected_sha256: None,
+            asset_size_bytes: None,
+            release_notes: None,
+            checked_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+            install_kind: detect_install_kind().as_str().to_string(),
+        });
+
+    if let Some(st) = app.try_state::<AppState>() {
+        *st.latest_update.lock().expect("latest_update mutex") = Some(res.clone());
+    }
+
+    if res.update_available {
+        let _ = app.emit("update-available", &res);
+        let _ = app.emit(
+            "update-status",
+            UpdateProgressEvent {
+                stage: "available".to_string(),
+                message: res.message.clone(),
+                latest_version: res.latest_version.clone(),
+            },
+        );
+    } else {
+        let _ = app.emit(
+            "update-status",
+            UpdateProgressEvent {
+                stage: "up_to_date".to_string(),
+                message: res.message.clone(),
+                latest_version: res.latest_version.clone(),
+            },
+        );
+    }
+
+    res
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckResult, String> {
     let ver = env!("CARGO_PKG_VERSION").to_string();
     let is_en = state_is_english(&state);
-    Ok(
-        tokio::task::spawn_blocking(move || check_github_updates(&ver, is_en))
-            .await
-            .unwrap_or_else(|_| UpdateCheckResult {
-                current_version: env!("CARGO_PKG_VERSION").to_string(),
-                latest_version: None,
-                update_available: false,
-                release_url: format!("{}/releases", GITHUB_REPO_URL),
-                message: if is_en {
-                    "Failed to check for updates".to_string()
-                } else {
-                    "Не удалось проверить обновления".to_string()
-                },
-                asset_name: None,
-                download_url: None,
-                expected_sha256: None,
-                asset_size_bytes: None,
-            }),
-    )
+    Ok(run_and_cache_update_check(&app, ver, is_en).await)
 }
 
 #[tauri::command]
@@ -429,21 +539,83 @@ async fn download_and_install_update(
     download_url: String,
     asset_name: String,
     expected_sha256: Option<String>,
+    silent_relaunch: Option<bool>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<UpdateInstallResult, String> {
-    let safety = Arc::clone(&state.safety);
     let is_en = state_is_english(&state);
-    tokio::task::spawn_blocking(move || {
+    if state
+        .update_in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(if is_en {
+            "Update installation is already running.".to_string()
+        } else {
+            "Установка обновления уже выполняется.".to_string()
+        });
+    }
+
+    let safety = Arc::clone(&state.safety);
+    let app_cb = app.clone();
+    let latest_ver = state
+        .latest_update
+        .lock()
+        .expect("latest_update mutex")
+        .as_ref()
+        .and_then(|u| u.latest_version.clone());
+    let relaunch_min = silent_relaunch.unwrap_or(false);
+
+    let worker = tokio::task::spawn_blocking(move || {
         download_and_install_update_impl(
             &download_url,
             &asset_name,
             expected_sha256.as_deref(),
+            false,
+            relaunch_min,
             &safety,
             is_en,
+            |stage, msg| {
+                let _ = app_cb.emit(
+                    "update-status",
+                    UpdateProgressEvent {
+                        stage: stage.to_string(),
+                        message: msg.to_string(),
+                        latest_version: latest_ver.clone(),
+                    },
+                );
+            },
         )
     })
-    .await
-    .map_err(|e| format!("Update worker panicked: {e}"))?
+    .await;
+
+    match worker {
+        Ok(Ok(res)) => {
+            if !res.dry_run && res.launched {
+                release_runtime_guards(&state);
+                schedule_process_exit(app);
+            } else {
+                state.update_in_progress.store(false, Ordering::SeqCst);
+            }
+            Ok(res)
+        }
+        Ok(Err(err)) => {
+            state.update_in_progress.store(false, Ordering::SeqCst);
+            let _ = app.emit(
+                "update-status",
+                UpdateProgressEvent {
+                    stage: "error".to_string(),
+                    message: err.clone(),
+                    latest_version: None,
+                },
+            );
+            Err(err)
+        }
+        Err(e) => {
+            state.update_in_progress.store(false, Ordering::SeqCst);
+            Err(format!("Update worker panicked: {e}"))
+        }
+    }
 }
 
 #[tauri::command]
@@ -1542,11 +1714,29 @@ fn set_gaming_mode(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let wait_for_relaunch = std::env::args().any(|a| a == "--elevated-relaunch");
+    std::panic::set_hook(Box::new(|info| {
+        append_startup_log(&format!("PANIC: {info}"));
+    }));
+
+    let wait_pid = parse_wait_pid_arg();
+    let raw_args: Vec<String> = std::env::args().collect();
+    append_startup_log(&format!(
+        "Startup args={:?}, elevated={}",
+        raw_args,
+        modules::safety_vault::is_elevated()
+    ));
+    if let Some(pid) = wait_pid {
+        append_startup_log(&format!("Waiting for parent PID {} to exit...", pid));
+        wait_for_pid_exit(pid, 8000);
+    }
+
+    let wait_for_relaunch =
+        raw_args.iter().any(|a| a == "--elevated-relaunch") || wait_pid.is_some();
     let Some(single_instance_guard) = try_acquire_single_instance(wait_for_relaunch) else {
+        append_startup_log("Single-instance mutex busy; exiting duplicate process");
         return;
     };
-    let started_minimized = std::env::args().any(|a| a == "--minimized" || a == "--tray");
+    let started_minimized = raw_args.iter().any(|a| a == "--minimized" || a == "--tray");
     let lang_override = parse_lang_override_arg();
 
     let safety = Arc::new(SafetyVault::new());
@@ -1594,6 +1784,8 @@ pub fn run() {
         tray_revert_item: Mutex::new(None),
         tray_quit_item: Mutex::new(None),
         last_boost_report: Mutex::new(initial_report),
+        latest_update: Mutex::new(None),
+        update_in_progress: Arc::new(AtomicBool::new(false)),
     };
 
     let memory_on_exit = Arc::clone(&memory);
@@ -1618,6 +1810,72 @@ pub fn run() {
         })
         .setup(|app| {
             let state = app.state::<AppState>();
+
+            // Create the main window with a separate WebView2 UserDataFolder per elevation level
+            // so elevated relaunches never hit E_ACCESSDENIED on the Standard-User WebView2 cache.
+            let webview_dir = state.safety.base_dir().join(if state.safety.is_admin() {
+                "webview2-admin"
+            } else {
+                "webview2-user"
+            });
+            let _ = std::fs::create_dir_all(&webview_dir);
+            if let Some(window_config) = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .cloned()
+            {
+                match tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)
+                    .and_then(|b| b.data_directory(webview_dir.clone()).build())
+                {
+                    Ok(_) => append_startup_log(&format!(
+                        "Main webview window created cleanly (data_dir={})",
+                        webview_dir.display()
+                    )),
+                    Err(err) => {
+                        append_startup_log(&format!("Main webview window creation failed: {err}"));
+                        return Err(Box::new(err));
+                    }
+                }
+            }
+
+            if !state.started_minimized {
+                let app_reveal = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+                    if let Some(w) = app_reveal.get_webview_window("main") {
+                        if !w.is_visible().unwrap_or(true) {
+                            append_startup_log("Fallback reveal triggered for main window");
+                            reveal_main_window(&app_reveal);
+                        }
+                    }
+                });
+            }
+
+            // Silently upgrade legacy HKCU Run or stale Task Scheduler entry when elevated.
+            if state.safety.is_admin() && !state.safety.is_dry_run() {
+                let safety_mig = Arc::clone(&state.safety);
+                let cur_exe_norm = std::env::current_exe()
+                    .map(|p| normalize_win_path(&p))
+                    .unwrap_or_default();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let st = get_autostart_status_impl();
+                    let needs_upgrade = st.method == "registry_run"
+                        || (st.method == "task_scheduler"
+                            && (!st.elevated_task
+                                || st
+                                    .target_path
+                                    .as_deref()
+                                    .map(|p| !p.eq_ignore_ascii_case(&cur_exe_norm))
+                                    .unwrap_or(true)));
+                    if needs_upgrade {
+                        let _ = safety_mig.set_autostart_enabled(true);
+                    }
+                });
+            }
+
             let app_bg = app.handle().clone();
             let cpu_bg = Arc::clone(&state.cpu);
             let mem_bg = Arc::clone(&state.memory);
@@ -1761,6 +2019,149 @@ pub fn run() {
                 loop {
                     interval.tick().await;
                     mem_purge_bg.tick_auto_purge(&safety_purge_bg);
+                }
+            });
+
+            // Background Auto-Check & Auto-Update Loop (6s after startup, then every 6h)
+            let app_upd = app.handle().clone();
+            let safety_upd = Arc::clone(&state.safety);
+            let settings_upd = Arc::clone(&state.settings);
+            let cpu_upd = Arc::clone(&state.cpu);
+            let gaming_upd = Arc::clone(&state.gaming_mode_active);
+            let upd_flag = Arc::clone(&state.update_in_progress);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+                loop {
+                    interval.tick().await;
+                    let cfg = settings_upd.get();
+                    if !cfg.auto_check_updates {
+                        continue;
+                    }
+                    let is_en = app_upd
+                        .try_state::<AppState>()
+                        .map(|s| state_is_english(&s))
+                        .unwrap_or(true);
+                    let res = run_and_cache_update_check(
+                        &app_upd,
+                        env!("CARGO_PKG_VERSION").to_string(),
+                        is_en,
+                    )
+                    .await;
+
+                    if !(res.update_available
+                        && cfg.auto_install_updates
+                        && !safety_upd.is_dry_run())
+                    {
+                        continue;
+                    }
+                    let (Some(dl_url), Some(asset_name), Some(sha)) = (
+                        res.download_url.clone(),
+                        res.asset_name.clone(),
+                        res.expected_sha256.clone(),
+                    ) else {
+                        continue;
+                    };
+
+                    // Never interrupt an active gaming session or Boost; wait until idle.
+                    let mut deferred_notified = false;
+                    loop {
+                        let cur_cfg = settings_upd.get();
+                        if !cur_cfg.auto_install_updates || safety_upd.is_dry_run() {
+                            break;
+                        }
+                        let in_boost = *gaming_upd.lock().expect("gaming_mode mutex");
+                        let game_running = cpu_upd
+                            .detect_any_running_game(cur_cfg.smart_game_detect)
+                            .is_some();
+                        if !in_boost && !game_running {
+                            break;
+                        }
+                        if !deferred_notified {
+                            deferred_notified = true;
+                            let _ = app_upd.emit(
+                                "update-status",
+                                UpdateProgressEvent {
+                                    stage: "deferred_in_game".to_string(),
+                                    message: if is_en {
+                                        "Update ready — will install after exiting game".to_string()
+                                    } else {
+                                        "Обновление готово — установится после выхода из игры"
+                                            .to_string()
+                                    },
+                                    latest_version: res.latest_version.clone(),
+                                },
+                            );
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    }
+
+                    let cur_cfg = settings_upd.get();
+                    if !cur_cfg.auto_install_updates || safety_upd.is_dry_run() {
+                        continue;
+                    }
+                    if upd_flag
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        continue;
+                    }
+
+                    let relaunch_minimized = app_upd
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .map(|vis| !vis)
+                        .unwrap_or(true);
+
+                    let app_cb = app_upd.clone();
+                    let safety_cb = Arc::clone(&safety_upd);
+                    let latest_ver = res.latest_version.clone();
+                    let install_res = tokio::task::spawn_blocking(move || {
+                        download_and_install_update_impl(
+                            &dl_url,
+                            &asset_name,
+                            Some(&sha),
+                            true,
+                            relaunch_minimized,
+                            &safety_cb,
+                            is_en,
+                            |stage, msg| {
+                                let _ = app_cb.emit(
+                                    "update-status",
+                                    UpdateProgressEvent {
+                                        stage: stage.to_string(),
+                                        message: msg.to_string(),
+                                        latest_version: latest_ver.clone(),
+                                    },
+                                );
+                            },
+                        )
+                    })
+                    .await;
+
+                    match install_res {
+                        Ok(Ok(outcome)) if !outcome.dry_run && outcome.launched => {
+                            if let Some(st) = app_upd.try_state::<AppState>() {
+                                release_runtime_guards(&st);
+                            }
+                            schedule_process_exit(app_upd.clone());
+                            break;
+                        }
+                        Ok(Err(err)) => {
+                            upd_flag.store(false, Ordering::SeqCst);
+                            let _ = app_upd.emit(
+                                "update-status",
+                                UpdateProgressEvent {
+                                    stage: "error".to_string(),
+                                    message: err,
+                                    latest_version: res.latest_version.clone(),
+                                },
+                            );
+                        }
+                        _ => {
+                            upd_flag.store(false, Ordering::SeqCst);
+                        }
+                    }
                 }
             });
 
@@ -1908,8 +2309,11 @@ pub fn run() {
             restore_backup_snapshot,
             show_main_window,
             open_github_repo,
+            get_app_version,
             get_autostart,
+            get_autostart_status,
             set_autostart,
+            get_cached_update_status,
             check_for_updates,
             download_and_install_update,
             export_profile_json,

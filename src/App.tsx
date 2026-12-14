@@ -18,6 +18,7 @@ import type {
   AppSettings,
   AuditLogEntry,
   AutoPurgeConfig,
+  AutostartStatus,
   BackupSnapshot,
   BoostStatusReport,
   BusPowerStatus,
@@ -40,7 +41,9 @@ import type {
   SafetyStatus,
   SystemAuditReport,
   TimerResolutionInfo,
+  UpdateCheckResult,
   UpdateInstallResult,
+  UpdateProgressEvent,
   WatchdogPreset,
   WatchdogRule,
   WatchdogStateSnapshot,
@@ -59,7 +62,11 @@ export default function App() {
   const [showSplash, setShowSplash] = useState(true);
   const [safety, setSafety] = useState<SafetyStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [autostartEnabled, setAutostartEnabled] = useState(false);
+  const [appVersion, setAppVersion] = useState("0.2.1");
+  const [autostartStatus, setAutostartStatus] = useState<AutostartStatus | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateStage, setUpdateStage] = useState<UpdateProgressEvent | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [topology, setTopology] = useState<CpuTopology | null>(null);
   const [cpuUsage, setCpuUsage] = useState<CpuUsageSnapshot | null>(null);
   const [watchdog, setWatchdog] = useState<WatchdogStateSnapshot | null>(null);
@@ -122,7 +129,9 @@ export default function App() {
     const [
       s,
       cfg,
+      appVer,
       autoRun,
+      cachedUpd,
       topo,
       wd,
       procs,
@@ -142,7 +151,9 @@ export default function App() {
     ] = await Promise.all([
       api.getSafetyStatus(),
       api.getAppSettings(),
-      api.getAutostart(),
+      api.getAppVersion().catch(() => "0.2.1"),
+      api.getAutostartStatus(),
+      api.getCachedUpdateStatus().catch(() => null),
       api.getCpuTopology(),
       api.getWatchdogState(),
       api.listRunningProcesses(),
@@ -162,7 +173,11 @@ export default function App() {
     ]);
     setSafety(s);
     setSettings(cfg);
-    setAutostartEnabled(autoRun);
+    setAppVersion(appVer);
+    setAutostartStatus(autoRun);
+    if (cachedUpd) {
+      setUpdateInfo(cachedUpd);
+    }
     setTopology(topo);
     setWatchdog(wd);
     setProcesses(procs);
@@ -195,6 +210,8 @@ export default function App() {
     if (!isTauriRuntime()) return;
     let unlistenGaming: (() => void) | undefined;
     let unlistenReport: (() => void) | undefined;
+    let unlistenUpdateAvail: (() => void) | undefined;
+    let unlistenUpdateStatus: (() => void) | undefined;
 
     void listen<boolean>("gaming-mode-changed", (event) => {
       setGamingMode(event.payload);
@@ -212,11 +229,28 @@ export default function App() {
       unlistenReport = fn;
     });
 
+    void listen<UpdateCheckResult>("update-available", (event) => {
+      setUpdateInfo(event.payload);
+      pushToast("green", event.payload.message);
+    }).then((fn) => {
+      unlistenUpdateAvail = fn;
+    });
+
+    void listen<UpdateProgressEvent>("update-status", (event) => {
+      setUpdateStage(event.payload);
+      const st = event.payload.stage;
+      setInstallingUpdate(st === "downloading" || st === "verifying" || st === "installing");
+    }).then((fn) => {
+      unlistenUpdateStatus = fn;
+    });
+
     return () => {
       if (unlistenGaming) unlistenGaming();
       if (unlistenReport) unlistenReport();
+      if (unlistenUpdateAvail) unlistenUpdateAvail();
+      if (unlistenUpdateStatus) unlistenUpdateStatus();
     };
-  }, [refreshSafetyAndLogs]);
+  }, [pushToast, refreshSafetyAndLogs]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -348,15 +382,24 @@ export default function App() {
   }
 
   async function handleToggleAutostart(next: boolean) {
-    const applied = await api.setAutostart(next);
-    setAutostartEnabled(applied);
-    await refreshSafetyAndLogs();
-    pushToast(
-      safety?.dry_run ? "amber" : "green",
-      applied
-        ? tr("Windows autostart enabled (--minimized)", "Автозапуск с Windows включён (--minimized)")
-        : tr("Windows autostart disabled", "Автозапуск с Windows отключён")
-    );
+    try {
+      const status = await api.setAutostart(next);
+      setAutostartStatus(status);
+      await refreshSafetyAndLogs();
+      pushToast(
+        safety?.dry_run ? "amber" : "green",
+        status.enabled
+          ? status.elevated_task
+            ? tr(
+                "Elevated autostart enabled (Task Scheduler · Admin)",
+                "Автозапуск с правами Админа включён (Планировщик задач)"
+              )
+            : tr("Windows autostart enabled", "Автозапуск с Windows включён")
+          : tr("Windows autostart disabled", "Автозапуск с Windows отключён")
+      );
+    } catch (err) {
+      pushToast("amber", String(err));
+    }
   }
 
   async function handleOpenGithub(url?: string) {
@@ -496,15 +539,46 @@ export default function App() {
     return out;
   }
 
+  async function handleCheckUpdates(): Promise<UpdateCheckResult> {
+    const res = await api.checkForUpdates();
+    setUpdateInfo(res);
+    return res;
+  }
+
   async function handleInstallUpdate(
     downloadUrl: string,
     assetName: string,
     expectedSha256: string | null
   ): Promise<UpdateInstallResult> {
-    const res = await api.downloadAndInstallUpdate(downloadUrl, assetName, expectedSha256);
-    await refreshSafetyAndLogs();
-    pushToast(res.dry_run ? "amber" : "green", res.message);
-    return res;
+    setInstallingUpdate(true);
+    try {
+      const res = await api.downloadAndInstallUpdate(
+        downloadUrl,
+        assetName,
+        expectedSha256,
+        false
+      );
+      await refreshSafetyAndLogs();
+      pushToast(res.dry_run ? "amber" : "green", res.message);
+      if (res.dry_run || !res.launched) {
+        setInstallingUpdate(false);
+      }
+      return res;
+    } catch (err) {
+      setInstallingUpdate(false);
+      throw err;
+    }
+  }
+
+  function handleTopBarInstallUpdate() {
+    if (!updateInfo?.download_url || !updateInfo.asset_name) return;
+    void handleInstallUpdate(
+      updateInfo.download_url,
+      updateInfo.asset_name,
+      updateInfo.expected_sha256
+    ).catch((err) => {
+      pushToast("red", String(err));
+    });
   }
 
   async function handleExportProfile(): Promise<string> {
@@ -723,6 +797,7 @@ export default function App() {
             onSelect={setActiveTab}
             gamingModeActive={gamingMode}
             dryRun={safety?.dry_run ?? true}
+            appVersion={appVersion}
             onChangeLanguage={(code) => void handleChangeLanguage(code)}
             onOpenGithub={() => void handleOpenGithub()}
           />
@@ -733,6 +808,10 @@ export default function App() {
               safety={safety}
               settings={settings}
               gamingModeActive={gamingMode}
+              updateInfo={updateInfo}
+              updateStage={updateStage}
+              installingUpdate={installingUpdate}
+              onInstallUpdate={handleTopBarInstallUpdate}
               onToggleDryRun={handleToggleDryRun}
               onRequestElevation={handleRequestElevation}
               onToggleSilentMode={handleToggleSilentMode}
@@ -846,16 +925,20 @@ export default function App() {
                   <BackupsLogsPage
                     safety={safety}
                     settings={settings}
+                    appVersion={appVersion}
                     installedApps={installedApps}
                     onRefreshApps={refreshInstalledApps}
-                    autostartEnabled={autostartEnabled}
+                    autostartStatus={autostartStatus}
+                    updateInfo={updateInfo}
+                    updateStage={updateStage}
+                    installingUpdate={installingUpdate}
                     snapshots={snapshots}
                     logs={logs}
                     onRefresh={refreshSafetyAndLogs}
                     onUpdateSettings={handleUpdateSettings}
                     onToggleAutostart={handleToggleAutostart}
                     onOpenGithub={handleOpenGithub}
-                    onCheckUpdates={() => api.checkForUpdates()}
+                    onCheckUpdates={handleCheckUpdates}
                     onInstallUpdate={handleInstallUpdate}
                     onExportProfile={handleExportProfile}
                     onImportProfile={handleImportProfile}

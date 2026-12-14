@@ -10,6 +10,7 @@ interface SidebarProps {
   onSelect: (tab: NavTab) => void;
   gamingModeActive: boolean;
   dryRun: boolean;
+  appVersion?: string;
   onChangeLanguage: (lang: AppLang) => void;
   onOpenGithub: () => void;
 }
@@ -32,6 +33,7 @@ export function Sidebar({
   onSelect,
   gamingModeActive,
   dryRun,
+  appVersion,
   onChangeLanguage,
   onOpenGithub,
 }: SidebarProps) {
@@ -46,7 +48,7 @@ export function Sidebar({
             <div className="flex items-center gap-1.5">
               <span className="apex-hero-title text-[15px] text-zinc-100">ApexCore</span>
               <span className="apex-micro-badge px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400">
-                0.2
+                {appVersion ?? "0.2.1"}
               </span>
             </div>
             <p className="text-[11px] text-zinc-500 truncate">User-Mode Optimizer</p>
@@ -163,14 +165,14 @@ export function Sidebar({
           whileTap={{ scale: 0.97 }}
           onClick={onOpenGithub}
           title={t(
-            "Open GitHub repository (perlyer/ApexCore)",
-            "Открыть репозиторий на GitHub (perlyer/ApexCore)"
+            "Open GitHub repository (perlyer/apex-core)",
+            "Открыть репозиторий на GitHub (perlyer/apex-core)"
           )}
           className="w-full rounded-lg border border-white/[0.08] bg-[#101116] px-3 py-2 flex items-center justify-between text-xs text-zinc-300 hover:border-blue-500/45 hover:text-zinc-100"
         >
           <span className="inline-flex items-center gap-2 min-w-0">
             <GitHubIcon className="h-3.5 w-3.5 text-zinc-200 shrink-0" />
-            <span className="truncate font-medium">perlyer/ApexCore</span>
+            <span className="truncate font-medium">perlyer/apex-core</span>
           </span>
           <ArrowUpRight className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
         </motion.button>

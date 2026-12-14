@@ -42,6 +42,7 @@ import { useLang } from "../lib/i18n";
 import type {
   AppSettings,
   AuditLogEntry,
+  AutostartStatus,
   BackupSnapshot,
   InstalledGameInfo,
   ProfileImportResult,
@@ -50,14 +51,19 @@ import type {
   SafetyStatus,
   UpdateCheckResult,
   UpdateInstallResult,
+  UpdateProgressEvent,
 } from "../types/apex";
 
 interface BackupsLogsPageProps {
   safety: SafetyStatus | null;
   settings: AppSettings | null;
+  appVersion: string;
   installedApps: InstalledGameInfo[];
   onRefreshApps: () => Promise<void>;
-  autostartEnabled: boolean;
+  autostartStatus: AutostartStatus | null;
+  updateInfo: UpdateCheckResult | null;
+  updateStage: UpdateProgressEvent | null;
+  installingUpdate: boolean;
   snapshots: BackupSnapshot[];
   logs: AuditLogEntry[];
   onRefresh: () => void;
@@ -156,9 +162,13 @@ function formatRegValue(val: RegistryValueData | null, missingLabel: string): st
 export function BackupsLogsPage({
   safety,
   settings,
+  appVersion,
   installedApps,
   onRefreshApps,
-  autostartEnabled,
+  autostartStatus,
+  updateInfo,
+  updateStage,
+  installingUpdate,
   snapshots,
   logs,
   onRefresh,
@@ -182,10 +192,10 @@ export function BackupsLogsPage({
   const [searchQuery, setSearchQuery] = useState("");
   const [refreshSpin, setRefreshSpin] = useState(0);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateInstallStatus, setUpdateInstallStatus] = useState<UpdateInstallResult | null>(null);
   const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
+  const autostartEnabled = Boolean(autostartStatus?.enabled);
+  const autostartElevated = Boolean(autostartStatus?.elevated_task);
   const [profileStatus, setProfileStatus] = useState<{ tone: "emerald" | "amber" | "red"; text: string } | null>(null);
   const [busyProfile, setBusyProfile] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -295,8 +305,7 @@ export function BackupsLogsPage({
     setUpdateInstallStatus(null);
     setUpdateInstallError(null);
     try {
-      const res = await onCheckUpdates();
-      setUpdateInfo(res);
+      await onCheckUpdates();
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -306,7 +315,6 @@ export function BackupsLogsPage({
 
   async function handleInstallUpdate() {
     if (!updateInfo?.download_url || !updateInfo.asset_name) return;
-    setInstallingUpdate(true);
     setUpdateInstallStatus(null);
     setUpdateInstallError(null);
     try {
@@ -318,8 +326,6 @@ export function BackupsLogsPage({
       setUpdateInstallStatus(res);
     } catch (err) {
       setUpdateInstallError(String(err));
-    } finally {
-      setInstallingUpdate(false);
     }
   }
 
@@ -573,10 +579,25 @@ export function BackupsLogsPage({
                 ariaLabel={t("Start with Windows", "Автозапуск с Windows")}
               />
             </div>
-            <p className="mt-1.5 text-[11px] text-zinc-400">
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              {autostartEnabled && (
+                <span
+                  className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold border ${
+                    autostartElevated
+                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                      : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                  }`}
+                >
+                  {autostartElevated
+                    ? t("Admin · Task Scheduler", "Админ · Планировщик")
+                    : t("Standard (No Admin)", "Без прав Админа")}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-[11px] text-zinc-400">
               {t(
-                "Launches ApexCore minimized to tray at Windows sign-in (no Admin prompt).",
-                "Запускать ApexCore свёрнутым в трей вместе с Windows (без прав Админа)."
+                "Starts ApexCore minimized to tray with Administrator rights (Task Scheduler, no UAC prompt).",
+                "Запускает ApexCore в трей сразу с правами Админа при входе в Windows (Планировщик, без UAC)."
               )}
             </p>
           </motion.div>
@@ -1075,121 +1096,220 @@ export function BackupsLogsPage({
       </div>
 
       {/* About, GitHub & Releases Card */}
-      <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1 min-w-0">
-          <div className="flex items-center gap-2">
-            <GitHubIcon className="h-4 w-4 text-zinc-200" />
-            <h2 className="apex-card-title text-sm text-zinc-100">
-              {t("About & Updates", "О программе и обновления")}
-            </h2>
-            <span className="apex-micro-badge px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30">
-              v0.2.0
-            </span>
-          </div>
-          <p className="text-xs text-zinc-400">
-            ApexCore by <span className="font-mono text-zinc-200">perlyer</span> · Open-Source MIT ·{" "}
-            {t("Zero Kernel Drivers (User-Mode)", "Без драйверов ядра (Zero Ring-0)")}
-          </p>
-          <AnimatePresence>
-            {updateInfo && (
-              <motion.div
-                initial={{ opacity: 0, y: -4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -4 }}
-                className="space-y-1.5 pt-1 text-xs"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <span
-                    className={`font-mono ${
-                      updateInfo.update_available ? "text-emerald-300" : "text-zinc-300"
-                    }`}
-                  >
-                    {updateInfo.message}
-                  </span>
-                  {updateInfo.update_available && (
-                    <button
-                      type="button"
-                      onClick={() => void onOpenGithub(updateInfo.release_url)}
-                      className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#0b0c10] px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:border-blue-500/45"
+      <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <GitHubIcon className="h-4 w-4 text-zinc-200" />
+              <h2 className="apex-card-title text-sm text-zinc-100">
+                {t("About & Auto-Updates", "О программе и автообновления")}
+              </h2>
+              <span className="apex-micro-badge px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30">
+                v{appVersion}
+              </span>
+              {updateInfo?.install_kind && (
+                <span className="apex-micro-badge px-2 py-0.5 rounded bg-white/[0.06] text-zinc-300 border border-white/10">
+                  {updateInfo.install_kind === "nsis" ? "NSIS" : "PORTABLE"}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-zinc-400">
+              ApexCore by <span className="font-mono text-zinc-200">perlyer</span> · Open-Source MIT ·{" "}
+              {t("Zero Kernel Drivers (User-Mode)", "Без драйверов ядра (Zero Ring-0)")}
+            </p>
+
+            <AnimatePresence>
+              {updateInfo && (
+                <motion.div
+                  initial={{ opacity: 0, y: -4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  className="space-y-1.5 pt-1 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`font-mono ${
+                        updateInfo.update_available ? "text-emerald-300" : "text-zinc-300"
+                      }`}
                     >
-                      <ArrowUpRight className="h-3 w-3" />
-                      {t("Release Notes", "Страница релиза")}
-                    </button>
-                  )}
-                </div>
-
-                {updateInstallStatus && (
-                  <div
-                    className={`rounded-md border px-2.5 py-1.5 font-mono text-[11px] ${
-                      updateInstallStatus.dry_run
-                        ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
-                        : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-                    }`}
-                  >
-                    {updateInstallStatus.verified_sha256 ? "SHA-256 ✓ · " : ""}
-                    {updateInstallStatus.message}
+                      {updateInfo.message}
+                    </span>
+                    {updateInfo.checked_at && (
+                      <span className="text-[11px] font-mono text-zinc-500">
+                        ({t("checked at", "проверено в")} {updateInfo.checked_at})
+                      </span>
+                    )}
+                    {updateInfo.update_available && (
+                      <button
+                        type="button"
+                        onClick={() => void onOpenGithub(updateInfo.release_url)}
+                        className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#0b0c10] px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:border-blue-500/45"
+                      >
+                        <ArrowUpRight className="h-3 w-3" />
+                        {t("Release Notes", "Страница релиза")}
+                      </button>
+                    )}
                   </div>
-                )}
+                </motion.div>
+              )}
+            </AnimatePresence>
 
-                {updateInstallError && (
-                  <div className="rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 font-mono text-[11px] text-red-200">
-                    {updateInstallError}
-                  </div>
-                )}
-              </motion.div>
+            {updateStage && updateStage.stage !== "up_to_date" && updateStage.stage !== "available" && (
+              <div
+                className={`mt-1 inline-flex items-center gap-2 rounded-md border px-2.5 py-1 font-mono text-[11px] ${
+                  updateStage.stage === "error"
+                    ? "border-red-500/40 bg-red-500/10 text-red-200"
+                    : updateStage.stage === "deferred_in_game"
+                      ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                      : "border-blue-500/35 bg-blue-500/10 text-blue-200"
+                }`}
+              >
+                <span>{updateStage.message}</span>
+              </div>
             )}
-          </AnimatePresence>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {updateInfo?.update_available && updateInfo.download_url && updateInfo.asset_name && (
+            {updateInstallStatus && (
+              <div
+                className={`mt-1 rounded-md border px-2.5 py-1.5 font-mono text-[11px] ${
+                  updateInstallStatus.dry_run
+                    ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                    : "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                }`}
+              >
+                {updateInstallStatus.verified_sha256 ? "SHA-256 ✓ · " : ""}
+                {updateInstallStatus.message}
+              </div>
+            )}
+
+            {updateInstallError && (
+              <div className="mt-1 rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 font-mono text-[11px] text-red-200">
+                {updateInstallError}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {updateInfo?.update_available && updateInfo.download_url && updateInfo.asset_name && (
+              <motion.button
+                type="button"
+                whileHover={{ y: -1 }}
+                whileTap={{ scale: 0.96 }}
+                onClick={() => void handleInstallUpdate()}
+                disabled={installingUpdate}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+              >
+                <Download className={`h-3.5 w-3.5 ${installingUpdate ? "animate-bounce" : ""}`} />
+                <span>
+                  {installingUpdate
+                    ? t("Updating & Restarting...", "Обновление и перезапуск...")
+                    : t(
+                        `Update & Restart (SHA-256)${updateInfo.asset_size_bytes ? ` · ${(updateInfo.asset_size_bytes / (1024 * 1024)).toFixed(1)} MiB` : ""}`,
+                        `Обновить и перезапустить (SHA-256)${updateInfo.asset_size_bytes ? ` · ${(updateInfo.asset_size_bytes / (1024 * 1024)).toFixed(1)} МиБ` : ""}`
+                      )}
+                </span>
+              </motion.button>
+            )}
+
             <motion.button
               type="button"
               whileHover={{ y: -1 }}
               whileTap={{ scale: 0.96 }}
-              onClick={() => void handleInstallUpdate()}
-              disabled={installingUpdate}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+              onClick={() => void handleCheckUpdates()}
+              disabled={checkingUpdates || installingUpdate}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3.5 py-2 text-xs font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
             >
-              <Download className={`h-3.5 w-3.5 ${installingUpdate ? "animate-bounce" : ""}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
               <span>
-                {installingUpdate
-                  ? t("Downloading & Verifying...", "Загрузка и проверка...")
-                  : t(
-                      `Install Update (SHA-256)${updateInfo.asset_size_bytes ? ` · ${(updateInfo.asset_size_bytes / (1024 * 1024)).toFixed(1)} MiB` : ""}`,
-                      `Установить (SHA-256)${updateInfo.asset_size_bytes ? ` · ${(updateInfo.asset_size_bytes / (1024 * 1024)).toFixed(1)} МиБ` : ""}`
-                    )}
+                {checkingUpdates
+                  ? t("Checking...", "Проверка...")
+                  : t("Check for Updates", "Проверить обновления")}
               </span>
             </motion.button>
-          )}
 
-          <motion.button
-            type="button"
-            whileHover={{ y: -1 }}
-            whileTap={{ scale: 0.96 }}
-            onClick={() => void handleCheckUpdates()}
-            disabled={checkingUpdates || installingUpdate}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3.5 py-2 text-xs font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? "animate-spin" : ""}`} />
-            <span>
-              {checkingUpdates
-                ? t("Checking...", "Проверка...")
-                : t("Check for Updates", "Проверить обновления")}
-            </span>
-          </motion.button>
+            <motion.button
+              type="button"
+              whileHover={{ y: -1 }}
+              whileTap={{ scale: 0.96 }}
+              onClick={() => void onOpenGithub()}
+              className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#0b0c10] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-blue-500/45 hover:text-white"
+            >
+              <GitHubIcon className="h-3.5 w-3.5" />
+              <span>GitHub</span>
+              <ArrowUpRight className="h-3.5 w-3.5 text-zinc-400" />
+            </motion.button>
+          </div>
+        </div>
 
-          <motion.button
-            type="button"
-            whileHover={{ y: -1 }}
-            whileTap={{ scale: 0.96 }}
-            onClick={() => void onOpenGithub()}
-            className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#0b0c10] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-blue-500/45 hover:text-white"
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-white/[0.06]">
+          <div
+            onClick={() =>
+              settings &&
+              void onUpdateSettings({
+                ...settings,
+                auto_check_updates: !(settings.auto_check_updates ?? true),
+              })
+            }
+            className={`cursor-pointer rounded-xl border p-3 text-left transition-colors ${
+              settings?.auto_check_updates ?? true
+                ? "border-blue-500/40 bg-blue-500/10"
+                : "border-white/[0.08] bg-[#0b0c10] hover:border-white/[0.16]"
+            }`}
           >
-            <GitHubIcon className="h-3.5 w-3.5" />
-            <span>GitHub</span>
-            <ArrowUpRight className="h-3.5 w-3.5 text-zinc-400" />
-          </motion.button>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-zinc-100">
+                {t("Auto-Check Updates", "Автопроверка обновлений")}
+              </span>
+              <ToggleSwitch
+                checked={settings?.auto_check_updates ?? true}
+                onChange={(next) =>
+                  settings && void onUpdateSettings({ ...settings, auto_check_updates: next })
+                }
+                accent="blue"
+                ariaLabel={t("Auto-Check Updates", "Автопроверка обновлений")}
+              />
+            </div>
+            <p className="mt-1 text-[11px] text-zinc-400">
+              {t(
+                "Automatically checks GitHub Releases on startup and every 6 hours.",
+                "Автоматически проверяет новые релизы на GitHub при старте и каждые 6 часов."
+              )}
+            </p>
+          </div>
+
+          <div
+            onClick={() =>
+              settings &&
+              void onUpdateSettings({
+                ...settings,
+                auto_install_updates: !(settings.auto_install_updates ?? true),
+              })
+            }
+            className={`cursor-pointer rounded-xl border p-3 text-left transition-colors ${
+              settings?.auto_install_updates ?? true
+                ? "border-emerald-500/40 bg-emerald-500/10"
+                : "border-white/[0.08] bg-[#0b0c10] hover:border-white/[0.16]"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-zinc-100">
+                {t("Full Auto-Update (SHA-256)", "Полное автообновление (SHA-256)")}
+              </span>
+              <ToggleSwitch
+                checked={settings?.auto_install_updates ?? true}
+                onChange={(next) =>
+                  settings && void onUpdateSettings({ ...settings, auto_install_updates: next })
+                }
+                accent="emerald"
+                ariaLabel={t("Full Auto-Update", "Полное автообновление")}
+              />
+            </div>
+            <p className="mt-1 text-[11px] text-zinc-400">
+              {t(
+                "Silently downloads, verifies SHA-256, installs & restarts outside active games.",
+                "Тихо скачивает, сверяет SHA-256, ставит и перезапускает вне запущенных игр."
+              )}
+            </p>
+          </div>
         </div>
       </div>
 
