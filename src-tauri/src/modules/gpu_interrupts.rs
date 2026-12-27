@@ -5,10 +5,34 @@ use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Free_Log_Conf_Handle, CM_Free_Res_Des_Handle, CM_Get_First_Log_Conf, CM_Get_Next_Res_Des,
-    CM_Get_Res_Des_Data, CM_Get_Res_Des_Data_Size, CM_Locate_DevNodeW, ResType_All, ResType_Mem,
-    ResType_MemLarge, ALLOC_LOG_CONF, CM_LOCATE_DEVNODE_NORMAL, CM_RESTYPE, CR_SUCCESS,
-    MEM_LARGE_RESOURCE, MEM_RESOURCE,
+    CM_Free_Log_Conf_Handle, CM_Free_Res_Des_Handle, CM_Get_DevNode_PropertyW,
+    CM_Get_First_Log_Conf, CM_Get_Next_Res_Des, CM_Get_Res_Des_Data, CM_Get_Res_Des_Data_Size,
+    CM_Locate_DevNodeW, ResType_All, ResType_Mem, ResType_MemLarge, ALLOC_LOG_CONF,
+    CM_LOCATE_DEVNODE_NORMAL, CM_RESTYPE, CR_SUCCESS, MEM_LARGE_RESOURCE, MEM_RESOURCE,
+};
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName,
+    DEVPROPKEY, DEVPROPTYPE, DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT32,
+};
+
+// WDK pciprop.h: {3AB22E31-8264-4B4E-9AF5-A8D2D8E33E62}
+const PCI_DEVPROP_GUID: windows::core::GUID =
+    windows::core::GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62);
+const DEVPKEY_PCI_CURRENT_LINK_SPEED: DEVPROPKEY = DEVPROPKEY {
+    fmtid: PCI_DEVPROP_GUID,
+    pid: 9,
+};
+const DEVPKEY_PCI_CURRENT_LINK_WIDTH: DEVPROPKEY = DEVPROPKEY {
+    fmtid: PCI_DEVPROP_GUID,
+    pid: 10,
+};
+const DEVPKEY_PCI_MAX_LINK_SPEED: DEVPROPKEY = DEVPROPKEY {
+    fmtid: PCI_DEVPROP_GUID,
+    pid: 11,
+};
+const DEVPKEY_PCI_MAX_LINK_WIDTH: DEVPROPKEY = DEVPROPKEY {
+    fmtid: PCI_DEVPROP_GUID,
+    pid: 12,
 };
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
@@ -47,6 +71,10 @@ pub struct PciDeviceInfo {
     pub device_priority: Option<u32>,
     pub resizable_bar_enabled: Option<bool>,
     pub largest_bar_mb: Option<u64>,
+    pub pcie_link_width: Option<u32>,
+    pub pcie_max_link_width: Option<u32>,
+    pub pcie_link_speed: Option<u32>,
+    pub pcie_max_link_speed: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,7 +137,19 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
                 continue;
             }
 
-            let raw_desc = read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "FriendlyName")
+            let pnp_instance_id = format!("PCI\\{}\\{}", dev_key, inst_key);
+            // Filter out phantom/disconnected PCIe devices via CfgMgr32
+            let devinst = locate_present_devnode(&pnp_instance_id);
+            let Some(devinst) = devinst else {
+                continue;
+            };
+
+            let raw_desc = read_devnode_property_string(devinst, &DEVPKEY_Device_FriendlyName)
+                .or_else(|| read_devnode_property_string(devinst, &DEVPKEY_Device_DeviceDesc))
+                .or_else(|| {
+                    read_devnode_property_string(devinst, &DEVPKEY_Device_BusReportedDeviceDesc)
+                })
+                .or_else(|| read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "FriendlyName"))
                 .or_else(|| read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "DeviceDesc"))
                 .unwrap_or_else(|| dev_key.clone());
             let name = clean_inf_display_name(&raw_desc);
@@ -137,18 +177,40 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
             let temp_subkey = format!("{}\\Affinity Policy - Temporal", im_subkey);
             let active_target_mask = read_reg_mask(HKEY_LOCAL_MACHINE, &temp_subkey, "TargetSet");
 
-            let pnp_instance_id = format!("PCI\\{}\\{}", dev_key, inst_key);
+            let name_lower = name.to_ascii_lowercase();
+            let is_amd_igpu = name_lower.contains("radeon(tm) graphics")
+                || name_lower.contains("radeon 780m")
+                || name_lower.contains("radeon 760m")
+                || name_lower.contains("radeon 680m")
+                || name_lower.contains("vega");
+            let is_intel_igpu = (name_lower.contains("uhd graphics")
+                || name_lower.contains("iris"))
+                && !name_lower.contains("arc");
             let is_discrete_gpu = category == PciDeviceCategory::Gpu
                 && (vendor_id.eq_ignore_ascii_case("10DE")
                     || service.eq_ignore_ascii_case("nvlddmkm")
-                    || (!name.contains("Radeon(TM) Graphics")
-                        && !name.contains("UHD Graphics")
-                        && !name.contains("Iris")));
+                    || service.eq_ignore_ascii_case("igdkmdn")
+                    || name_lower.contains("intel(r) arc")
+                    || (!is_amd_igpu && !is_intel_igpu));
 
             let (resizable_bar_enabled, largest_bar_mb) = if category == PciDeviceCategory::Gpu {
                 detect_resizable_bar(&pnp_instance_id)
             } else {
                 (None, None)
+            };
+
+            let (pcie_link_speed, pcie_link_width, pcie_max_link_speed, pcie_max_link_width) = if matches!(
+                category,
+                PciDeviceCategory::Gpu | PciDeviceCategory::Storage | PciDeviceCategory::Network
+            ) {
+                (
+                    read_devnode_property_u32(devinst, &DEVPKEY_PCI_CURRENT_LINK_SPEED),
+                    read_devnode_property_u32(devinst, &DEVPKEY_PCI_CURRENT_LINK_WIDTH),
+                    read_devnode_property_u32(devinst, &DEVPKEY_PCI_MAX_LINK_SPEED),
+                    read_devnode_property_u32(devinst, &DEVPKEY_PCI_MAX_LINK_WIDTH),
+                )
+            } else {
+                (None, None, None, None)
             };
 
             devices.push(PciDeviceInfo {
@@ -170,6 +232,10 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
                 device_priority,
                 resizable_bar_enabled,
                 largest_bar_mb,
+                pcie_link_width,
+                pcie_max_link_width,
+                pcie_link_speed,
+                pcie_max_link_speed,
             });
         }
     }
@@ -351,24 +417,26 @@ pub fn set_interrupt_affinity(
         mask |= 1u64 << c;
     }
 
-    let dry_policy = safety.write_registry_guarded(
+    let dry_policy = safety.write_registry_batch_guarded(
         "gpu",
-        "Set IRQ DevicePolicy = 4",
-        RegistryHive::Hklm,
-        &subkey,
-        "DevicePolicy",
-        RegistryValueData::Dword(4),
-        "IrqPolicySpecifiedProcessors (4)",
-    )?;
-
-    let _ = safety.write_registry_guarded(
-        "gpu",
-        "Set IRQ AssignmentSetOverride",
-        RegistryHive::Hklm,
-        &subkey,
-        "AssignmentSetOverride",
-        RegistryValueData::Binary(mask.to_le_bytes().to_vec()),
-        "PCIe Interrupt Affinity Override Bitmask",
+        "Set IRQ Affinity Policy",
+        &format!("IRQ Affinity Policy for {}", device_reg_path),
+        &[
+            (
+                RegistryHive::Hklm,
+                &subkey,
+                "DevicePolicy",
+                RegistryValueData::Dword(4),
+                "IrqPolicySpecifiedProcessors (4)",
+            ),
+            (
+                RegistryHive::Hklm,
+                &subkey,
+                "AssignmentSetOverride",
+                RegistryValueData::Binary(mask.to_le_bytes().to_vec()),
+                "PCIe Interrupt Affinity Override Bitmask",
+            ),
+        ],
     )?;
 
     Ok(RegistryActionOutcome {
@@ -425,23 +493,26 @@ pub fn toggle_game_mode(
     } else {
         "Disable Windows Game Mode"
     };
-    let dry_run = safety.write_registry_guarded(
+    let dry_run = safety.write_registry_batch_guarded(
         "gpu",
         action,
-        RegistryHive::Hkcu,
-        GAME_BAR_SUBKEY,
-        "AutoGameModeEnabled",
-        RegistryValueData::Dword(val),
-        "Windows Auto Game Mode",
-    )?;
-    safety.write_registry_guarded(
-        "gpu",
         action,
-        RegistryHive::Hkcu,
-        GAME_BAR_SUBKEY,
-        "AllowAutoGameMode",
-        RegistryValueData::Dword(val),
-        "Windows Allow Auto Game Mode",
+        &[
+            (
+                RegistryHive::Hkcu,
+                GAME_BAR_SUBKEY,
+                "AutoGameModeEnabled",
+                RegistryValueData::Dword(val),
+                "Windows Auto Game Mode",
+            ),
+            (
+                RegistryHive::Hkcu,
+                GAME_BAR_SUBKEY,
+                "AllowAutoGameMode",
+                RegistryValueData::Dword(val),
+                "Windows Allow Auto Game Mode",
+            ),
+        ],
     )?;
 
     Ok(RegistryActionOutcome {
@@ -514,23 +585,26 @@ pub fn toggle_game_dvr(
     } else {
         "Disable Windows GameDVR Background Recording"
     };
-    let dry_run = safety.write_registry_guarded(
+    let dry_run = safety.write_registry_batch_guarded(
         "gpu",
         action,
-        RegistryHive::Hkcu,
-        GAME_CONFIG_STORE_SUBKEY,
-        "GameDVR_Enabled",
-        RegistryValueData::Dword(val),
-        "Windows GameDVR background capture",
-    )?;
-    safety.write_registry_guarded(
-        "gpu",
         action,
-        RegistryHive::Hkcu,
-        GAME_DVR_SUBKEY,
-        "AppCaptureEnabled",
-        RegistryValueData::Dword(val),
-        "Windows Xbox Game Bar AppCaptureEnabled",
+        &[
+            (
+                RegistryHive::Hkcu,
+                GAME_CONFIG_STORE_SUBKEY,
+                "GameDVR_Enabled",
+                RegistryValueData::Dword(val),
+                "Windows GameDVR background capture",
+            ),
+            (
+                RegistryHive::Hkcu,
+                GAME_DVR_SUBKEY,
+                "AppCaptureEnabled",
+                RegistryValueData::Dword(val),
+                "Windows Xbox Game Bar AppCaptureEnabled",
+            ),
+        ],
     )?;
 
     Ok(RegistryActionOutcome {
@@ -546,14 +620,93 @@ pub fn toggle_game_dvr(
     })
 }
 
-fn validate_pci_subkey(subkey: &str) -> Result<(), String> {
-    if !subkey
-        .to_ascii_uppercase()
-        .starts_with("SYSTEM\\CURRENTCONTROLSET\\ENUM\\PCI\\")
-    {
+pub fn validate_pci_subkey(subkey: &str) -> Result<(), String> {
+    if subkey.contains("..") || subkey.bytes().any(|b| b < 0x20) || subkey.ends_with('\\') {
+        return Err("Invalid PCI device registry path.".into());
+    }
+    let upper = subkey.to_ascii_uppercase();
+    let Some(rest) = upper.strip_prefix("SYSTEM\\CURRENTCONTROLSET\\ENUM\\PCI\\") else {
+        return Err("Invalid PCI device registry path.".into());
+    };
+    let parts: Vec<&str> = rest.split('\\').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
         return Err("Invalid PCI device registry path.".into());
     }
     Ok(())
+}
+
+fn locate_present_devnode(pnp_instance_id: &str) -> Option<u32> {
+    let wide = to_wide_null(pnp_instance_id);
+    unsafe {
+        let mut devinst = 0u32;
+        if CM_Locate_DevNodeW(
+            &mut devinst,
+            PCWSTR(wide.as_ptr()),
+            CM_LOCATE_DEVNODE_NORMAL,
+        ) == CR_SUCCESS
+        {
+            Some(devinst)
+        } else {
+            None
+        }
+    }
+}
+
+fn read_devnode_property_string(devinst: u32, prop_key: &DEVPROPKEY) -> Option<String> {
+    unsafe {
+        let mut prop_type = DEVPROPTYPE(0);
+        let mut size = 0u32;
+        let _ = CM_Get_DevNode_PropertyW(devinst, prop_key, &mut prop_type, None, &mut size, 0);
+        if size < 2 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let cr = CM_Get_DevNode_PropertyW(
+            devinst,
+            prop_key,
+            &mut prop_type,
+            Some(buf.as_mut_ptr()),
+            &mut size,
+            0,
+        );
+        if cr != CR_SUCCESS || prop_type != DEVPROP_TYPE_STRING {
+            return None;
+        }
+        let u16s: Vec<u16> = buf[..(size as usize).min(buf.len())]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&w| w != 0)
+            .collect();
+        let text = String::from_utf16_lossy(&u16s).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+}
+
+fn read_devnode_property_u32(devinst: u32, prop_key: &DEVPROPKEY) -> Option<u32> {
+    unsafe {
+        let mut prop_type = DEVPROPTYPE(0);
+        let mut val = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let cr = CM_Get_DevNode_PropertyW(
+            devinst,
+            prop_key,
+            &mut prop_type,
+            Some((&mut val as *mut u32).cast()),
+            &mut size,
+            0,
+        );
+        if cr == CR_SUCCESS && prop_type == DEVPROP_TYPE_UINT32 && size >= 4 {
+            Some(val)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn detect_resizable_bar(pnp_instance_id: &str) -> (Option<bool>, Option<u64>) {
@@ -720,11 +873,26 @@ fn clean_inf_display_name(raw: &str) -> String {
     } else {
         trimmed
     };
-    if let Some((head, _)) = after_inf.split_once(";(") {
-        head.trim().to_string()
+    let head = if let Some((h, _)) = after_inf.split_once(";(") {
+        h.trim()
     } else {
-        after_inf.to_string()
-    }
+        after_inf
+    };
+    // Strip unresolved INF format placeholders like "%1", "%2", "%3" and double spaces
+    let cleaned: String = head
+        .split_whitespace()
+        .filter(|tok| {
+            !(tok.starts_with('%')
+                && tok.len() <= 3
+                && tok[1..].bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    cleaned
+        .replace(" — (", " (")
+        .replace("  ", " ")
+        .trim()
+        .to_string()
 }
 
 fn enumerate_subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>, String> {
@@ -828,6 +996,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validate_pci_subkey_strict_format() {
+        assert!(validate_pci_subkey(
+            "SYSTEM\\CurrentControlSet\\Enum\\PCI\\VEN_10DE&DEV_2803\\4&1234&0&0008"
+        )
+        .is_ok());
+        assert!(validate_pci_subkey("SYSTEM\\CurrentControlSet\\Enum\\PCI\\..\\Control").is_err());
+        assert!(validate_pci_subkey("SYSTEM\\CurrentControlSet\\Enum\\PCI\\ONLYONE").is_err());
+        assert!(validate_pci_subkey("SYSTEM\\CurrentControlSet\\Enum\\PCI\\A\\B\\C").is_err());
+        assert!(validate_pci_subkey("HKLM\\SYSTEM\\Other").is_err());
+    }
+
+    #[test]
     fn live_pci_devices_and_gaming_features_scan() {
         let devices = scan_pci_devices().expect("scan_pci_devices should succeed");
         println!(
@@ -836,7 +1016,7 @@ mod tests {
         );
         for d in &devices {
             println!(
-                "  [{:?}] {} (VEN_{} DEV_{}, svc={}) | MSI={:?} | Policy={:?} | Override={:?} | ActiveTarget={:?} | ReBAR={:?} ({:?} MB)",
+                "  [{:?}] {} (VEN_{} DEV_{}, svc={}) | MSI={:?} | Policy={:?} | Override={:?} | ActiveTarget={:?} | ReBAR={:?} ({:?} MB) | PCIe=Gen{:?}x{:?}/Gen{:?}x{:?}",
                 d.category,
                 d.name,
                 d.vendor_id,
@@ -847,7 +1027,11 @@ mod tests {
                 d.assignment_mask.map(|m| format!("0x{:X}", m)),
                 d.active_target_mask.map(|m| format!("0x{:X}", m)),
                 d.resizable_bar_enabled,
-                d.largest_bar_mb
+                d.largest_bar_mb,
+                d.pcie_link_speed,
+                d.pcie_link_width,
+                d.pcie_max_link_speed,
+                d.pcie_max_link_width
             );
         }
 

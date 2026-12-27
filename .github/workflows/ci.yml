@@ -7,6 +7,38 @@ on:
     branches: ["main"]
 
 jobs:
+  verify-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Frontend Dependencies
+        run: npm ci
+
+      - name: TypeScript Typecheck
+        run: npm run typecheck
+
+      - name: Build Frontend
+        run: npm run build
+
+      - name: Frame-Time CSV Parser Tests
+        run: node --experimental-strip-types scripts/test_frametime_parser.mjs
+
+      - name: Main Bundle Size Guard (< 500 KiB)
+        shell: bash
+        run: |
+          MAIN_JS=$(ls dist/assets/index-*.js | head -n1)
+          SIZE=$(wc -c < "$MAIN_JS")
+          echo "Main bundle: $MAIN_JS ($SIZE bytes)"
+          test "$SIZE" -lt 512000
+
   verify-windows:
     runs-on: windows-latest
     steps:
@@ -31,6 +63,15 @@ jobs:
 
       - name: Install Frontend Dependencies
         run: npm ci
+
+      - name: Zero-PowerShell Runtime Guard
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path "src-tauri/src/**/*.rs","src-tauri/src/*.rs" -Pattern "powershell\.exe" -ErrorAction SilentlyContinue
+          if ($hits) {
+            $hits | Format-Table -AutoSize
+            throw "Unexpected powershell.exe call found in src-tauri/src!"
+          }
 
       - name: TypeScript Typecheck
         run: npm run typecheck

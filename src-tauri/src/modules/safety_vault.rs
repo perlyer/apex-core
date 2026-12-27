@@ -6,12 +6,13 @@ use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_SUCCESS, HANDLE, HWND,
 };
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -19,15 +20,77 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
-    PROCESS_SYNCHRONIZE,
+    CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    WaitForSingleObject, PROCESS_SYNCHRONIZE,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, ShellExecuteW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    FindWindowW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
 };
 
 const MAX_IN_MEMORY_LOGS: usize = 500;
+const MAX_AUDIT_LOG_BYTES: u64 = 512 * 1024;
+
+pub(crate) fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn validate_snapshot_filename(filename: &str) -> Result<(), String> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed.starts_with("snapshot_")
+        || !trimmed.ends_with(".json")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("Invalid backup snapshot filename: {filename}"));
+    }
+    Ok(())
+}
+
+pub fn decode_oem_or_utf8(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&u| u != 0)
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    // Fall back to Windows OEM code page (e.g. CP866 on Russian Windows)
+    unsafe {
+        let needed = MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, bytes, None);
+        let flags = if needed > 0 {
+            MB_ERR_INVALID_CHARS
+        } else {
+            windows::Win32::Globalization::MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0)
+        };
+        let len = MultiByteToWideChar(CP_OEMCP, flags, bytes, None);
+        if len > 0 {
+            let mut wide = vec![0u16; len as usize];
+            let written = MultiByteToWideChar(CP_OEMCP, flags, bytes, Some(&mut wide));
+            if written > 0 {
+                wide.truncate(written as usize);
+                return String::from_utf16_lossy(&wide);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
@@ -56,6 +119,7 @@ impl RegistryHive {
 #[serde(tag = "kind", content = "value")]
 pub enum RegistryValueData {
     Dword(u32),
+    Qword(u64),
     Binary(Vec<u8>),
     String(String),
 }
@@ -64,6 +128,7 @@ impl RegistryValueData {
     pub fn display_summary(&self) -> String {
         match self {
             Self::Dword(v) => format!("REG_DWORD = {} (0x{:X})", v, v),
+            Self::Qword(v) => format!("REG_QWORD = {} (0x{:X})", v, v),
             Self::Binary(bytes) => {
                 let hex: Vec<String> = bytes.iter().map(|b| format!("{:02X}", b)).collect();
                 format!("REG_BINARY [{}]", hex.join(" "))
@@ -71,6 +136,17 @@ impl RegistryValueData {
             Self::String(s) => format!("REG_SZ = \"{}\"", s),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PowerSettingBackupEntry {
+    pub id: String,
+    pub scheme_guid: String,
+    pub subgroup_guid: String,
+    pub setting_guid: String,
+    pub original_ac_index: u32,
+    pub captured_at: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -112,6 +188,8 @@ pub struct SafetyStatus {
     pub backups_dir: String,
     pub snapshot_count: usize,
     pub baseline_entry_count: usize,
+    #[serde(default)]
+    pub power_baseline_count: usize,
     pub total_logs: usize,
 }
 
@@ -131,8 +209,10 @@ struct VaultInner {
     base_dir: PathBuf,
     backups_dir: PathBuf,
     baseline_path: PathBuf,
+    power_baseline_path: PathBuf,
     audit_log_path: PathBuf,
     baseline: Vec<RegistryBackupEntry>,
+    power_baseline: Vec<PowerSettingBackupEntry>,
     logs: VecDeque<AuditLogEntry>,
     next_log_seq: u64,
 }
@@ -152,6 +232,7 @@ impl SafetyVault {
         let _ = fs::create_dir_all(&backups_dir);
 
         let baseline_path = backups_dir.join("baseline.json");
+        let power_baseline_path = backups_dir.join("power_baseline.json");
         let audit_log_path = backups_dir.join("audit_log.jsonl");
 
         let baseline: Vec<RegistryBackupEntry> = fs::read_to_string(&baseline_path)
@@ -159,7 +240,18 @@ impl SafetyVault {
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
 
+        let power_baseline: Vec<PowerSettingBackupEntry> = fs::read_to_string(&power_baseline_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+
         let mut logs = VecDeque::with_capacity(MAX_IN_MEMORY_LOGS);
+        let mut needs_rotation = false;
+        if let Ok(meta) = fs::metadata(&audit_log_path) {
+            if meta.len() > MAX_AUDIT_LOG_BYTES {
+                needs_rotation = true;
+            }
+        }
         if let Ok(raw) = fs::read_to_string(&audit_log_path) {
             for line in raw.lines().filter(|l| !l.trim().is_empty()) {
                 if let Ok(entry) = serde_json::from_str::<AuditLogEntry>(line) {
@@ -169,6 +261,9 @@ impl SafetyVault {
                     logs.push_back(entry);
                 }
             }
+        }
+        if needs_rotation {
+            rewrite_audit_log_locked(&audit_log_path, &logs);
         }
 
         let elevated = is_elevated();
@@ -181,8 +276,10 @@ impl SafetyVault {
                 base_dir,
                 backups_dir,
                 baseline_path,
+                power_baseline_path,
                 audit_log_path,
                 baseline,
+                power_baseline,
                 logs,
                 next_log_seq,
             }),
@@ -192,12 +289,11 @@ impl SafetyVault {
             "safety",
             "Session Initialized",
             "OpenProcessToken + GetTokenInformation(TokenElevation)",
-            !elevated,
+            false,
             true,
             format!(
-                "Admin elevation: {}. Dry-Run Mode defaults to {}.",
-                if elevated { "ACTIVE" } else { "STANDARD USER" },
-                if !elevated { "ON" } else { "OFF" }
+                "Admin elevation: {}. Mode: Live (Safety Vault auto-backup active; Dry-Run toggleable anytime).",
+                if elevated { "ACTIVE" } else { "STANDARD USER" }
             ),
         );
 
@@ -205,20 +301,20 @@ impl SafetyVault {
     }
 
     pub fn base_dir(&self) -> PathBuf {
-        self.inner.lock().expect("vault mutex").base_dir.clone()
+        lock_or_recover(&self.inner).base_dir.clone()
     }
 
     pub fn is_dry_run(&self) -> bool {
-        self.inner.lock().expect("vault mutex").dry_run
+        lock_or_recover(&self.inner).dry_run
     }
 
     pub fn is_admin(&self) -> bool {
-        self.inner.lock().expect("vault mutex").is_elevated
+        lock_or_recover(&self.inner).is_elevated
     }
 
     pub fn set_dry_run(&self, enabled: bool) -> SafetyStatus {
         {
-            let mut inner = self.inner.lock().expect("vault mutex");
+            let mut inner = lock_or_recover(&self.inner);
             inner.dry_run = enabled;
         }
         self.record_log(
@@ -243,7 +339,7 @@ impl SafetyVault {
     }
 
     pub fn get_status(&self) -> SafetyStatus {
-        let inner = self.inner.lock().expect("vault mutex");
+        let inner = lock_or_recover(&self.inner);
         let snapshot_count = count_snapshot_files(&inner.backups_dir);
         SafetyStatus {
             is_elevated: inner.is_elevated,
@@ -251,19 +347,44 @@ impl SafetyVault {
             backups_dir: inner.backups_dir.to_string_lossy().to_string(),
             snapshot_count,
             baseline_entry_count: inner.baseline.len(),
+            power_baseline_count: inner.power_baseline.len(),
             total_logs: inner.logs.len(),
         }
     }
 
     pub fn get_logs(&self) -> Vec<AuditLogEntry> {
-        let inner = self.inner.lock().expect("vault mutex");
+        let inner = lock_or_recover(&self.inner);
         inner.logs.iter().cloned().rev().collect()
     }
 
     pub fn clear_logs(&self) {
-        let mut inner = self.inner.lock().expect("vault mutex");
+        let mut inner = lock_or_recover(&self.inner);
         inner.logs.clear();
         let _ = fs::write(&inner.audit_log_path, "");
+    }
+
+    pub fn record_power_baseline(&self, entry: PowerSettingBackupEntry) -> Result<(), String> {
+        let mut inner = lock_or_recover(&self.inner);
+        if inner.power_baseline.iter().any(|e| e.id == entry.id) {
+            return Ok(());
+        }
+        let _ = fs::create_dir_all(&inner.backups_dir);
+        inner.power_baseline.push(entry);
+        let json = serde_json::to_string_pretty(&inner.power_baseline)
+            .map_err(|e| format!("Failed to serialize power_baseline.json: {e}"))?;
+        fs::write(&inner.power_baseline_path, json)
+            .map_err(|e| format!("Failed to write power_baseline.json: {e}"))
+    }
+
+    pub fn get_power_baseline(&self) -> Vec<PowerSettingBackupEntry> {
+        lock_or_recover(&self.inner).power_baseline.clone()
+    }
+
+    pub fn clear_power_baseline(&self) -> Result<(), String> {
+        let mut inner = lock_or_recover(&self.inner);
+        inner.power_baseline.clear();
+        let _ = fs::write(&inner.power_baseline_path, "[]");
+        Ok(())
     }
 
     pub fn record_log(
@@ -275,7 +396,7 @@ impl SafetyVault {
         success: bool,
         details: String,
     ) {
-        let mut inner = self.inner.lock().expect("vault mutex");
+        let mut inner = lock_or_recover(&self.inner);
         let seq = inner.next_log_seq;
         inner.next_log_seq += 1;
 
@@ -295,7 +416,12 @@ impl SafetyVault {
         }
         inner.logs.push_back(entry.clone());
 
-        if let Ok(line) = serde_json::to_string(&entry) {
+        let too_large = fs::metadata(&inner.audit_log_path)
+            .map(|m| m.len() > MAX_AUDIT_LOG_BYTES)
+            .unwrap_or(false);
+        if too_large {
+            rewrite_audit_log_locked(&inner.audit_log_path, &inner.logs);
+        } else if let Ok(line) = serde_json::to_string(&entry) {
             if let Ok(mut file) = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -307,7 +433,7 @@ impl SafetyVault {
     }
 
     pub fn list_snapshots(&self) -> Vec<BackupSnapshot> {
-        let inner = self.inner.lock().expect("vault mutex");
+        let inner = lock_or_recover(&self.inner);
         let mut snapshots = Vec::new();
         if let Ok(entries) = fs::read_dir(&inner.backups_dir) {
             for entry in entries.flatten() {
@@ -363,11 +489,25 @@ impl SafetyVault {
         entry: RegistryBackupEntry,
         snapshot_description: &str,
     ) -> Result<String, String> {
-        let mut inner = self.inner.lock().expect("vault mutex");
+        self.persist_backup_entries(vec![entry], snapshot_description)
+    }
+
+    pub fn persist_backup_entries(
+        &self,
+        entries: Vec<RegistryBackupEntry>,
+        snapshot_description: &str,
+    ) -> Result<String, String> {
+        let mut inner = lock_or_recover(&self.inner);
         let _ = fs::create_dir_all(&inner.backups_dir);
 
-        if !inner.baseline.iter().any(|e| e.id == entry.id) {
-            inner.baseline.push(entry.clone());
+        let mut baseline_dirty = false;
+        for entry in &entries {
+            if !inner.baseline.iter().any(|e| e.id == entry.id) {
+                inner.baseline.push(entry.clone());
+                baseline_dirty = true;
+            }
+        }
+        if baseline_dirty {
             let baseline_json = serde_json::to_string_pretty(&inner.baseline)
                 .map_err(|e| format!("Failed to serialize baseline: {e}"))?;
             fs::write(&inner.baseline_path, baseline_json)
@@ -397,8 +537,10 @@ impl SafetyVault {
             }
         };
 
-        if !snapshot.entries.iter().any(|e| e.id == entry.id) {
-            snapshot.entries.push(entry);
+        for entry in entries {
+            if !snapshot.entries.iter().any(|e| e.id == entry.id) {
+                snapshot.entries.push(entry);
+            }
         }
 
         let snap_json = serde_json::to_string_pretty(&snapshot)
@@ -407,6 +549,96 @@ impl SafetyVault {
             .map_err(|e| format!("Failed to write snapshot file: {e}"))?;
 
         Ok(filename)
+    }
+
+    /// Writes multiple registry values under a single atomic backup snapshot.
+    pub fn write_registry_batch_guarded(
+        &self,
+        module: &str,
+        action: &str,
+        snapshot_description: &str,
+        writes: &[(RegistryHive, &str, &str, RegistryValueData, &str)],
+    ) -> Result<bool, String> {
+        let dry_run = self.is_dry_run();
+        if dry_run {
+            for (hive, subkey, value_name, new_value, _) in writes {
+                let full_path = format!("{}\\{}\\{}", hive.as_str(), subkey, value_name);
+                let current_preview = read_registry_value_raw(*hive, subkey, value_name)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.display_summary())
+                    .unwrap_or_else(|| "<not set>".to_string());
+                self.record_log(
+                    module,
+                    action,
+                    &full_path,
+                    true,
+                    true,
+                    format!(
+                        "[SIMULATED] Would backup current ({}) and set {}",
+                        current_preview,
+                        new_value.display_summary()
+                    ),
+                );
+            }
+            return Ok(true);
+        }
+
+        let needs_admin = writes.iter().any(|(hive, ..)| *hive == RegistryHive::Hklm);
+        if needs_admin && !self.is_admin() {
+            let msg = "Administrator privileges required to modify HKLM registry keys. Enable Dry-Run Mode or Relaunch as Administrator.".to_string();
+            self.record_log(
+                module,
+                action,
+                snapshot_description,
+                false,
+                false,
+                msg.clone(),
+            );
+            return Err(msg);
+        }
+
+        let mut backup_entries = Vec::with_capacity(writes.len());
+        for (hive, subkey, value_name, _, desc) in writes {
+            let current = read_registry_value_raw(*hive, subkey, value_name)?;
+            backup_entries.push(RegistryBackupEntry {
+                id: format!(
+                    "{}\\{}\\{}",
+                    hive.as_str(),
+                    subkey.to_ascii_lowercase(),
+                    value_name.to_ascii_lowercase()
+                ),
+                hive: *hive,
+                subkey: (*subkey).to_string(),
+                value_name: (*value_name).to_string(),
+                existed: current.is_some(),
+                original_value: current,
+                captured_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                description: (*desc).to_string(),
+            });
+        }
+        self.persist_backup_entries(backup_entries, snapshot_description)?;
+
+        for (hive, subkey, value_name, new_value, _) in writes {
+            let full_path = format!("{}\\{}\\{}", hive.as_str(), subkey, value_name);
+            match write_registry_value_raw(*hive, subkey, value_name, new_value) {
+                Ok(()) => {
+                    self.record_log(
+                        module,
+                        action,
+                        &full_path,
+                        false,
+                        true,
+                        format!("Wrote {} (snapshot saved)", new_value.display_summary()),
+                    );
+                }
+                Err(err) => {
+                    self.record_log(module, action, &full_path, false, false, err.clone());
+                    return Err(err);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Executes a guarded Registry write:
@@ -534,7 +766,7 @@ impl SafetyVault {
 
     pub fn revert_all_to_defaults(&self) -> Result<RevertReport, String> {
         let (dry_run, is_elevated, entries) = {
-            let inner = self.inner.lock().expect("vault mutex");
+            let inner = lock_or_recover(&self.inner);
             (inner.dry_run, inner.is_elevated, inner.baseline.clone())
         };
 
@@ -547,8 +779,9 @@ impl SafetyVault {
     }
 
     pub fn restore_snapshot(&self, filename: &str) -> Result<RevertReport, String> {
+        validate_snapshot_filename(filename)?;
         let (dry_run, is_elevated, snap_path) = {
-            let inner = self.inner.lock().expect("vault mutex");
+            let inner = lock_or_recover(&self.inner);
             (
                 inner.dry_run,
                 inner.is_elevated,
@@ -685,6 +918,26 @@ impl Default for SafetyVault {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn rewrite_audit_log_locked(path: &Path, logs: &VecDeque<AuditLogEntry>) {
+    let mut content = String::new();
+    for entry in logs {
+        if let Ok(line) = serde_json::to_string(entry) {
+            content.push_str(&line);
+            content.push('\n');
+        }
+    }
+    let _ = fs::write(path, content);
+}
+
+pub fn consume_reveal_flag(base_dir: &Path) -> bool {
+    let flag = base_dir.join("reveal.flag");
+    if flag.exists() {
+        let _ = fs::remove_file(&flag);
+        return true;
+    }
+    false
 }
 
 pub fn resolve_app_data_dir() -> PathBuf {
@@ -893,6 +1146,11 @@ pub fn try_acquire_single_instance(wait_for_relaunch: bool) -> Option<SingleInst
             }
         }
     }
+    // Cross-privilege fallback: if the running instance is elevated and UIPI blocks
+    // ShowWindow/SetForegroundWindow, signal it via a local flag file.
+    let dir = resolve_app_data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("reveal.flag"), Local::now().to_rfc3339());
     None
 }
 
@@ -1027,7 +1285,7 @@ fn query_scheduled_task_info() -> Option<(bool, Option<String>)> {
     if !out.status.success() {
         return None;
     }
-    let xml = String::from_utf8_lossy(&out.stdout);
+    let xml = decode_oem_or_utf8(&out.stdout);
     Some(parse_task_xml_info(&xml))
 }
 
@@ -1078,10 +1336,35 @@ fn write_utf16_le_bom(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, bytes).map_err(|e| format!("Failed to write task XML: {e}"))
 }
 
+pub fn run_elevated_process(exe: &str, params: &str, timeout_ms: u32) -> Result<u32, String> {
+    let exe_w = to_wide_null(exe);
+    let params_w = to_wide_null(params);
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: w!("runas"),
+            lpFile: PCWSTR(exe_w.as_ptr()),
+            lpParameters: PCWSTR(params_w.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        ShellExecuteExW(&mut sei).map_err(|e| format!("ShellExecuteExW(runas) failed: {e}"))?;
+        if sei.hProcess.is_invalid() || sei.hProcess.0.is_null() {
+            return Err("Elevated process handle was not returned.".to_string());
+        }
+        let _ = WaitForSingleObject(sei.hProcess, timeout_ms);
+        let mut exit_code = 1u32;
+        let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        let _ = CloseHandle(sei.hProcess);
+        Ok(exit_code)
+    }
+}
+
 fn run_schtasks_create(xml_path: &Path, is_admin: bool) -> Result<(), String> {
     let xml_str = normalize_win_path(xml_path);
-    let out = if is_admin {
-        Command::new("schtasks.exe")
+    if is_admin {
+        let out = Command::new("schtasks.exe")
             .args([
                 "/Create",
                 "/TN",
@@ -1092,65 +1375,53 @@ fn run_schtasks_create(xml_path: &Path, is_admin: bool) -> Result<(), String> {
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|e| format!("Failed to run schtasks.exe: {e}"))?
+            .map_err(|e| format!("Failed to run schtasks.exe: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Failed to create autostart scheduled task.".to_string()
+            } else {
+                format!("Failed to create autostart scheduled task: {stderr}")
+            });
+        }
     } else {
-        Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "$p = Start-Process -FilePath 'schtasks.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('/Create','/TN','ApexCore','/XML',$env:APEX_TASK_XML,'/F'); exit $p.ExitCode",
-            ])
-            .env("APEX_TASK_XML", &xml_str)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Failed to request UAC for Task Scheduler: {e}"))?
-    };
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
+        let params = format!(
+            "/Create /TN \"{}\" /XML \"{}\" /F",
+            AUTOSTART_TASK_NAME, xml_str
+        );
+        let code = run_elevated_process("schtasks.exe", &params, 30_000).map_err(|_| {
             "Administrator permission (UAC) is required to enable elevated Windows Autostart."
                 .to_string()
-        } else {
-            format!("Failed to create autostart scheduled task: {stderr}")
-        });
+        })?;
+        if code != 0 {
+            return Err(format!(
+                "Failed to create autostart scheduled task (exit code {code})."
+            ));
+        }
     }
     Ok(())
 }
 
 fn run_schtasks_delete(is_admin: bool) -> Result<(), String> {
-    let out = if is_admin {
-        Command::new("schtasks.exe")
+    let code = if is_admin {
+        let out = Command::new("schtasks.exe")
             .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|e| format!("Failed to run schtasks.exe: {e}"))?
+            .map_err(|e| format!("Failed to run schtasks.exe: {e}"))?;
+        out.status.code().unwrap_or(1) as u32
     } else {
-        Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "$p = Start-Process -FilePath 'schtasks.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('/Delete','/TN','ApexCore','/F'); exit $p.ExitCode",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Failed to request UAC to remove Task Scheduler entry: {e}"))?
-    };
-
-    if !out.status.success() && query_scheduled_task_info().is_some() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
+        let params = format!("/Delete /TN \"{}\" /F", AUTOSTART_TASK_NAME);
+        run_elevated_process("schtasks.exe", &params, 30_000).map_err(|_| {
             "Administrator permission (UAC) is required to remove the elevated autostart task."
                 .to_string()
-        } else {
-            format!("Failed to delete autostart scheduled task: {stderr}")
-        });
+        })?
+    };
+
+    if code != 0 && query_scheduled_task_info().is_some() {
+        return Err(format!(
+            "Failed to delete autostart scheduled task (exit code {code})."
+        ));
     }
     Ok(())
 }
@@ -1186,7 +1457,8 @@ impl SafetyVault {
 
             let xml_content =
                 build_autostart_task_xml(&exe_str, &dir_str, &current_windows_user_id());
-            let xml_path = std::env::temp_dir().join("ApexCore_autostart_task.xml");
+            let xml_path =
+                std::env::temp_dir().join(format!("ApexCore_autostart_{}.xml", std::process::id()));
             write_utf16_le_bom(&xml_path, &xml_content)?;
             let create_res = run_schtasks_create(&xml_path, self.is_admin());
             let _ = fs::remove_file(&xml_path);
@@ -1373,7 +1645,12 @@ pub fn read_registry_value_raw(
                 let v = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
                 RegistryValueData::Dword(v)
             }
-            REG_QWORD if buf.len() >= 8 => RegistryValueData::Binary(buf),
+            REG_QWORD if buf.len() >= 8 => {
+                let v = u64::from_le_bytes([
+                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+                ]);
+                RegistryValueData::Qword(v)
+            }
             REG_SZ => {
                 let u16s: Vec<u16> = buf
                     .as_chunks::<2>()
@@ -1424,6 +1701,7 @@ pub fn write_registry_value_raw(
 
         let (reg_type, bytes): (REG_VALUE_TYPE, Vec<u8>) = match data {
             RegistryValueData::Dword(v) => (REG_DWORD, v.to_le_bytes().to_vec()),
+            RegistryValueData::Qword(v) => (REG_QWORD, v.to_le_bytes().to_vec()),
             RegistryValueData::Binary(b) => (REG_BINARY, b.clone()),
             RegistryValueData::String(s) => {
                 let wide = to_wide_null(s);
@@ -1609,6 +1887,16 @@ mod tests {
             normalize_win_path(Path::new(r"G:\ApexCore\ApexCore.exe")),
             r"G:\ApexCore\ApexCore.exe"
         );
+    }
+
+    #[test]
+    fn validate_snapshot_filename_blocks_traversal() {
+        assert!(validate_snapshot_filename("snapshot_20261227_120000.json").is_ok());
+        assert!(validate_snapshot_filename("../baseline.json").is_err());
+        assert!(validate_snapshot_filename("..\\baseline.json").is_err());
+        assert!(validate_snapshot_filename("foo/snapshot_1.json").is_err());
+        assert!(validate_snapshot_filename("baseline.json").is_err());
+        assert!(validate_snapshot_filename("snapshot_bad;cmd.json").is_err());
     }
 
     #[test]

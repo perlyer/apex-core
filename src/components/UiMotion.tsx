@@ -1,4 +1,5 @@
 import { useEffect, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 
 export const APEX_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
@@ -39,16 +40,16 @@ export function AnimatedModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
-  return (
+  const modalTree = (
     <AnimatePresence>
       {open && (
         <motion.div
           initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
+          animate={{ opacity: 1, pointerEvents: "auto" }}
+          exit={{ opacity: 0, pointerEvents: "none" }}
           transition={{ duration: 0.18, ease: APEX_EASE }}
           onClick={onClose}
-          className="fixed inset-0 z-50 bg-black/72 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-[80] bg-black/72 backdrop-blur-sm flex items-center justify-center p-4"
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.94, y: 12 }}
@@ -64,6 +65,11 @@ export function AnimatedModal({
       )}
     </AnimatePresence>
   );
+
+  if (typeof document === "undefined") {
+    return modalTree;
+  }
+  return createPortal(modalTree, document.body);
 }
 
 interface ToggleSwitchProps {

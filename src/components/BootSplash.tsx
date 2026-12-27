@@ -9,7 +9,7 @@ export function BootSplash({ cpuName }: { cpuName?: string }) {
       initial={{ opacity: 1 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0, transition: { duration: 0.28, ease: "easeOut" } }}
-      className="fixed inset-0 z-[100] bg-[#090A0D] apex-dot-grid flex flex-col items-center justify-center gap-4 select-none"
+      className="fixed inset-0 z-[120] bg-[#090A0D] apex-dot-grid flex flex-col items-center justify-center gap-4 select-none"
     >
       <motion.div
         initial={{ scale: 0.9, opacity: 0 }}

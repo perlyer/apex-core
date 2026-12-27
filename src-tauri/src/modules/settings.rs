@@ -1,12 +1,23 @@
 use crate::modules::cpu_manager::WatchdogRule;
 use crate::modules::memory_timer::AutoPurgeConfig;
-use crate::modules::safety_vault::{normalize_win_path, SafetyVault};
+use crate::modules::safety_vault::{
+    lock_or_recover, normalize_win_path, to_wide_null, wait_for_pid_exit, SafetyVault,
+};
 use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+};
 
 pub const GITHUB_REPO_URL: &str = "https://github.com/perlyer/apex-core";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/perlyer/apex-core/releases";
@@ -17,6 +28,8 @@ pub const PROFILE_SCHEMA_VERSION: u32 = 1;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_PROFILE_JSON_BYTES: usize = 2_000_000;
 const MIN_INSTALLER_SIZE_BYTES: usize = 100_000;
+const MAX_DOWNLOAD_BYTES: usize = 150 * 1024 * 1024;
+const MAX_SESSION_HISTORY: usize = 20;
 
 fn default_true() -> bool {
     true
@@ -62,6 +75,10 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub auto_install_updates: bool,
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub auto_battery_saver: bool,
 }
 
 impl Default for AppSettings {
@@ -81,6 +98,8 @@ impl Default for AppSettings {
             offload_exclusions: Vec::new(),
             auto_check_updates: true,
             auto_install_updates: true,
+            onboarding_completed: true,
+            auto_battery_saver: true,
         }
     }
 }
@@ -236,6 +255,267 @@ pub struct UpdateProgressEvent {
     pub stage: String,
     pub message: String,
     pub latest_version: Option<String>,
+    #[serde(default)]
+    pub progress_pct: Option<u8>,
+    #[serde(default)]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub id: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub duration_secs: u64,
+    pub games_boosted: Vec<String>,
+    pub games_count: usize,
+    pub avg_dpc_pct: f32,
+    pub peak_dpc_pct: f32,
+    pub standby_reclaimed_mb: u64,
+    pub profile: String,
+    #[serde(default)]
+    pub dpc_samples: Vec<f32>,
+}
+
+pub fn downsample_dpc_samples(samples: &[f32], max_points: usize) -> Vec<f32> {
+    if samples.is_empty() || max_points == 0 {
+        return Vec::new();
+    }
+    if samples.len() <= max_points {
+        return samples.to_vec();
+    }
+    let mut out = Vec::with_capacity(max_points);
+    let n = samples.len();
+    for i in 0..max_points {
+        let start = i * n / max_points;
+        let end = ((i + 1) * n / max_points).max(start + 1).min(n);
+        let sum: f32 = samples[start..end].iter().copied().sum();
+        out.push(sum / ((end - start) as f32));
+    }
+    out
+}
+
+pub struct SessionHistoryState {
+    path: PathBuf,
+    inner: Mutex<Vec<SessionRecord>>,
+}
+
+impl SessionHistoryState {
+    pub fn new(base_dir: PathBuf) -> Self {
+        let path = base_dir.join("sessions.json");
+        let records: Vec<SessionRecord> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            inner: Mutex::new(records),
+        }
+    }
+
+    pub fn list(&self) -> Vec<SessionRecord> {
+        lock_or_recover(&self.inner).clone()
+    }
+
+    pub fn record(&self, rec: SessionRecord) {
+        let mut items = lock_or_recover(&self.inner);
+        items.insert(0, rec);
+        if items.len() > MAX_SESSION_HISTORY {
+            items.truncate(MAX_SESSION_HISTORY);
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&*items) {
+            let _ = fs::write(&self.path, json);
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut items = lock_or_recover(&self.inner);
+        items.clear();
+        let _ = fs::write(&self.path, "[]");
+    }
+}
+
+struct WinHttpHandle(*mut c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "Only HTTPS URLs are supported by the ApexCore updater.".to_string())?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err("URL missing host.".to_string());
+    }
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port in URL: {p}"))?;
+        (h.to_string(), port)
+    } else {
+        (authority.to_string(), 443u16)
+    };
+    Ok((host, port, path.to_string()))
+}
+
+fn winhttp_get<F>(
+    url: &str,
+    headers: &str,
+    timeout_ms: i32,
+    mut on_progress: F,
+) -> Result<(u16, Vec<u8>), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let (host, port, path) = parse_https_url(url)?;
+    let host_w = to_wide_null(&host);
+    let path_w = to_wide_null(&path);
+    let headers_w: Vec<u16> = headers.encode_utf16().collect();
+
+    unsafe {
+        let session = WinHttpHandle(WinHttpOpen(
+            w!("ApexCore/0.3.0"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err("WinHttpOpen failed.".to_string());
+        }
+
+        let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+        let policy_bytes = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes();
+        let _ = WinHttpSetOption(
+            Some(session.0.cast()),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&policy_bytes),
+        );
+
+        let connect = WinHttpHandle(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0));
+        if connect.0.is_null() {
+            return Err(format!("WinHttpConnect failed for {host}."));
+        }
+
+        let request = WinHttpHandle(WinHttpOpenRequest(
+            connect.0,
+            w!("GET"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ));
+        if request.0.is_null() {
+            return Err("WinHttpOpenRequest failed.".to_string());
+        }
+
+        let hdr_opt = if headers_w.is_empty() {
+            None
+        } else {
+            Some(headers_w.as_slice())
+        };
+        WinHttpSendRequest(request.0, hdr_opt, None, 0, 0, 0)
+            .map_err(|e| format!("WinHttpSendRequest failed: {e}"))?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut())
+            .map_err(|e| format!("WinHttpReceiveResponse failed: {e}"))?;
+
+        let mut status_code = 0u32;
+        let mut status_size = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_size,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("WinHttpQueryHeaders(status) failed: {e}"))?;
+
+        let mut cl_buf = [0u16; 64];
+        let mut cl_size = (cl_buf.len() * 2) as u32;
+        let total_bytes: Option<u64> = if WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(cl_buf.as_mut_ptr().cast()),
+            &mut cl_size,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+        {
+            let units = (cl_size as usize) / 2;
+            let text = String::from_utf16_lossy(&cl_buf[..units.min(cl_buf.len())]);
+            text.trim().trim_end_matches('\0').parse::<u64>().ok()
+        } else {
+            None
+        };
+
+        let mut body = Vec::new();
+        if let Some(t) = total_bytes {
+            if t <= MAX_DOWNLOAD_BYTES as u64 {
+                body.reserve(t as usize);
+            }
+        }
+        let mut buf = [0u8; 65536];
+        let mut last_report_bytes = 0u64;
+        let mut last_report_pct = 0u8;
+
+        loop {
+            let mut avail = 0u32;
+            WinHttpQueryDataAvailable(request.0, &mut avail)
+                .map_err(|e| format!("WinHttpQueryDataAvailable failed: {e}"))?;
+            if avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(buf.len()) as u32;
+            let mut read = 0u32;
+            WinHttpReadData(request.0, buf.as_mut_ptr().cast(), to_read, &mut read)
+                .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            if body.len().saturating_add(read as usize) > MAX_DOWNLOAD_BYTES {
+                return Err("Downloaded payload exceeds maximum safe size (150 MB).".to_string());
+            }
+            body.extend_from_slice(&buf[..read as usize]);
+
+            let downloaded = body.len() as u64;
+            let pct = total_bytes
+                .filter(|&t| t > 0)
+                .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+            let should_emit = match pct {
+                Some(p) => p >= last_report_pct.saturating_add(2) || p == 100,
+                None => downloaded.saturating_sub(last_report_bytes) >= 256 * 1024,
+            };
+            if should_emit {
+                last_report_bytes = downloaded;
+                if let Some(p) = pct {
+                    last_report_pct = p;
+                }
+                on_progress(downloaded, total_bytes);
+            }
+        }
+
+        on_progress(body.len() as u64, total_bytes);
+        Ok((status_code as u16, body))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,6 +536,200 @@ pub struct ApexCoreProfileBundle {
     pub settings: AppSettings,
     pub watchdog_rules: Vec<WatchdogRule>,
     pub auto_purge: AutoPurgeConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltinPresetInfo {
+    pub id: String,
+    pub name_en: String,
+    pub name_ru: String,
+    pub desc_en: String,
+    pub desc_ru: String,
+    pub badge: String,
+}
+
+pub fn list_builtin_presets() -> Vec<BuiltinPresetInfo> {
+    vec![
+        BuiltinPresetInfo {
+            id: "competitive_fps".to_string(),
+            name_en: "Competitive FPS".to_string(),
+            name_ru: "Киберспорт FPS".to_string(),
+            desc_en: "0.5 ms timer, High Perf power, smart game detect & aggressive background offload.".to_string(),
+            desc_ru: "Таймер 0.5 мс, High Perf питание, авто-детект игр и разгрузка фона.".to_string(),
+            badge: "0.5 MS".to_string(),
+        },
+        BuiltinPresetInfo {
+            id: "streaming_pc".to_string(),
+            name_en: "Streaming PC".to_string(),
+            name_ru: "Стрим / OBS".to_string(),
+            desc_en: "0.5 ms timer with Streamer Mode protecting OBS, Streamlabs, Discord & Voicemeeter.".to_string(),
+            desc_ru: "Таймер 0.5 мс + Режим стримера (защита OBS, Streamlabs, Discord и Voicemeeter).".to_string(),
+            badge: "OBS SAFE".to_string(),
+        },
+        BuiltinPresetInfo {
+            id: "dual_ccd_x3d".to_string(),
+            name_en: "Dual-CCD X3D".to_string(),
+            name_ru: "Ryzen X3D (2 CCD)".to_string(),
+            desc_en: "Tuned for 7900X3D/7950X3D/9950X3D: auto-routes games to 3D V-Cache CCD & offloads background.".to_string(),
+            desc_ru: "Для 7900X3D/7950X3D/9950X3D: игры на V-Cache CCD, фон — на второй CCD.".to_string(),
+            badge: "3D V-CACHE".to_string(),
+        },
+        BuiltinPresetInfo {
+            id: "silent_laptop".to_string(),
+            name_en: "Silent Laptop".to_string(),
+            name_ru: "Тихий ноутбук".to_string(),
+            desc_en: "1.0 ms timer, keeps OS power plan for lower thermals & battery savings.".to_string(),
+            desc_ru: "Таймер 1.0 мс, штатная схема питания для низкого нагрева и экономии батареи.".to_string(),
+            badge: "1.0 MS".to_string(),
+        },
+    ]
+}
+
+pub fn apply_builtin_preset_to_state(
+    preset_id: &str,
+    mut settings: AppSettings,
+    mut auto_purge: AutoPurgeConfig,
+) -> Result<(AppSettings, AutoPurgeConfig), String> {
+    match preset_id.trim() {
+        "competitive_fps" => {
+            settings.boost_profile = "esports".to_string();
+            settings.smart_game_detect = true;
+            settings.smart_background_offload = true;
+            settings.power_plan_boost = true;
+            settings.streamer_mode = false;
+            auto_purge.enabled = true;
+            auto_purge.standby_threshold_mb = 4096;
+            auto_purge.free_threshold_mb = 2048;
+            auto_purge.cooldown_secs = 60;
+            auto_purge.auto_during_watched_games = true;
+        }
+        "streaming_pc" => {
+            settings.boost_profile = "esports".to_string();
+            settings.smart_game_detect = true;
+            settings.smart_background_offload = true;
+            settings.power_plan_boost = true;
+            settings.streamer_mode = true;
+            auto_purge.enabled = true;
+            auto_purge.standby_threshold_mb = 6144;
+            auto_purge.free_threshold_mb = 2048;
+            auto_purge.cooldown_secs = 90;
+            auto_purge.auto_during_watched_games = true;
+        }
+        "dual_ccd_x3d" => {
+            settings.boost_profile = "esports".to_string();
+            settings.smart_game_detect = true;
+            settings.smart_background_offload = true;
+            settings.power_plan_boost = true;
+            settings.auto_boost_enabled = true;
+            auto_purge.enabled = true;
+            auto_purge.standby_threshold_mb = 4096;
+            auto_purge.free_threshold_mb = 2048;
+            auto_purge.cooldown_secs = 60;
+            auto_purge.auto_during_watched_games = true;
+        }
+        "silent_laptop" => {
+            settings.boost_profile = "laptop".to_string();
+            settings.smart_game_detect = true;
+            settings.smart_background_offload = false;
+            settings.power_plan_boost = false;
+            settings.streamer_mode = false;
+            auto_purge.enabled = true;
+            auto_purge.standby_threshold_mb = 6144;
+            auto_purge.free_threshold_mb = 1536;
+            auto_purge.cooldown_secs = 120;
+            auto_purge.auto_during_watched_games = true;
+        }
+        other => return Err(format!("Unknown built-in preset: {other}")),
+    }
+    Ok((settings, auto_purge))
+}
+
+const SHARE_CODE_PREFIX: &str = "APEX1:";
+const MAX_SHARE_CODE_LEN: usize = 65_536;
+const B64_URL_CHARS: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(B64_URL_CHARS[(b0 >> 2) as usize] as char);
+        out.push(B64_URL_CHARS[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(B64_URL_CHARS[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if i + 2 < input.len() {
+            out.push(B64_URL_CHARS[(b2 & 0x3F) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+fn b64url_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'-' | b'+' => Some(62),
+        b'_' | b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn b64url_decode(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned = input.trim().trim_end_matches('=');
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rem = bytes.len() - i;
+        if rem == 1 {
+            return Err("Invalid share code encoding length.".to_string());
+        }
+        let v0 = b64url_val(bytes[i]).ok_or("Invalid base64url character in share code.")?;
+        let v1 = b64url_val(bytes[i + 1]).ok_or("Invalid base64url character in share code.")?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if rem >= 3 {
+            let v2 =
+                b64url_val(bytes[i + 2]).ok_or("Invalid base64url character in share code.")?;
+            out.push(((v1 & 0x0F) << 4) | (v2 >> 2));
+            if rem >= 4 {
+                let v3 =
+                    b64url_val(bytes[i + 3]).ok_or("Invalid base64url character in share code.")?;
+                out.push(((v2 & 0x03) << 6) | v3);
+            }
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+pub fn encode_share_code(bundle: &ApexCoreProfileBundle) -> Result<String, String> {
+    let json =
+        serde_json::to_vec(bundle).map_err(|e| format!("Failed to serialize share bundle: {e}"))?;
+    let code = format!("{SHARE_CODE_PREFIX}{}", b64url_encode(&json));
+    if code.len() > MAX_SHARE_CODE_LEN {
+        return Err("Profile is too large for a share code (use JSON export instead).".to_string());
+    }
+    Ok(code)
+}
+
+pub fn decode_share_code(code: &str) -> Result<ApexCoreProfileBundle, String> {
+    let trimmed = code.trim();
+    if trimmed.len() > MAX_SHARE_CODE_LEN {
+        return Err("Share code exceeds maximum allowed length (64 KB).".to_string());
+    }
+    let payload = trimmed
+        .strip_prefix(SHARE_CODE_PREFIX)
+        .ok_or_else(|| "Share code must start with 'APEX1:'.".to_string())?;
+    let decoded = b64url_decode(payload)?;
+    let raw_json =
+        String::from_utf8(decoded).map_err(|_| "Share code payload is not valid UTF-8.")?;
+    parse_and_validate_profile_json(&raw_json)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -517,73 +991,17 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
         install_kind: kind_str.clone(),
     };
 
-    let prefer_flag = if prefer_portable { "$true" } else { "$false" };
-    let script = format!(
-        concat!(
-            "$ProgressPreference='SilentlyContinue'; ",
-            "$preferPortable={}; ",
-            "try {{ ",
-            "$hdr = @{{ 'User-Agent' = 'ApexCore/{}'; 'Accept' = 'application/vnd.github+json' }}; ",
-            "$r = Invoke-RestMethod -Uri 'https://api.github.com/repos/perlyer/apex-core/releases/latest' -Headers $hdr -TimeoutSec 6; ",
-            "$assets = @($r.assets); ",
-            "$asset = $null; ",
-            "if ($preferPortable) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*portable*.exe' }} | Select-Object -First 1 }}; ",
-            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*x64-setup.exe' }} | Select-Object -First 1 }}; ",
-            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*setup.exe' }} | Select-Object -First 1 }}; ",
-            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*.exe' }} | Select-Object -First 1 }}; ",
-            "if (-not $asset) {{ $asset = $assets | Where-Object {{ $_.name -ilike '*.msi' }} | Select-Object -First 1 }}; ",
-            "$digest = if ($asset -and $asset.digest) {{ [string]$asset.digest }} else {{ $null }}; ",
-            "$sums = $null; ",
-            "if ($asset -and -not $digest) {{ ",
-            "  $sa = $assets | Where-Object {{ $_.name -imatch 'sha256|checksum' }} | Select-Object -First 1; ",
-            "  if ($sa -and $sa.browser_download_url) {{ ",
-            "    try {{ $resp = Invoke-WebRequest -UseBasicParsing -Uri $sa.browser_download_url -Headers $hdr -TimeoutSec 6; $sums = [string]$resp.Content }} catch {{}} ",
-            "  }} ",
-            "}}; ",
-            "$notes = $null; ",
-            "if ($r.body) {{ $b = [string]$r.body; $notes = if ($b.Length -gt 1200) {{ $b.Substring(0, 1200) }} else {{ $b }} }}; ",
-            "[PSCustomObject]@{{ ",
-            "  ok=$true; ",
-            "  tag=$r.tag_name; ",
-            "  url=$r.html_url; ",
-            "  body=$notes; ",
-            "  asset_name=$(if ($asset) {{ [string]$asset.name }} else {{ $null }}); ",
-            "  download_url=$(if ($asset) {{ [string]$asset.browser_download_url }} else {{ $null }}); ",
-            "  asset_size=$(if ($asset) {{ [uint64]$asset.size }} else {{ $null }}); ",
-            "  asset_digest=$digest; ",
-            "  sums_text=$sums ",
-            "}} | ConvertTo-Json -Compress ",
-            "}} catch {{ ",
-            "$code = try {{ [int]$_.Exception.Response.StatusCode.value__ }} catch {{ 0 }}; ",
-            "[PSCustomObject]@{{ ok=$false; code=$code }} | ConvertTo-Json -Compress ",
-            "}}"
-        ),
-        prefer_flag, current_version
+    let api_headers = format!(
+        "Accept: application/vnd.github+json\r\nUser-Agent: ApexCore/{}\r\n",
+        current_version
     );
-
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &script,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let Ok(out) = output else {
-        return empty_err(if is_en {
-            "Failed to launch update check".to_string()
-        } else {
-            "Не удалось запустить проверку обновлений".to_string()
-        });
-    };
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let parsed: serde_json::Value = match serde_json::from_str(stdout.trim()) {
-        Ok(v) => v,
+    let (status_code, body) = match winhttp_get(
+        "https://api.github.com/repos/perlyer/apex-core/releases/latest",
+        &api_headers,
+        8_000,
+        |_, _| {},
+    ) {
+        Ok(res) => res,
         Err(_) => {
             return empty_err(if is_en {
                 "GitHub API unreachable — check your connection".to_string()
@@ -593,204 +1011,294 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
         }
     };
 
-    if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-        let tag = parsed
-            .get("tag")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let url = parsed
-            .get("url")
-            .and_then(|v| v.as_str())
-            .unwrap_or(GITHUB_RELEASES_URL)
-            .to_string();
-        let asset_name = parsed
-            .get("asset_name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let download_url = parsed
-            .get("download_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let asset_size_bytes = parsed.get("asset_size").and_then(|v| v.as_u64());
-        let asset_digest = parsed.get("asset_digest").and_then(|v| v.as_str());
-        let sums_text = parsed.get("sums_text").and_then(|v| v.as_str());
-        let release_notes = parsed
-            .get("body")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string);
-        let expected_sha256 = asset_name
-            .as_deref()
-            .and_then(|name| parse_sha256_from_digest_or_sums(asset_digest, sums_text, name));
-
-        let newer = is_newer_version(current_version, &tag);
-        let msg = if newer {
-            if is_en {
-                format!("New version available: {}", tag)
-            } else {
-                format!("Доступна новая версия {}", tag)
-            }
-        } else if is_en {
-            format!("You are running the latest version v{}", current_version)
-        } else {
-            format!("Установлена актуальная версия v{}", current_version)
-        };
-        return UpdateCheckResult {
-            current_version: current_version.to_string(),
-            latest_version: if tag.is_empty() { None } else { Some(tag) },
-            update_available: newer,
-            release_url: url,
-            message: msg,
-            asset_name,
-            download_url,
-            expected_sha256,
-            asset_size_bytes,
-            release_notes,
-            checked_at,
-            install_kind: kind_str,
-        };
-    }
-
-    let code = parsed.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-    let msg = if code == 404 {
-        if is_en {
+    if status_code == 404 {
+        return empty_err(if is_en {
             "No GitHub releases published yet".to_string()
         } else {
             "Релизы на GitHub ещё не опубликованы".to_string()
+        });
+    }
+    if !(200..300).contains(&status_code) {
+        return empty_err(if is_en {
+            format!("Failed to fetch releases from GitHub (HTTP {status_code})")
+        } else {
+            format!("Не удалось получить список релизов с GitHub (HTTP {status_code})")
+        });
+    }
+
+    let parsed: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return empty_err(if is_en {
+                "Invalid JSON response from GitHub API".to_string()
+            } else {
+                "Некорректный ответ GitHub API".to_string()
+            });
         }
-    } else if is_en {
-        "Failed to fetch releases from GitHub".to_string()
-    } else {
-        "Не удалось получить список релизов с GitHub".to_string()
     };
 
-    empty_err(msg)
+    let tag = parsed
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let url = parsed
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or(GITHUB_RELEASES_URL)
+        .to_string();
+    let release_notes = parsed
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(1600).collect::<String>());
+
+    let empty_assets = Vec::new();
+    let assets = parsed
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty_assets);
+
+    let find_asset = |predicate: &dyn Fn(&str) -> bool| -> Option<&serde_json::Value> {
+        assets.iter().find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .map(|n| predicate(&n.to_ascii_lowercase()))
+                .unwrap_or(false)
+        })
+    };
+
+    let selected = if prefer_portable {
+        find_asset(&|n| n.contains("portable") && n.ends_with(".exe"))
+    } else {
+        None
+    }
+    .or_else(|| find_asset(&|n| n.ends_with("x64-setup.exe")))
+    .or_else(|| find_asset(&|n| n.ends_with("setup.exe")))
+    .or_else(|| find_asset(&|n| n.ends_with(".exe")))
+    .or_else(|| find_asset(&|n| n.ends_with(".msi")));
+
+    let asset_name = selected
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let download_url = selected
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let asset_size_bytes = selected
+        .and_then(|a| a.get("size"))
+        .and_then(|v| v.as_u64());
+    let asset_digest = selected
+        .and_then(|a| a.get("digest"))
+        .and_then(|v| v.as_str());
+
+    let mut sums_text: Option<String> = None;
+    if selected.is_some() && asset_digest.is_none() {
+        if let Some(sums_asset) = find_asset(&|n| n.contains("sha256") || n.contains("checksum")) {
+            if let Some(sums_url) = sums_asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+            {
+                if validate_update_download_url(sums_url).is_ok() {
+                    if let Ok((200, bytes)) = winhttp_get(sums_url, &api_headers, 8_000, |_, _| {})
+                    {
+                        sums_text = Some(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let expected_sha256 = asset_name.as_deref().and_then(|name| {
+        parse_sha256_from_digest_or_sums(asset_digest, sums_text.as_deref(), name)
+    });
+
+    let newer = is_newer_version(current_version, &tag);
+    let msg = if newer {
+        if is_en {
+            format!("New version available: {}", tag)
+        } else {
+            format!("Доступна новая версия {}", tag)
+        }
+    } else if is_en {
+        format!("You are running the latest version v{}", current_version)
+    } else {
+        format!("Установлена актуальная версия v{}", current_version)
+    };
+
+    UpdateCheckResult {
+        current_version: current_version.to_string(),
+        latest_version: if tag.is_empty() { None } else { Some(tag) },
+        update_available: newer,
+        release_url: url,
+        message: msg,
+        asset_name,
+        download_url,
+        expected_sha256,
+        asset_size_bytes,
+        release_notes,
+        checked_at,
+        install_kind: kind_str,
+    }
 }
 
-fn ps_sq_escape(s: &str) -> String {
-    s.replace('\'', "''")
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeUpdaterArgs {
+    pub parent_pid: u32,
+    pub kind: String,
+    pub downloaded_file: PathBuf,
+    pub target_path: PathBuf,
+    pub relaunch_minimized: bool,
 }
 
-pub fn build_apply_update_script(
+pub fn build_native_updater_args(
     install_kind: &InstallKind,
-    downloaded_path: &Path,
+    downloaded_file: &Path,
     parent_pid: u32,
     relaunch_minimized: bool,
-) -> String {
-    let dl_str = ps_sq_escape(&normalize_win_path(downloaded_path));
-    let mut arg_items = vec![format!("'--wait-pid={}'", parent_pid)];
+) -> Vec<String> {
+    let (kind, target) = match install_kind {
+        InstallKind::Nsis { install_dir } => ("nsis", normalize_win_path(install_dir)),
+        InstallKind::Portable { exe_path } => ("portable", normalize_win_path(exe_path)),
+    };
+    let mut args = vec![
+        "--apex-update-helper".to_string(),
+        format!("--parent-pid={parent_pid}"),
+        format!("--kind={kind}"),
+        format!("--downloaded={}", normalize_win_path(downloaded_file)),
+        format!("--target={target}"),
+    ];
     if relaunch_minimized {
-        arg_items.push("'--minimized'".to_string());
+        args.push("--relaunch-minimized".to_string());
     }
-    let relaunch_args = format!("@({})", arg_items.join(", "));
-    let dl_name_lower = downloaded_path
+    args
+}
+
+pub fn parse_native_updater_args(args: &[String]) -> Option<NativeUpdaterArgs> {
+    if !args.iter().any(|a| a == "--apex-update-helper") {
+        return None;
+    }
+    let mut parent_pid: Option<u32> = None;
+    let mut kind: Option<String> = None;
+    let mut downloaded: Option<PathBuf> = None;
+    let mut target: Option<PathBuf> = None;
+    let mut relaunch_minimized = false;
+
+    for arg in args {
+        if let Some(v) = arg.strip_prefix("--parent-pid=") {
+            parent_pid = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = arg.strip_prefix("--kind=") {
+            let norm = v.trim().to_ascii_lowercase();
+            if norm == "nsis" || norm == "portable" {
+                kind = Some(norm);
+            }
+        } else if let Some(v) = arg.strip_prefix("--downloaded=") {
+            if !v.trim().is_empty() {
+                downloaded = Some(PathBuf::from(v.trim()));
+            }
+        } else if let Some(v) = arg.strip_prefix("--target=") {
+            if !v.trim().is_empty() {
+                target = Some(PathBuf::from(v.trim()));
+            }
+        } else if arg == "--relaunch-minimized" {
+            relaunch_minimized = true;
+        }
+    }
+
+    Some(NativeUpdaterArgs {
+        parent_pid: parent_pid?,
+        kind: kind?,
+        downloaded_file: downloaded?,
+        target_path: target?,
+        relaunch_minimized,
+    })
+}
+
+/// Executes built-in zero-PowerShell update helper mode when spawned with `--apex-update-helper`.
+/// Returns `true` if helper mode ran (caller should exit immediately without starting Tauri UI).
+pub fn maybe_run_native_updater_helper() -> bool {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(opts) = parse_native_updater_args(&raw_args) else {
+        return false;
+    };
+
+    wait_for_pid_exit(opts.parent_pid, 30_000);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let dl_name_lower = opts
+        .downloaded_file
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let my_pid = std::process::id();
+    let mut relaunch_exe: Option<PathBuf> = None;
 
-    let body = match install_kind {
-        InstallKind::Nsis { install_dir } => {
-            let dir_str = ps_sq_escape(&normalize_win_path(install_dir));
-            let exe_target = ps_sq_escape(&normalize_win_path(&install_dir.join("ApexCore.exe")));
-            if dl_name_lower.ends_with(".msi") {
-                format!(
-                    concat!(
-                        "  $msiArgs = '/i \"' + $downloaded + '\" /passive /norestart'\n",
-                        "  $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru\n",
-                        "  if ($proc.ExitCode -ne 0) {{ throw \"MSI installer exited with code $($proc.ExitCode)\" }}\n",
-                        "  $relaunchExe = '{exe}'\n",
-                        "  $relaunchDir = '{dir}'\n"
-                    ),
-                    exe = exe_target,
-                    dir = dir_str,
-                )
-            } else {
-                format!(
-                    concat!(
-                        "  $installDir = '{dir}'\n",
-                        "  $proc = Start-Process -FilePath $downloaded -ArgumentList ('/S /D=' + $installDir) -Wait -PassThru\n",
-                        "  if ($proc.ExitCode -ne 0) {{ throw \"NSIS installer exited with code $($proc.ExitCode)\" }}\n",
-                        "  $relaunchExe = '{exe}'\n",
-                        "  $relaunchDir = $installDir\n"
-                    ),
-                    dir = dir_str,
-                    exe = exe_target,
-                )
+    if opts.kind == "nsis" {
+        if dl_name_lower.ends_with(".msi") {
+            let status = Command::new("msiexec.exe")
+                .args([
+                    "/i",
+                    &normalize_win_path(&opts.downloaded_file),
+                    "/passive",
+                    "/norestart",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                relaunch_exe = Some(opts.target_path.join("ApexCore.exe"));
+            }
+        } else {
+            let dir_arg = format!("/D={}", normalize_win_path(&opts.target_path));
+            let status = Command::new(&opts.downloaded_file)
+                .args(["/S", &dir_arg])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                relaunch_exe = Some(opts.target_path.join("ApexCore.exe"));
             }
         }
-        InstallKind::Portable { exe_path } => {
-            let target_str = ps_sq_escape(&normalize_win_path(exe_path));
-            let work_dir = exe_path
-                .parent()
-                .map(normalize_win_path)
-                .unwrap_or_else(|| ".".to_string());
-            let dir_str = ps_sq_escape(&work_dir);
-            if dl_name_lower.contains("setup") || dl_name_lower.ends_with(".msi") {
-                format!(
-                    concat!(
-                        "  $proc = Start-Process -FilePath $downloaded -Wait -PassThru\n",
-                        "  if ($proc.ExitCode -ne 0) {{ throw \"Installer exited with code $($proc.ExitCode)\" }}\n",
-                        "  $relaunchExe = $null\n",
-                        "  $relaunchDir = '{dir}'\n"
-                    ),
-                    dir = dir_str,
-                )
-            } else {
-                format!(
-                    concat!(
-                        "  $targetExe = '{target}'\n",
-                        "  $backupExe = $targetExe + '.bak'\n",
-                        "  try {{\n",
-                        "    Copy-Item -LiteralPath $targetExe -Destination $backupExe -Force -ErrorAction SilentlyContinue\n",
-                        "    Move-Item -LiteralPath $downloaded -Destination $targetExe -Force\n",
-                        "    Remove-Item -LiteralPath $backupExe -Force -ErrorAction SilentlyContinue\n",
-                        "  }} catch {{\n",
-                        "    if (Test-Path -LiteralPath $backupExe) {{\n",
-                        "      Move-Item -LiteralPath $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue\n",
-                        "    }}\n",
-                        "    throw\n",
-                        "  }}\n",
-                        "  $relaunchExe = $targetExe\n",
-                        "  $relaunchDir = '{dir}'\n"
-                    ),
-                    target = target_str,
-                    dir = dir_str,
-                )
-            }
+    } else if dl_name_lower.ends_with(".msi") {
+        let _ = Command::new("msiexec.exe")
+            .args(["/i", &normalize_win_path(&opts.downloaded_file), "/qn"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    } else if dl_name_lower.contains("setup") {
+        let _ = Command::new(&opts.downloaded_file)
+            .arg("/S")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    } else {
+        let backup_exe = PathBuf::from(format!("{}.bak", normalize_win_path(&opts.target_path)));
+        let _ = fs::copy(&opts.target_path, &backup_exe);
+        if fs::copy(&opts.downloaded_file, &opts.target_path).is_ok() {
+            let _ = fs::remove_file(&backup_exe);
+            relaunch_exe = Some(opts.target_path.clone());
+        } else if backup_exe.exists() {
+            let _ = fs::rename(&backup_exe, &opts.target_path);
         }
-    };
+    }
 
-    format!(
-        concat!(
-            "$ErrorActionPreference = 'Stop'\n",
-            "$parentPid = {pid}\n",
-            "$downloaded = '{dl}'\n",
-            "for ($i = 0; $i -lt 120; $i++) {{\n",
-            "  if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}\n",
-            "  Start-Sleep -Milliseconds 250\n",
-            "}}\n",
-            "Start-Sleep -Milliseconds 500\n",
-            "try {{\n",
-            "{body}",
-            "  if ($relaunchExe -and (Test-Path -LiteralPath $relaunchExe)) {{\n",
-            "    Start-Process -FilePath $relaunchExe -WorkingDirectory $relaunchDir -ArgumentList {args}\n",
-            "  }}\n",
-            "}} finally {{\n",
-            "  Remove-Item -LiteralPath $downloaded -Force -ErrorAction SilentlyContinue\n",
-            "  if ($MyInvocation.MyCommand.Path) {{\n",
-            "    Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\n",
-            "  }}\n",
-            "}}\n"
-        ),
-        pid = parent_pid,
-        dl = dl_str,
-        body = body,
-        args = relaunch_args,
-    )
+    if let Some(exe) = relaunch_exe {
+        if exe.exists() {
+            let mut cmd = Command::new(&exe);
+            cmd.arg(format!("--wait-pid={my_pid}"));
+            if opts.relaunch_minimized {
+                cmd.arg("--minimized");
+            }
+            if let Some(dir) = exe.parent() {
+                cmd.current_dir(dir);
+            }
+            let _ = cmd.spawn();
+        }
+    }
+
+    let _ = fs::remove_file(&opts.downloaded_file);
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -805,7 +1313,7 @@ pub fn download_and_install_update<F>(
     on_stage: F,
 ) -> Result<UpdateInstallResult, String>
 where
-    F: Fn(&str, &str),
+    F: Fn(&str, &str, Option<u8>, Option<u64>, Option<u64>),
 {
     validate_update_download_url(download_url)?;
     let safe_name = sanitize_asset_filename(asset_name)?;
@@ -821,9 +1329,9 @@ where
 
     if require_sha256 && normalized_expected.is_none() {
         return Err(if is_en {
-            "Auto-update skipped: release asset has no SHA-256 checksum."
+            "Update blocked: release asset has no SHA-256 checksum."
         } else {
-            "Автообновление пропущено: у релиза отсутствует SHA-256 хеш."
+            "Обновление отклонено: у релиза отсутствует контрольная сумма SHA-256."
         }
         .to_string());
     }
@@ -879,33 +1387,68 @@ where
         } else {
             "Скачивание пакета обновления..."
         },
+        Some(0),
+        Some(0),
+        None,
     );
 
     fs::create_dir_all(&update_dir)
         .map_err(|e| format!("Failed to create temp update folder: {e}"))?;
 
-    let ps_out = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -Uri $env:APEX_UPDATE_URL -OutFile $env:APEX_UPDATE_OUT -TimeoutSec 120",
-        ])
-        .env("APEX_UPDATE_URL", download_url)
-        .env("APEX_UPDATE_OUT", &dest_str)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Failed to launch update downloader: {e}"))?;
+    let dl_headers = "Accept: application/octet-stream\r\nUser-Agent: ApexCore-Updater\r\n";
+    let dl_res = winhttp_get(download_url, dl_headers, 120_000, |downloaded, total| {
+        let pct = total
+            .filter(|&t| t > 0)
+            .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+        let msg = match pct {
+            Some(p) => {
+                if is_en {
+                    format!("Downloading update... {p}%")
+                } else {
+                    format!("Скачивание обновления... {p}%")
+                }
+            }
+            None => {
+                if is_en {
+                    format!(
+                        "Downloading update... {:.1} MiB",
+                        (downloaded as f64) / (1024.0 * 1024.0)
+                    )
+                } else {
+                    format!(
+                        "Скачивание обновления... {:.1} МиБ",
+                        (downloaded as f64) / (1024.0 * 1024.0)
+                    )
+                }
+            }
+        };
+        on_stage("downloading", &msg, pct, Some(downloaded), total);
+    });
 
-    if !ps_out.status.success() {
-        let _ = fs::remove_file(&dest_path);
-        let stderr = String::from_utf8_lossy(&ps_out.stderr).trim().to_string();
+    let (http_status, bytes) = match dl_res {
+        Ok(res) => res,
+        Err(err) => {
+            safety.record_log(
+                "updater",
+                "Download Update",
+                download_url,
+                false,
+                false,
+                err.clone(),
+            );
+            return Err(if is_en {
+                format!("Update download failed: {err}")
+            } else {
+                format!("Ошибка загрузки обновления: {err}")
+            });
+        }
+    };
+
+    if !(200..300).contains(&http_status) {
         let err = if is_en {
-            format!("Update download failed: {stderr}")
+            format!("Update download failed (HTTP {http_status})")
         } else {
-            format!("Ошибка загрузки обновления: {stderr}")
+            format!("Ошибка загрузки обновления (HTTP {http_status})")
         };
         safety.record_log(
             "updater",
@@ -925,11 +1468,12 @@ where
         } else {
             "Проверка контрольной суммы SHA-256..."
         },
+        Some(100),
+        Some(bytes.len() as u64),
+        Some(bytes.len() as u64),
     );
 
-    let bytes = fs::read(&dest_path).map_err(|e| format!("Failed to read installer file: {e}"))?;
     if bytes.len() < MIN_INSTALLER_SIZE_BYTES {
-        let _ = fs::remove_file(&dest_path);
         let err = if is_en {
             "Downloaded file is unexpectedly small (< 100 KB) — aborted for safety."
         } else {
@@ -949,15 +1493,14 @@ where
     let computed = sha256_hex(&bytes);
     let verified_sha256 = if let Some(expected) = &normalized_expected {
         if !computed.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&dest_path);
             let err = if is_en {
                 format!(
-                    "SHA-256 verification FAILED! Expected {}, got {}. File removed.",
+                    "SHA-256 verification FAILED! Expected {}, got {}.",
                     expected, computed
                 )
             } else {
                 format!(
-                    "Проверка SHA-256 НЕ ПРОЙДЕНА! Ожидался {}, получен {}. Файл удалён.",
+                    "Проверка SHA-256 НЕ ПРОЙДЕНА! Ожидался {}, получен {}.",
                     expected, computed
                 )
             };
@@ -976,6 +1519,9 @@ where
         false
     };
 
+    fs::write(&dest_path, &bytes)
+        .map_err(|e| format!("Failed to write verified installer file: {e}"))?;
+
     on_stage(
         "installing",
         if is_en {
@@ -983,41 +1529,35 @@ where
         } else {
             "Установка обновления и перезапуск ApexCore..."
         },
+        Some(100),
+        Some(bytes.len() as u64),
+        Some(bytes.len() as u64),
     );
 
     let install_kind = detect_install_kind();
-    let script_content = build_apply_update_script(
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to resolve current executable: {e}"))?;
+    let helper_exe = update_dir.join("ApexCore-updater.exe");
+    fs::copy(&current_exe, &helper_exe)
+        .map_err(|e| format!("Failed to stage native update helper: {e}"))?;
+    let helper_str = normalize_win_path(&helper_exe);
+    let helper_args = build_native_updater_args(
         &install_kind,
         &dest_path,
         std::process::id(),
         relaunch_minimized,
     );
-    let script_path = update_dir.join("apply-update.ps1");
-    let script_str = normalize_win_path(&script_path);
-    let mut script_bytes = vec![0xEF, 0xBB, 0xBF];
-    script_bytes.extend_from_slice(script_content.as_bytes());
-    fs::write(&script_path, script_bytes)
-        .map_err(|e| format!("Failed to write update helper script: {e}"))?;
 
-    Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            &script_str,
-        ])
+    Command::new(&helper_exe)
+        .args(&helper_args)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| {
-            let err = format!("Failed to launch background updater: {e}");
+            let err = format!("Failed to launch native update helper: {e}");
             safety.record_log(
                 "updater",
-                "Launch Background Updater",
-                &script_str,
+                "Launch Native Updater Helper",
+                &helper_str,
                 false,
                 false,
                 err.clone(),
@@ -1076,10 +1616,14 @@ pub struct SettingsState {
 impl SettingsState {
     pub fn new(base_dir: PathBuf) -> Self {
         let path = base_dir.join("settings.json");
-        let settings: AppSettings = fs::read_to_string(&path)
+        let existed = path.exists();
+        let mut settings: AppSettings = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        if !existed {
+            settings.onboarding_completed = false;
+        }
 
         Self {
             path,
@@ -1088,7 +1632,7 @@ impl SettingsState {
     }
 
     pub fn get(&self) -> AppSettings {
-        self.inner.lock().expect("settings mutex").clone()
+        lock_or_recover(&self.inner).clone()
     }
 
     pub fn update(&self, next: AppSettings) -> Result<AppSettings, String> {
@@ -1099,7 +1643,7 @@ impl SettingsState {
             .map_err(|e| format!("Failed to serialize settings: {e}"))?;
         fs::write(&self.path, json).map_err(|e| format!("Failed to write settings.json: {e}"))?;
 
-        *self.inner.lock().expect("settings mutex") = next.clone();
+        *lock_or_recover(&self.inner) = next.clone();
         Ok(next)
     }
 }
@@ -1206,6 +1750,9 @@ mod tests {
                 trigger_gaming_timer: true,
                 last_applied: None,
                 last_pid: None,
+                timer_ms_override: None,
+                power_plan_override: None,
+                offload_background: None,
             }],
             auto_purge: AutoPurgeConfig::default(),
         };
@@ -1280,8 +1827,8 @@ mod tests {
     }
 
     #[test]
-    fn build_apply_update_script_handles_nsis_and_portable() {
-        let nsis_script = build_apply_update_script(
+    fn native_updater_args_roundtrip_nsis_and_portable() {
+        let nsis_args = build_native_updater_args(
             &InstallKind::Nsis {
                 install_dir: PathBuf::from(r"G:\My Apps\ApexCore"),
             },
@@ -1289,10 +1836,12 @@ mod tests {
             4242,
             true,
         );
-        assert!(nsis_script.contains("'/S /D=' + $installDir"));
-        assert!(nsis_script.contains("'--wait-pid=4242', '--minimized'"));
+        let parsed_nsis = parse_native_updater_args(&nsis_args).expect("parse nsis args");
+        assert_eq!(parsed_nsis.parent_pid, 4242);
+        assert_eq!(parsed_nsis.kind, "nsis");
+        assert!(parsed_nsis.relaunch_minimized);
 
-        let portable_script = build_apply_update_script(
+        let portable_args = build_native_updater_args(
             &InstallKind::Portable {
                 exe_path: PathBuf::from(r"D:\Portable\ApexCore.exe"),
             },
@@ -1300,8 +1849,48 @@ mod tests {
             1337,
             false,
         );
-        assert!(portable_script
-            .contains("Move-Item -LiteralPath $downloaded -Destination $targetExe -Force"));
-        assert!(portable_script.contains("@('--wait-pid=1337')"));
+        let parsed_port = parse_native_updater_args(&portable_args).expect("parse portable args");
+        assert_eq!(parsed_port.parent_pid, 1337);
+        assert_eq!(parsed_port.kind, "portable");
+        assert!(!parsed_port.relaunch_minimized);
+    }
+
+    #[test]
+    fn downsample_dpc_samples_buckets_correctly() {
+        assert!(downsample_dpc_samples(&[], 60).is_empty());
+        let short = vec![0.2, 0.4, 0.6];
+        assert_eq!(downsample_dpc_samples(&short, 60), short);
+        let long: Vec<f32> = (0..120).map(|i| i as f32).collect();
+        let ds = downsample_dpc_samples(&long, 60);
+        assert_eq!(ds.len(), 60);
+        assert!((ds[0] - 0.5).abs() < 0.001);
+        assert!((ds[59] - 118.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn share_code_roundtrip_and_builtin_presets_work() {
+        let (cfg, purge) = apply_builtin_preset_to_state(
+            "streaming_pc",
+            AppSettings::default(),
+            AutoPurgeConfig::default(),
+        )
+        .expect("preset should apply");
+        assert!(cfg.streamer_mode);
+        assert_eq!(cfg.boost_profile, "esports");
+        assert!(purge.enabled);
+
+        let bundle = ApexCoreProfileBundle {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            app_version: "0.2.1".to_string(),
+            exported_at: "2026-12-27T00:00:00Z".to_string(),
+            settings: cfg,
+            watchdog_rules: Vec::new(),
+            auto_purge: purge,
+        };
+        let code = encode_share_code(&bundle).expect("encode share code");
+        assert!(code.starts_with("APEX1:"));
+        let decoded = decode_share_code(&code).expect("decode share code");
+        assert!(decoded.settings.streamer_mode);
+        assert!(decode_share_code("INVALID:123").is_err());
     }
 }

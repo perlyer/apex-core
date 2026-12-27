@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, useMemo, type ReactNode } from "react";
 
 export type AppLang = "en" | "ru";
 
@@ -19,9 +19,9 @@ interface LanguageContextValue {
 }
 
 const LanguageContext = createContext<LanguageContextValue>({
-  lang: "ru",
-  isEn: false,
-  t: (_en, ru) => ru,
+  lang: "en",
+  isEn: true,
+  t: (en, _ru) => en,
 });
 
 export function LanguageProvider({
@@ -31,18 +31,16 @@ export function LanguageProvider({
   lang: AppLang;
   children: ReactNode;
 }) {
-  const isEn = lang === "en";
-  return (
-    <LanguageContext.Provider
-      value={{
-        lang,
-        isEn,
-        t: (en, ru) => (isEn ? en : ru),
-      }}
-    >
-      {children}
-    </LanguageContext.Provider>
-  );
+  const value = useMemo<LanguageContextValue>(() => {
+    const isEn = lang === "en";
+    return {
+      lang,
+      isEn,
+      t: (en, ru) => (isEn ? en : ru),
+    };
+  }, [lang]);
+
+  return <LanguageContext.Provider value={value}>{children}</LanguageContext.Provider>;
 }
 
 export function useLang(): LanguageContextValue {

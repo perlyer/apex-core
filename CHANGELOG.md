@@ -2,6 +2,46 @@
 
 All notable changes to **ApexCore** are documented in this file.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+- **100% Zero-PowerShell Runtime:** Replaced the last 3 `powershell.exe` calls with native Win32 `ShellExecuteExW("runas")` elevation for Task Scheduler autostart and a built-in `--apex-update-helper` self-updater mode (enforced in CI).
+- **Frame-Time A/B Analyzer (PresentMon / CapFrameX / FrameView / RTSS CSV):** Added lazy-loaded modal (`FrametimeAnalyzerModal`) with dual CSV import, demo A/B loader, Avg / 1% Low / 0.1% Low / P99 / Stutter metrics, and overlaid frame-time curve SVG.
+- **Smart Overlay & RGB Conflict Detector (16-Point Audit):** Detects Nahimic, ASUS Armoury Crate/Aura, Corsair iCUE, Wallpaper Engine, Overwolf, Medal/Outplayed, NZXT CAM, Logitech G HUB, and RTSS/Afterburner (`conflict_apps` check #16 + BG Radar conflict section with 1-click EcoQoS offload).
+- **Laptop Battery Auto-Saver (`GetSystemPowerStatus`):** Automatically detects battery transitions, clamps Boost timer to `1.0 ms`, restores OS power plan, shows TopBar `Battery XX% · 1.0ms` badge, and adds `auto_battery_saver` toggle in Settings.
+- **Session DPC % Curves & Periodic Drift Guard:** Captures downsampled 60-point `dpc_samples` in `sessions.json` with overlaid A/B SVG curve in Session History; adds 15-minute idle Config Drift check loop.
+- **Multi-OS CI & Code Signing Docs:** Added `ubuntu-latest` `verify-frontend` job (typecheck, build, parser tests, `< 500 KiB` bundle guard) and `Zero-PowerShell` check in `.github/workflows/ci.yml`, plus [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md).
+- **Pure Native `CfgMgr32` NIC Restart:** Replaced the last `powershell.exe` runtime invocation with native `CM_Locate_DevNodeW` -> `CM_Disable_DevNode` -> `CM_Enable_DevNode` adapter cycling.
+- **Native ICMP Network Ping & Jitter Probe (`iphlpapi.dll`):** Added 12-packet IPv4 echo probe with RFC 3550 jitter, P95 latency, sparkline chart, and before/after A/B baseline delta inside `GPU & IRQ → Network`.
+- **Config Drift Guardian (`desired_tweaks.json`):** Records applied Registry and Power AC tweaks, detects OS/driver resets at startup, and surfaces a 1-click **Re-apply All** banner on the Dashboard.
+- **Per-Game Profile Overrides:** Watchdog rules now support per-game `timer_ms_override` (`0.5` / `1.0 ms`), `power_plan_override` (`high` / `keep`), and `offload_background` toggles with live switching.
+- **Built-in Presets & `APEX1:` Share Codes:** Added 4 one-click presets (`Competitive FPS`, `Streaming PC`, `Dual-CCD X3D`, `Silent Laptop`) and pure-std URL-safe base64 `APEX1:...` export/import codes.
+- **Compact Always-On-Top Mini-HUD & Enriched Tray:** Added `CompactHud` (`set_compact_mode`) toggled from TopBar or `Ctrl+K`, plus Desktop/Laptop profile switchers and Standby RAM purge in the system tray menu.
+- **15-Point System Audit:** Expanded audit with GPU **PCIe Link Gen/Width** (`CM_Get_DevNode_PropertyW`), **RAM XMP/EXPO Speed** (native SMBIOS Type 17 via `GetSystemFirmwareTable(RSMB)`), and **Startup Apps** (`Run` minus disabled `StartupApproved\Run`).
+- **Session History A/B Compare & CSV Export:** Select any 2 recorded sessions for side-by-side delta comparison or export `apexcore-sessions.csv`.
+- **Modular Rust Backend & Optional CI Signing:** Split `src-tauri/src/lib.rs` into `state.rs`, `tray.rs`, `background.rs`, and `commands.rs` (slim entrypoint); added guarded Authenticode signing hook (`WINDOWS_SIGN_PFX_B64`) in `.github/workflows/release.yml`.
+- **Native Win32 Power Plan (`powrprof.dll`) & Updater (`WinHTTP`):** Eliminated all `powercfg.exe` and PowerShell HTTP subprocesses. Added S0ix fallback scheme duplication, `power_baseline.json` restore, HTTPS-only `WinHTTP` with `DISALLOW_HTTPS_TO_HTTP`, throttled download progress (`%`), and mandatory SHA-256 verification.
+- **AMD 3D V-Cache CCD & Win11 EcoQoS:** Added `vcache_ccd` and `all_p_cores` presets, `3D V-Cache` CCD domain badges, sequential `Core #0..#N` labels, soft `SetProcessDefaultCpuSets` preference, and 3-mode `PowerThrottlingMode` (EcoQoS for background offload).
+- **12-Point System Audit & Shader Cache Cleaner:** Expanded audit checks with Display Refresh Rate (`EnumDisplaySettingsExW`), HVCI/VBS, and HAGS; added whitelisted `%LOCALAPPDATA%` NVIDIA/AMD/DirectX Shader Cache Cleaner and 1-click **Reconnect Adapter** (`net_cfg_instance_id`).
+- **UX Power-Ups:** Added `Ctrl+K` / `Cmd+K` Command Palette, 15s First-Launch Onboarding Modal, TopBar `Pending Reboot` pill & popover, Session History modal (`sessions.json`), Noisy Background Radar modal, Anti-Cheat `Protected` pills, and interactive hover tooltips on RAM & 60s DPC charts.
+- **Async Backend & Bundle Splitting:** Converted all blocking Tauri commands to `async fn` + `tokio::task::spawn_blocking`, added consolidated `get_initial_snapshot`, paused 1s polling when hidden, and lazy-loaded secondary pages (`React.lazy`).
+
+### Fixed
+- Fixed elevated WebView2 file pickers by replacing HTML `<input type="file">` flows with native Win32 `IFileOpenDialog`/`IFileSaveDialog` (`pick_text_file`, `save_text_file`) for Frame-Time A/B CSV, Profile JSON, and Session CSV; portaled `AnimatedModal` to `document.body` (`z-[80]`), raised `ToastContainer` to `z-[110]`, and added `EcoQoS ✓` / `Restore` state, `manual` offload tracking, and inline feedback to BG Radar conflict cards and process rows.
+- Fixed inverted `Disable GameDVR` button polarity in GPU & IRQ tuning.
+- Fixed `+ Choose App` dropdown clipping at `960x640` via `createPortal` + viewport clamping and Escape closing.
+- Fixed `TechInfoTooltip` clipping via portal smart positioning.
+- Fixed RAM segmented bar overflow (`>100%`) by subtracting `modified_mb` and normalizing segments.
+- Fixed numeric input snap-back on Backspace (`RamTimerPage`, `CpuCoresPage`).
+- Fixed `obs64.exe` missing in CPU `Running` tab by merging all live processes unconditionally.
+- Fixed `REG_QWORD` backup/restore support, `validate_snapshot_filename` path-traversal guard, poison-safe `lock_or_recover`, OEM XML decoding, and multi-monitor fullscreen detection.
+- Fixed `docs/index.html` RU Visual Tour duplicate screenshot and added mobile table scroll fade.
+
+## [0.2.1] - 2026-12-07
+
+### Highlights
+- **Landing Page & Release Packaging:** Published bilingual EN/RU landing page (`docs/index.html`), updated `v0.2.1` release assets (`2.93 MiB` NSIS setup, `4.57 MiB` MSI, `11.45 MiB` portable), and aligned README/CHANGELOG checksum instructions.
+
 ## [0.2.0] - 2026-12-06
 
 ### Highlights
@@ -12,7 +52,7 @@ All notable changes to **ApexCore** are documented in this file.
 - **Built-in Live Scheduler Benchmark & 9-Point Readiness Audit:** 2-second before/after `Sleep(1)` latency benchmark (`Avg`, `P99`, `Jitter`, timer quantum) and 9-point system health audit (`ReBAR`, `GPU MSI Mode`, `GPU IRQ`, `Game Mode`, `GlobalTimerResolutionRequests`, `Power Plan`, `MMCSS & Network Throttling`, `Core Parking / USB / PCIe ASPM`, `GameDVR`) with 1-click fixes.
 - **CPU Core Parking, MPO, GameDVR, MMCSS, USB & PCIe ASPM Tuning:** Unparks 100% of CPU cores on AC power (`CPMINCORES`), toggles USB Selective Suspend & PCIe ASPM (`powercfg`), disables background `GameDVR` screen capture & optional Windows `MPO` (`OverlayTestMode=5`), optimizes Windows `Multimedia\SystemProfile` (`NetworkThrottlingIndex = 0xFFFFFFFF`), and adds a direct Windows Game Mode toggle.
 - **60s DPC % Sparkline & Last Session Summary:** Real-time 60-second DPC interrupt sparkline inside `CPU Cores` plus a dismissible post-session summary on the main Dashboard (duration, boosted games, peak/avg DPC %, reclaimed Standby RAM).
-- **Automated `SHA256SUMS.txt` Release Checksums:** Added [generate-sha256sums.ps1](file:///c:/Users/Admin/Desktop/apex-core/scripts/generate-sha256sums.ps1) and release workflow verification for `SHA256SUMS.txt`.
+- **Automated `SHA256SUMS.txt` Release Checksums:** Added [generate-sha256sums.ps1](scripts/generate-sha256sums.ps1) and release workflow verification for `SHA256SUMS.txt`.
 - **Network Adapter (NIC) Low-Latency Tuning:** Scans physical Ethernet/Wi-Fi adapters in Windows Registry (`HKLM\...\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}`), inspects driver-supported keys (`*InterruptModeration`, `*EEE`, `AdvancedEEE`, `EnableGreenEthernet`, `PowerSavingMode`, `*FlowControl`) with localized driver enums, and applies 1-click low-latency presets with automatic `SafetyVault` backups and `Dry-Run` simulation.
 - **1-Click In-App Updater with SHA-256 Verification:** Fetches the latest GitHub Release installer (`*_x64-setup.exe`), computes & verifies its FIPS 180-4 SHA-256 checksum against the release asset digest / `SHA256SUMS.txt` in `%TEMP%\ApexCore-Update\`, rejects any hash mismatch, and launches the installer cleanly.
 - **Portable Profile Export / Import (JSON):** Exports and imports `AppSettings`, `WatchdogRule[]`, `AutoPurgeConfig`, and offload exclusions into a single schema-validated `.json` bundle with `Dry-Run` preview support.

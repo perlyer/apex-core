@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
 import { Activity, Clock, Gauge, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
@@ -31,7 +31,7 @@ function buildPolyline(values: number[], maxVal: number, width: number, height: 
   return values
     .map((v, i) => {
       const x = values.length === 1 ? width : (i / (values.length - 1)) * width;
-      const y = height - (Math.min(v, safeMax) / safeMax) * (height - 8) - 4;
+      const y = height - (Math.min(Math.max(v, 0), safeMax) / safeMax) * (height - 8) - 4;
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(" ");
@@ -51,39 +51,84 @@ export function RamTimerPage({
   const { t } = useLang();
   const [purgeBanner, setPurgeBanner] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [standbyThresh, setStandbyThresh] = useState<number | null>(null);
-  const [freeThresh, setFreeThresh] = useState<number | null>(null);
-  const [cooldownSecs, setCooldownSecs] = useState<number | null>(null);
-  const [customTimerMs, setCustomTimerMs] = useState<number>(0.5);
-
-  const effectiveCfg: AutoPurgeConfig = useMemo(
-    () => ({
-      enabled: autoPurge?.enabled ?? false,
-      standby_threshold_mb: standbyThresh ?? autoPurge?.standby_threshold_mb ?? 4096,
-      free_threshold_mb: freeThresh ?? autoPurge?.free_threshold_mb ?? 1024,
-      cooldown_secs: cooldownSecs ?? autoPurge?.cooldown_secs ?? 60,
-    }),
-    [autoPurge, standbyThresh, freeThresh, cooldownSecs]
+  const [busyPurge, setBusyPurge] = useState<PurgeMode | null>(null);
+  const [standbyDraft, setStandbyDraft] = useState<string>(
+    String(autoPurge?.standby_threshold_mb ?? 4096)
   );
+  const [freeDraft, setFreeDraft] = useState<string>(String(autoPurge?.free_threshold_mb ?? 1024));
+  const [cooldownDraft, setCooldownDraft] = useState<string>(
+    String(autoPurge?.cooldown_secs ?? 60)
+  );
+  const [customTimerMs, setCustomTimerMs] = useState<number>(timer?.requested_ms ?? 0.5);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!autoPurge) return;
+    setStandbyDraft(String(autoPurge.standby_threshold_mb));
+    setFreeDraft(String(autoPurge.free_threshold_mb));
+    setCooldownDraft(String(autoPurge.cooldown_secs));
+  }, [autoPurge]);
+
+  useEffect(() => {
+    if (timer?.active_by_apexcore && timer.requested_ms != null) {
+      setCustomTimerMs(timer.requested_ms >= 0.9 ? 1.0 : 0.5);
+    }
+  }, [timer?.active_by_apexcore, timer?.requested_ms]);
+
+  const effectiveCfg: AutoPurgeConfig = useMemo(() => {
+    const parsedStandby = Number(standbyDraft);
+    const parsedFree = Number(freeDraft);
+    const parsedCooldown = Number(cooldownDraft);
+    return {
+      enabled: autoPurge?.enabled ?? false,
+      standby_threshold_mb:
+        Number.isFinite(parsedStandby) && parsedStandby >= 256
+          ? Math.round(parsedStandby)
+          : autoPurge?.standby_threshold_mb ?? 4096,
+      free_threshold_mb:
+        Number.isFinite(parsedFree) && parsedFree >= 128
+          ? Math.round(parsedFree)
+          : autoPurge?.free_threshold_mb ?? 1024,
+      cooldown_secs:
+        Number.isFinite(parsedCooldown) && parsedCooldown >= 10
+          ? Math.round(parsedCooldown)
+          : autoPurge?.cooldown_secs ?? 60,
+      auto_during_watched_games: autoPurge?.auto_during_watched_games ?? true,
+    };
+  }, [autoPurge, standbyDraft, freeDraft, cooldownDraft]);
 
   const totalMb = Math.max(memory?.total_mb ?? 1, 1);
-  const inUsePct = ((memory?.in_use_mb ?? 0) / totalMb) * 100;
-  const standbyPct = ((memory?.standby_total_mb ?? 0) / totalMb) * 100;
-  const modifiedPct = ((memory?.modified_mb ?? 0) / totalMb) * 100;
-  const freePct = ((memory?.free_mb ?? 0) / totalMb) * 100;
+  // Windows counts Modified pages inside Active/In-Use on GlobalMemoryStatusEx;
+  // subtract modified_mb for the segmented bar so segments never exceed 100%.
+  const activeInUseMb = Math.max(0, (memory?.in_use_mb ?? 0) - (memory?.modified_mb ?? 0));
+  const rawStandbyMb = memory?.standby_total_mb ?? 0;
+  const rawModifiedMb = memory?.modified_mb ?? 0;
+  const rawFreeMb = memory?.free_mb ?? 0;
+  const barSum = Math.max(totalMb, activeInUseMb + rawStandbyMb + rawModifiedMb + rawFreeMb);
+  const inUsePct = Number(((activeInUseMb / barSum) * 100).toFixed(2));
+  const standbyPct = Number(((rawStandbyMb / barSum) * 100).toFixed(2));
+  const modifiedPct = Number(((rawModifiedMb / barSum) * 100).toFixed(2));
+  const freePct =
+    rawFreeMb > 0
+      ? Math.max(0, Number((100 - inUsePct - standbyPct - modifiedPct).toFixed(2)))
+      : 0;
 
   const triggerReady =
     memory !== null &&
+    memory.pdh_available !== false &&
     memory.standby_total_mb > effectiveCfg.standby_threshold_mb &&
     memory.free_mb < effectiveCfg.free_threshold_mb;
 
   async function runPurge(mode: PurgeMode) {
     setErrorMsg(null);
+    setBusyPurge(mode);
     try {
       const res = await onPurge(mode);
       setPurgeBanner(res.message);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyPurge(null);
     }
   }
 
@@ -94,9 +139,9 @@ export function RamTimerPage({
         ...effectiveCfg,
         enabled: nextEnabled ?? effectiveCfg.enabled,
       });
-      setStandbyThresh(saved.standby_threshold_mb);
-      setFreeThresh(saved.free_threshold_mb);
-      setCooldownSecs(saved.cooldown_secs);
+      setStandbyDraft(String(saved.standby_threshold_mb));
+      setFreeDraft(String(saved.free_threshold_mb));
+      setCooldownDraft(String(saved.cooldown_secs));
       setPurgeBanner(
         t(
           `Smart Auto-Purge thresholds saved (enabled=${saved.enabled}, Standby > ${saved.standby_threshold_mb} MB AND Free < ${saved.free_threshold_mb} MB)`,
@@ -123,6 +168,15 @@ export function RamTimerPage({
     }
   }
 
+  async function handleAutoTimerToggle(next: boolean) {
+    setErrorMsg(null);
+    try {
+      await onToggleAutoTimerForGames(next);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  }
+
   async function handleGlobalTimerToggle() {
     setErrorMsg(null);
     try {
@@ -136,22 +190,32 @@ export function RamTimerPage({
 
   const inUseSeries = history.map((h) => h.in_use_mb);
   const standbySeries = history.map((h) => h.standby_total_mb);
+  const hoveredSnap = hoverIdx !== null ? history[hoverIdx] ?? null : null;
 
   return (
     <div className="space-y-6">
-      <AnimatedBanner show={Boolean(purgeBanner)} tone="blue" className="flex items-center justify-between">
+      <AnimatedBanner show={Boolean(purgeBanner)} tone="blue" className="flex items-center justify-between gap-3">
         <span className="font-mono">{purgeBanner}</span>
-        <button type="button" onClick={() => setPurgeBanner(null)} className="underline text-[11px]">
+        <button type="button" onClick={() => setPurgeBanner(null)} className="underline text-[11px] shrink-0">
           {t("Hide", "Скрыть")}
         </button>
       </AnimatedBanner>
 
-      <AnimatedBanner show={Boolean(errorMsg)} tone="red" className="flex items-center justify-between">
+      <AnimatedBanner show={Boolean(errorMsg)} tone="red" className="flex items-center justify-between gap-3">
         <span>{errorMsg}</span>
-        <button type="button" onClick={() => setErrorMsg(null)} className="underline text-[11px]">
+        <button type="button" onClick={() => setErrorMsg(null)} className="underline text-[11px] shrink-0">
           {t("Hide", "Скрыть")}
         </button>
       </AnimatedBanner>
+
+      {memory && memory.pdh_available === false && (
+        <AnimatedBanner show tone="amber">
+          {t(
+            "Windows PDH memory counters are unavailable — Smart Auto-Purge is paused automatically to prevent false triggers.",
+            "Счётчики памяти PDH Windows недоступны — умный Auto-Purge поставлен на паузу во избежание ложных срабатываний."
+          )}
+        </AnimatedBanner>
+      )}
 
       {/* RAM Breakdown & Live Timeline */}
       <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
@@ -195,34 +259,28 @@ export function RamTimerPage({
           </div>
         </div>
 
-        {/* Segmented Composition Bar */}
+        {/* Segmented Composition Bar (normalized <= 100%) */}
         <div className="space-y-2">
           <div className="h-4 w-full rounded-lg bg-zinc-900 border border-white/[0.08] overflow-hidden flex">
             <div
               className="bg-blue-500 transition-all duration-300"
-              style={{ width: `${Math.min(100, inUsePct)}%` }}
-              title={t(`In Use: ${memory?.in_use_mb ?? 0} MB`, `Активна: ${memory?.in_use_mb ?? 0} МБ`)}
+              style={{ width: `${inUsePct.toFixed(2)}%` }}
+              title={t(`In Use (excl. Modified): ${activeInUseMb} MB`, `Активна (без Modified): ${activeInUseMb} МБ`)}
             />
             <div
               className="bg-amber-400 transition-all duration-300"
-              style={{ width: `${Math.min(100, standbyPct)}%` }}
-              title={t(
-                `Standby Cache: ${memory?.standby_total_mb ?? 0} MB`,
-                `Standby кэш: ${memory?.standby_total_mb ?? 0} МБ`
-              )}
+              style={{ width: `${standbyPct.toFixed(2)}%` }}
+              title={t(`Standby Cache: ${rawStandbyMb} MB`, `Standby кэш: ${rawStandbyMb} МБ`)}
             />
             <div
               className="bg-rose-400 transition-all duration-300"
-              style={{ width: `${Math.min(100, modifiedPct)}%` }}
-              title={`Modified: ${memory?.modified_mb ?? 0} ${t("MB", "МБ")}`}
+              style={{ width: `${modifiedPct.toFixed(2)}%` }}
+              title={`Modified: ${rawModifiedMb} ${t("MB", "МБ")}`}
             />
             <div
               className="bg-emerald-400 transition-all duration-300"
-              style={{ width: `${Math.min(100, freePct)}%` }}
-              title={t(
-                `Free & Zero: ${memory?.free_mb ?? 0} MB`,
-                `Свободно (Free & Zero): ${memory?.free_mb ?? 0} МБ`
-              )}
+              style={{ width: `${freePct.toFixed(2)}%` }}
+              title={t(`Free & Zero: ${rawFreeMb} MB`, `Свободно (Free & Zero): ${rawFreeMb} МБ`)}
             />
           </div>
 
@@ -240,7 +298,7 @@ export function RamTimerPage({
                 <span className="h-2 w-2 rounded-full bg-amber-400" /> {t("Standby Cache", "Standby кэш")}
               </div>
               <div className="font-mono font-semibold text-amber-300 mt-1 tabular-nums">
-                {memory?.standby_total_mb ?? 0} {t("MB", "МБ")}
+                {rawStandbyMb} {t("MB", "МБ")}
               </div>
               <div className="text-[10px] font-mono text-zinc-500 mt-0.5">
                 C:{memory?.standby_core_mb ?? 0} · N:{memory?.standby_normal_mb ?? 0} · R:
@@ -252,7 +310,7 @@ export function RamTimerPage({
                 <span className="h-2 w-2 rounded-full bg-rose-400" /> {t("Modified List", "Modified список")}
               </div>
               <div className="font-mono font-semibold text-zinc-100 mt-1 tabular-nums">
-                {memory?.modified_mb ?? 0} {t("MB", "МБ")}
+                {rawModifiedMb} {t("MB", "МБ")}
               </div>
             </div>
             <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-3">
@@ -260,44 +318,78 @@ export function RamTimerPage({
                 <span className="h-2 w-2 rounded-full bg-emerald-400" /> {t("Free & Zero", "Свободно (Free)")}
               </div>
               <div className="font-mono font-semibold text-emerald-300 mt-1 tabular-nums">
-                {memory?.free_mb ?? 0} {t("MB", "МБ")}
+                {rawFreeMb} {t("MB", "МБ")}
               </div>
             </div>
           </div>
         </div>
 
-        {/* SVG Rolling Timeline Chart */}
+        {/* SVG Rolling Timeline Chart with Y-Axis & Interactive Hover Tooltip */}
         <div className="rounded-lg border border-white/[0.08] bg-[#090A0D] p-3">
-          <div className="flex items-center justify-between text-[11px] text-zinc-400 mb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 mb-2">
             <span>
               {t(`Memory History (last ${history.length}s)`, `История памяти (последние ${history.length} сек)`)}
+              {hoveredSnap && (
+                <span className="ml-2 font-mono text-zinc-200">
+                  [{hoveredSnap.timestamp}] In Use: {hoveredSnap.in_use_mb} · Standby: {hoveredSnap.standby_total_mb} {t("MB", "МБ")}
+                </span>
+              )}
             </span>
             <div className="flex items-center gap-4 font-mono">
               <span className="text-blue-400">── {t("In Use", "Активная")}</span>
               <span className="text-amber-400">── {t("Standby Cache", "Standby кэш")}</span>
             </div>
           </div>
-          <svg viewBox="0 0 600 110" className="w-full h-28 overflow-visible">
-            <line x1="0" y1="27" x2="600" y2="27" stroke="#27272a" strokeDasharray="3 3" />
-            <line x1="0" y1="55" x2="600" y2="55" stroke="#27272a" strokeDasharray="3 3" />
-            <line x1="0" y1="83" x2="600" y2="83" stroke="#27272a" strokeDasharray="3 3" />
-            {inUseSeries.length > 1 && (
-              <polyline
-                fill="none"
-                stroke="#3b82f6"
-                strokeWidth="2"
-                points={buildPolyline(inUseSeries, totalMb, 600, 110)}
-              />
-            )}
-            {standbySeries.length > 1 && (
-              <polyline
-                fill="none"
-                stroke="#fbbf24"
-                strokeWidth="2"
-                points={buildPolyline(standbySeries, totalMb, 600, 110)}
-              />
-            )}
-          </svg>
+          {history.length < 2 ? (
+            <div className="h-28 flex items-center justify-center text-xs text-zinc-500 font-mono">
+              {t("Collecting live telemetry samples...", "Сбор живой телеметрии...")}
+            </div>
+          ) : (
+            <div className="flex items-stretch gap-2">
+              <div className="flex flex-col justify-between text-[9.5px] font-mono text-zinc-500 py-0.5 shrink-0">
+                <span>{(totalMb / 1024).toFixed(0)}G</span>
+                <span>{(totalMb / 2048).toFixed(0)}G</span>
+                <span>0</span>
+              </div>
+              <svg
+                viewBox="0 0 600 110"
+                className="w-full h-28 overflow-visible cursor-crosshair"
+                onMouseMove={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  setHoverIdx(Math.round(ratio * (history.length - 1)));
+                }}
+                onMouseLeave={() => setHoverIdx(null)}
+              >
+                <line x1="0" y1="27" x2="600" y2="27" stroke="#27272a" strokeDasharray="3 3" />
+                <line x1="0" y1="55" x2="600" y2="55" stroke="#27272a" strokeDasharray="3 3" />
+                <line x1="0" y1="83" x2="600" y2="83" stroke="#27272a" strokeDasharray="3 3" />
+                <polyline
+                  fill="none"
+                  stroke="#3b82f6"
+                  strokeWidth="2"
+                  points={buildPolyline(inUseSeries, totalMb, 600, 110)}
+                />
+                <polyline
+                  fill="none"
+                  stroke="#fbbf24"
+                  strokeWidth="2"
+                  points={buildPolyline(standbySeries, totalMb, 600, 110)}
+                />
+                {hoverIdx !== null && history.length > 1 && (
+                  <line
+                    x1={(hoverIdx / (history.length - 1)) * 600}
+                    x2={(hoverIdx / (history.length - 1)) * 600}
+                    y1="0"
+                    y2="110"
+                    stroke="rgba(255,255,255,0.35)"
+                    strokeWidth="1"
+                    strokeDasharray="2 2"
+                  />
+                )}
+              </svg>
+            </div>
+          )}
         </div>
       </div>
 
@@ -337,31 +429,34 @@ export function RamTimerPage({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <motion.button
               type="button"
+              disabled={busyPurge !== null}
               whileHover={{ y: -1 }}
               whileTap={{ scale: 0.96 }}
               onClick={() => runPurge("standby_list")}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-2 text-xs font-semibold text-blue-200 hover:bg-blue-500/25"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-2 text-xs font-semibold text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              <span>{t("Purge Standby", "Очистить Standby")}</span>
+              <span>{busyPurge === "standby_list" ? t("Purging...", "Очистка...") : t("Purge Standby", "Очистить Standby")}</span>
             </motion.button>
             <motion.button
               type="button"
+              disabled={busyPurge !== null}
               whileHover={{ y: -1 }}
               whileTap={{ scale: 0.96 }}
               onClick={() => runPurge("low_priority_standby")}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-600"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-50"
             >
-              <span>Low-Prio Standby</span>
+              <span>{busyPurge === "low_priority_standby" ? t("Purging...", "Очистка...") : "Low-Prio Standby"}</span>
             </motion.button>
             <motion.button
               type="button"
+              disabled={busyPurge !== null}
               whileHover={{ y: -1 }}
               whileTap={{ scale: 0.96 }}
               onClick={() => runPurge("working_sets")}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
             >
-              <span>{t("Empty Working Sets", "Сброс Working Sets")}</span>
+              <span>{busyPurge === "working_sets" ? t("Purging...", "Очистка...") : t("Empty Working Sets", "Сброс Working Sets")}</span>
             </motion.button>
           </div>
 
@@ -395,8 +490,13 @@ export function RamTimerPage({
                   type="number"
                   min={256}
                   step={256}
-                  value={effectiveCfg.standby_threshold_mb}
-                  onChange={(e) => setStandbyThresh(Number(e.target.value) || 4096)}
+                  value={standbyDraft}
+                  onChange={(e) => setStandbyDraft(e.target.value)}
+                  onBlur={() => {
+                    if (standbyDraft.trim() === "" || Number(standbyDraft) < 256) {
+                      setStandbyDraft(String(effectiveCfg.standby_threshold_mb));
+                    }
+                  }}
                   className="w-full rounded border border-zinc-700 bg-[#090A0D] px-2.5 py-1 font-mono text-zinc-100"
                 />
               </div>
@@ -408,8 +508,13 @@ export function RamTimerPage({
                   type="number"
                   min={128}
                   step={128}
-                  value={effectiveCfg.free_threshold_mb}
-                  onChange={(e) => setFreeThresh(Number(e.target.value) || 1024)}
+                  value={freeDraft}
+                  onChange={(e) => setFreeDraft(e.target.value)}
+                  onBlur={() => {
+                    if (freeDraft.trim() === "" || Number(freeDraft) < 128) {
+                      setFreeDraft(String(effectiveCfg.free_threshold_mb));
+                    }
+                  }}
                   className="w-full rounded border border-zinc-700 bg-[#090A0D] px-2.5 py-1 font-mono text-zinc-100"
                 />
               </div>
@@ -421,8 +526,13 @@ export function RamTimerPage({
                   type="number"
                   min={10}
                   step={10}
-                  value={effectiveCfg.cooldown_secs}
-                  onChange={(e) => setCooldownSecs(Number(e.target.value) || 60)}
+                  value={cooldownDraft}
+                  onChange={(e) => setCooldownDraft(e.target.value)}
+                  onBlur={() => {
+                    if (cooldownDraft.trim() === "" || Number(cooldownDraft) < 10) {
+                      setCooldownDraft(String(effectiveCfg.cooldown_secs));
+                    }
+                  }}
                   className="w-full rounded border border-zinc-700 bg-[#090A0D] px-2.5 py-1 font-mono text-zinc-100"
                 />
               </div>
@@ -567,7 +677,7 @@ export function RamTimerPage({
               </span>
               <ToggleSwitch
                 checked={timer?.auto_during_watched_games ?? true}
-                onChange={(next) => onToggleAutoTimerForGames(next)}
+                onChange={(next) => void handleAutoTimerToggle(next)}
                 accent="blue"
                 ariaLabel={t(
                   "Auto-enable 0.500 ms when Watchdog games launch",

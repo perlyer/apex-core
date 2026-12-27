@@ -9,7 +9,11 @@ $bundleDir  = Join-Path $releaseDir "bundle"
 
 $targets = @()
 $exe = Join-Path $releaseDir "ApexCore.exe"
-if (Test-Path $exe) { $targets += Get-Item $exe }
+$portable = Join-Path $bundleDir "ApexCore-portable-x64.exe"
+if (Test-Path $exe) {
+    Copy-Item $exe $portable -Force
+    $targets += Get-Item $portable
+}
 
 $nsisDir = Join-Path $bundleDir "nsis"
 if (Test-Path $nsisDir) {

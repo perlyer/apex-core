@@ -1,7 +1,9 @@
 pub mod cpu_manager;
 pub mod diagnostics;
+pub mod drift_guard;
 pub mod gpu_interrupts;
 pub mod memory_timer;
+pub mod net_probe;
 pub mod nic_tuner;
 pub mod power_plan;
 pub mod safety_vault;

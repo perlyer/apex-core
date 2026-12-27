@@ -1,5 +1,5 @@
 use crate::modules::safety_vault::{
-    read_registry_value_raw, RegistryHive, RegistryValueData, SafetyVault,
+    lock_or_recover, read_registry_value_raw, RegistryHive, RegistryValueData, SafetyVault,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,10 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, MAX_PATH, RECT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, MAX_PATH, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -25,8 +28,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, REALTIME_PRIORITY_CLASS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, SM_CXSCREEN,
-    SM_CYSCREEN,
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
 };
 
 const KNOWN_GAME_EXES: &[&str] = &[
@@ -131,6 +133,13 @@ const PROCESS_POWER_THROTTLING: u32 = 4;
 const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
 const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerThrottlingMode {
+    DisableForGame,
+    EnableEcoQos,
+    RestoreDefault,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn SetProcessInformation(
@@ -141,15 +150,19 @@ extern "system" {
     ) -> i32;
 }
 
-pub fn set_process_power_throttling(handle: HANDLE, disable_throttling: bool) -> bool {
+pub fn set_process_power_throttling_mode(handle: HANDLE, mode: PowerThrottlingMode) -> bool {
+    let (control_mask, state_mask) = match mode {
+        PowerThrottlingMode::DisableForGame => (PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0),
+        PowerThrottlingMode::EnableEcoQos => (
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        ),
+        PowerThrottlingMode::RestoreDefault => (0, 0),
+    };
     let state = ProcessPowerThrottlingState {
         version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        control_mask: if disable_throttling {
-            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-        } else {
-            0
-        },
-        state_mask: 0,
+        control_mask,
+        state_mask,
     };
     unsafe {
         SetProcessInformation(
@@ -161,10 +174,43 @@ pub fn set_process_power_throttling(handle: HANDLE, disable_throttling: bool) ->
     }
 }
 
+pub fn set_process_power_throttling(handle: HANDLE, disable_throttling: bool) -> bool {
+    set_process_power_throttling_mode(
+        handle,
+        if disable_throttling {
+            PowerThrottlingMode::DisableForGame
+        } else {
+            PowerThrottlingMode::RestoreDefault
+        },
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct SmartActivitySnapshot {
     pub boosted_games: Vec<String>,
     pub offloaded_apps: Vec<String>,
+    #[serde(default)]
+    pub protected_games: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoisyProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub memory_mb: f64,
+    pub thread_count: u32,
+    pub priority_label: String,
+    pub is_offloaded: bool,
+    pub is_excluded: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OriginalProcessState {
+    exe_name: String,
+    original_priority_class: u32,
+    original_affinity_mask: Option<usize>,
+    is_game: bool,
+    manual: bool,
 }
 
 pub fn is_known_game_exe(exe: &str) -> bool {
@@ -200,14 +246,22 @@ fn detect_foreground_fullscreen_pid() -> Option<u32> {
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return None;
         }
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        if screen_w <= 0 || screen_h <= 0 {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return None;
+        }
+        let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+        let mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if mon_w <= 0 || mon_h <= 0 {
             return None;
         }
         let win_w = rect.right - rect.left;
         let win_h = rect.bottom - rect.top;
-        if win_w * 100 >= screen_w * 95 && win_h * 100 >= screen_h * 95 {
+        if win_w * 100 >= mon_w * 95 && win_h * 100 >= mon_h * 95 {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid > 4 {
@@ -266,6 +320,8 @@ pub struct LogicalThreadInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhysicalCoreInfo {
     pub core_index: u8,
+    #[serde(default)]
+    pub display_index: usize,
     pub core_kind: CoreKind,
     pub efficiency_class: u8,
     pub scheduling_class: u8,
@@ -285,6 +341,8 @@ pub struct CcdDomain {
     pub id: u8,
     pub l3_cache_kb: u32,
     pub core_indices: Vec<u8>,
+    #[serde(default)]
+    pub is_vcache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +356,10 @@ pub struct CpuTopology {
     pub is_hybrid: bool,
     pub cppc_detected: bool,
     pub smt_enabled: bool,
+    #[serde(default)]
+    pub has_vcache_ccd: bool,
+    #[serde(default)]
+    pub vcache_ccd_id: Option<u8>,
     pub ccd_domains: Vec<CcdDomain>,
     pub cores: Vec<PhysicalCoreInfo>,
 }
@@ -358,6 +420,8 @@ impl ProcessPriority {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WatchdogPreset {
     PurePhysical,
+    VCacheCcd,
+    AllPCores,
     GoldenCores {
         top_n: usize,
     },
@@ -372,13 +436,23 @@ impl WatchdogPreset {
     pub fn label(&self) -> String {
         match self {
             Self::PurePhysical => "Pure Physical (No SMT)".to_string(),
+            Self::VCacheCcd => "3D V-Cache CCD".to_string(),
+            Self::AllPCores => "All P-Cores (SMT ON)".to_string(),
             Self::GoldenCores { top_n } => format!("Golden Cores Priority (Top {top_n})"),
-            Self::BackgroundOffload => "Background Offload".to_string(),
+            Self::BackgroundOffload => "Background Offload (EcoQoS)".to_string(),
             Self::Custom {
                 logical_indices, ..
             } => format!("Custom ({} threads)", logical_indices.len()),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActiveGameProfile {
+    pub exe_name: String,
+    pub timer_ms_override: Option<f64>,
+    pub power_plan_override: Option<String>,
+    pub offload_background: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,6 +464,12 @@ pub struct WatchdogRule {
     pub trigger_gaming_timer: bool,
     pub last_applied: Option<String>,
     pub last_pid: Option<u32>,
+    #[serde(default)]
+    pub timer_ms_override: Option<f64>,
+    #[serde(default)]
+    pub power_plan_override: Option<String>,
+    #[serde(default)]
+    pub offload_background: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,9 +504,10 @@ pub struct CpuManagerState {
     watchdog_enabled: Mutex<bool>,
     applied_pids: Mutex<HashSet<(u32, String)>>,
     active_gaming_match: Mutex<Option<String>>,
-    modified_pids: Mutex<HashMap<u32, (String, bool)>>,
+    modified_pids: Mutex<HashMap<u32, OriginalProcessState>>,
+    denied_pids: Mutex<HashMap<u32, String>>,
     smart_activity: Mutex<SmartActivitySnapshot>,
-    session_boosted_games: Mutex<HashSet<String>>,
+    session_boosted_games: Mutex<HashMap<String, String>>,
 }
 
 impl CpuManagerState {
@@ -441,6 +522,8 @@ impl CpuManagerState {
             is_hybrid: false,
             cppc_detected: false,
             smt_enabled: false,
+            has_vcache_ccd: false,
+            vcache_ccd_id: None,
             ccd_domains: Vec::new(),
             cores: Vec::new(),
         });
@@ -463,29 +546,26 @@ impl CpuManagerState {
             applied_pids: Mutex::new(HashSet::new()),
             active_gaming_match: Mutex::new(None),
             modified_pids: Mutex::new(HashMap::new()),
+            denied_pids: Mutex::new(HashMap::new()),
             smart_activity: Mutex::new(SmartActivitySnapshot::default()),
-            session_boosted_games: Mutex::new(HashSet::new()),
+            session_boosted_games: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn get_topology(&self) -> CpuTopology {
-        self.topology.lock().expect("topology mutex").clone()
+        lock_or_recover(&self.topology).clone()
     }
 
     pub fn refresh_topology(&self) -> Result<CpuTopology, String> {
         let topo = scan_cpu_topology()?;
-        *self.topology.lock().expect("topology mutex") = topo.clone();
+        *lock_or_recover(&self.topology) = topo.clone();
         Ok(topo)
     }
 
     pub fn sample_usage(&self) -> Result<CpuUsageSnapshot, String> {
-        let count = self
-            .topology
-            .lock()
-            .expect("topology mutex")
-            .logical_threads_count;
+        let count = lock_or_recover(&self.topology).logical_threads_count;
         let current = read_raw_perf_counters(count)?;
-        let mut prev = self.prev_perf.lock().expect("prev_perf mutex");
+        let mut prev = lock_or_recover(&self.prev_perf);
 
         if prev.len() != current.len() {
             *prev = current;
@@ -541,13 +621,9 @@ impl CpuManagerState {
 
     pub fn get_watchdog_state(&self) -> WatchdogStateSnapshot {
         WatchdogStateSnapshot {
-            watchdog_enabled: *self.watchdog_enabled.lock().expect("watchdog mutex"),
-            active_gaming_rule_match: self
-                .active_gaming_match
-                .lock()
-                .expect("gaming match mutex")
-                .clone(),
-            rules: self.rules.lock().expect("rules mutex").clone(),
+            watchdog_enabled: *lock_or_recover(&self.watchdog_enabled),
+            active_gaming_rule_match: lock_or_recover(&self.active_gaming_match).clone(),
+            rules: lock_or_recover(&self.rules).clone(),
         }
     }
 
@@ -556,9 +632,9 @@ impl CpuManagerState {
         enabled: bool,
         safety: &SafetyVault,
     ) -> WatchdogStateSnapshot {
-        *self.watchdog_enabled.lock().expect("watchdog mutex") = enabled;
+        *lock_or_recover(&self.watchdog_enabled) = enabled;
         if !enabled {
-            *self.active_gaming_match.lock().expect("gaming match mutex") = None;
+            *lock_or_recover(&self.active_gaming_match) = None;
         }
         safety.record_log(
             "cpu",
@@ -600,18 +676,19 @@ impl CpuManagerState {
             );
         }
 
-        let mut rules = self.rules.lock().expect("rules mutex");
-        if let Some(existing) = rules.iter_mut().find(|r| r.id == rule.id) {
+        let mut rules = lock_or_recover(&self.rules);
+        if let Some(existing) = rules
+            .iter_mut()
+            .find(|r| r.id == rule.id || r.exe_name.eq_ignore_ascii_case(&rule.exe_name))
+        {
+            rule.id = existing.id.clone();
             *existing = rule.clone();
         } else {
             rules.push(rule.clone());
         }
         self.save_rules_locked(&rules)?;
         // Clear applied PID cache so updated rule applies immediately
-        self.applied_pids
-            .lock()
-            .expect("applied_pids mutex")
-            .clear();
+        lock_or_recover(&self.applied_pids).clear();
 
         safety.record_log(
             "cpu",
@@ -629,7 +706,7 @@ impl CpuManagerState {
         rule_id: &str,
         safety: &SafetyVault,
     ) -> Result<Vec<WatchdogRule>, String> {
-        let mut rules = self.rules.lock().expect("rules mutex");
+        let mut rules = lock_or_recover(&self.rules);
         rules.retain(|r| r.id != rule_id);
         self.save_rules_locked(&rules)?;
         safety.record_log(
@@ -668,13 +745,10 @@ impl CpuManagerState {
             sanitized.push(rule);
         }
 
-        let mut rules = self.rules.lock().expect("rules mutex");
+        let mut rules = lock_or_recover(&self.rules);
         *rules = sanitized.clone();
         self.save_rules_locked(&rules)?;
-        self.applied_pids
-            .lock()
-            .expect("applied_pids mutex")
-            .clear();
+        lock_or_recover(&self.applied_pids).clear();
 
         safety.record_log(
             "cpu",
@@ -701,8 +775,62 @@ impl CpuManagerState {
     }
 
     pub fn list_processes(&self) -> Result<Vec<RunningProcessInfo>, String> {
-        let rules = self.rules.lock().expect("rules mutex").clone();
+        let rules = lock_or_recover(&self.rules).clone();
         enumerate_running_processes(&rules)
+    }
+
+    pub fn list_noisy_background_processes(
+        &self,
+        exclusions: &[String],
+        streamer_mode: bool,
+    ) -> Result<Vec<NoisyProcessInfo>, String> {
+        let rules = lock_or_recover(&self.rules).clone();
+        let procs = self.list_processes()?;
+        let mods = lock_or_recover(&self.modified_pids);
+        let mut out: Vec<NoisyProcessInfo> = procs
+            .into_iter()
+            .filter(|p| {
+                let lower = p.name.to_ascii_lowercase();
+                if lower == "apexcore.exe"
+                    || lower == "memory compression"
+                    || lower == "registry"
+                    || lower == "system"
+                    || lower == "dwm.exe"
+                    || lower == "explorer.exe"
+                    || lower == "svchost.exe"
+                    || lower == "csrss.exe"
+                    || lower == "lsass.exe"
+                    || lower == "wininit.exe"
+                    || lower == "services.exe"
+                    || lower == "msmpeng.exe"
+                    || is_known_game_exe(&p.name)
+                    || rules.iter().any(|r| {
+                        r.enabled
+                            && r.trigger_gaming_timer
+                            && r.exe_name.eq_ignore_ascii_case(&p.name)
+                    })
+                {
+                    return false;
+                }
+                p.memory_mb >= 40.0
+            })
+            .map(|p| {
+                let is_offloaded = matches!(mods.get(&p.pid), Some(s) if !s.is_game);
+                let is_excluded = is_excluded_from_offload(&p.name, exclusions, streamer_mode);
+                NoisyProcessInfo {
+                    pid: p.pid,
+                    name: p.name,
+                    memory_mb: p.memory_mb,
+                    thread_count: p.thread_count,
+                    priority_label: p.priority_label,
+                    is_offloaded,
+                    is_excluded,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.memory_mb.total_cmp(&a.memory_mb));
+        out.truncate(8);
+        Ok(out)
     }
 
     pub fn detect_running_gaming_rule(&self) -> Option<String> {
@@ -710,16 +838,49 @@ impl CpuManagerState {
     }
 
     pub fn detect_any_running_game(&self, smart_detect: bool) -> Option<String> {
-        let rules_snapshot = self.rules.lock().expect("rules mutex").clone();
+        let rules_snapshot = lock_or_recover(&self.rules).clone();
+        let Ok(procs) = enumerate_running_processes(&rules_snapshot) else {
+            return None;
+        };
+        self.detect_any_running_game_in_list(&procs, &rules_snapshot, smart_detect)
+    }
+
+    pub fn resolve_active_game_profile_in_list(
+        &self,
+        procs: &[RunningProcessInfo],
+        rules_snapshot: &[WatchdogRule],
+    ) -> Option<ActiveGameProfile> {
+        for proc in procs {
+            if let Some(rule) = rules_snapshot.iter().find(|r| {
+                r.enabled
+                    && r.exe_name.eq_ignore_ascii_case(&proc.name)
+                    && (r.timer_ms_override.is_some()
+                        || r.power_plan_override.is_some()
+                        || r.offload_background.is_some())
+            }) {
+                return Some(ActiveGameProfile {
+                    exe_name: proc.name.clone(),
+                    timer_ms_override: rule.timer_ms_override,
+                    power_plan_override: rule.power_plan_override.clone(),
+                    offload_background: rule.offload_background,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn detect_any_running_game_in_list(
+        &self,
+        procs: &[RunningProcessInfo],
+        rules_snapshot: &[WatchdogRule],
+        smart_detect: bool,
+    ) -> Option<String> {
         let game_rules: Vec<&WatchdogRule> = rules_snapshot
             .iter()
             .filter(|r| r.enabled && r.trigger_gaming_timer)
             .collect();
-        let Ok(procs) = enumerate_running_processes(&rules_snapshot) else {
-            return None;
-        };
 
-        for proc in &procs {
+        for proc in procs {
             if game_rules
                 .iter()
                 .any(|r| proc.name.eq_ignore_ascii_case(&r.exe_name))
@@ -732,7 +893,7 @@ impl CpuManagerState {
             return None;
         }
 
-        for proc in &procs {
+        for proc in procs {
             if is_known_game_exe(&proc.name) {
                 return Some(proc.name.clone());
             }
@@ -750,24 +911,24 @@ impl CpuManagerState {
     }
 
     pub fn get_smart_activity(&self) -> SmartActivitySnapshot {
-        self.smart_activity
-            .lock()
-            .expect("smart_activity mutex")
-            .clone()
+        lock_or_recover(&self.smart_activity).clone()
     }
 
     pub fn session_boosted_games_count(&self) -> usize {
-        self.session_boosted_games
-            .lock()
-            .expect("session_boosted_games mutex")
-            .len()
+        lock_or_recover(&self.session_boosted_games).len()
+    }
+
+    pub fn session_boosted_games_list(&self) -> Vec<String> {
+        let mut names: Vec<String> = lock_or_recover(&self.session_boosted_games)
+            .values()
+            .cloned()
+            .collect();
+        names.sort_by_key(|a| a.to_ascii_lowercase());
+        names
     }
 
     pub fn reset_session_boosted_games(&self) {
-        self.session_boosted_games
-            .lock()
-            .expect("session_boosted_games mutex")
-            .clear();
+        lock_or_recover(&self.session_boosted_games).clear();
     }
 
     pub fn tick_smart_boost(
@@ -778,24 +939,43 @@ impl CpuManagerState {
         streamer_mode: bool,
         safety: &SafetyVault,
     ) -> SmartActivitySnapshot {
-        let _ = self.tick_watchdog(safety);
-        let enabled = *self.watchdog_enabled.lock().expect("watchdog mutex");
-        if !enabled {
-            let empty = SmartActivitySnapshot::default();
-            *self.smart_activity.lock().expect("smart_activity mutex") = empty.clone();
-            return empty;
-        }
-
-        let rules_snapshot = self.rules.lock().expect("rules mutex").clone();
+        let rules_snapshot = lock_or_recover(&self.rules).clone();
         let Ok(procs) = enumerate_running_processes(&rules_snapshot) else {
             return self.get_smart_activity();
         };
+        self.tick_smart_boost_with_list(
+            &procs,
+            &rules_snapshot,
+            smart_game_detect,
+            smart_bg_offload,
+            offload_exclusions,
+            streamer_mode,
+            safety,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_smart_boost_with_list(
+        &self,
+        procs: &[RunningProcessInfo],
+        rules_snapshot: &[WatchdogRule],
+        smart_game_detect: bool,
+        smart_bg_offload: bool,
+        offload_exclusions: &[String],
+        streamer_mode: bool,
+        safety: &SafetyVault,
+    ) -> SmartActivitySnapshot {
+        let _ = self.tick_watchdog_with_list(procs, rules_snapshot, safety);
+        let enabled = *lock_or_recover(&self.watchdog_enabled);
+        if !enabled {
+            let empty = SmartActivitySnapshot::default();
+            *lock_or_recover(&self.smart_activity) = empty.clone();
+            return empty;
+        }
 
         let live_pid_set: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-        {
-            let mut mods = self.modified_pids.lock().expect("modified_pids mutex");
-            mods.retain(|pid, _| live_pid_set.contains(pid));
-        }
+        lock_or_recover(&self.modified_pids).retain(|pid, _| live_pid_set.contains(pid));
+        lock_or_recover(&self.denied_pids).retain(|pid, _| live_pid_set.contains(pid));
 
         let fg_pid = if smart_game_detect {
             detect_foreground_fullscreen_pid()
@@ -804,10 +984,35 @@ impl CpuManagerState {
         };
         let topo = self.get_topology();
 
+        if !smart_bg_offload {
+            let bg_to_restore: Vec<(u32, OriginalProcessState)> = {
+                let mut mods = lock_or_recover(&self.modified_pids);
+                let bg_pids: Vec<u32> = mods
+                    .iter()
+                    .filter(|(_, s)| !s.is_game)
+                    .map(|(pid, _)| *pid)
+                    .collect();
+                bg_pids
+                    .into_iter()
+                    .filter_map(|pid| mods.remove(&pid).map(|orig| (pid, orig)))
+                    .collect()
+            };
+            for (pid, orig) in bg_to_restore {
+                let _ = restore_process_defaults(pid, &orig, &topo, safety);
+            }
+        }
+
+        let default_game_preset = if topo.has_vcache_ccd {
+            WatchdogPreset::VCacheCcd
+        } else {
+            WatchdogPreset::PurePhysical
+        };
+
         let mut games_seen: Vec<String> = Vec::new();
         let mut offload_seen: Vec<String> = Vec::new();
+        let mut protected_seen: Vec<String> = Vec::new();
 
-        for proc in &procs {
+        for proc in procs {
             let matched_user_rule = rules_snapshot
                 .iter()
                 .find(|r| r.enabled && r.exe_name.eq_ignore_ascii_case(&proc.name));
@@ -823,12 +1028,25 @@ impl CpuManagerState {
                         }
                     }
                     _ => {
-                        if rule.trigger_gaming_timer
-                            && !games_seen
+                        if rule.trigger_gaming_timer {
+                            let is_denied =
+                                lock_or_recover(&self.denied_pids).contains_key(&proc.pid);
+                            lock_or_recover(&self.session_boosted_games)
+                                .entry(proc.name.to_ascii_lowercase())
+                                .or_insert_with(|| proc.name.clone());
+                            if is_denied {
+                                if !protected_seen
+                                    .iter()
+                                    .any(|x| x.eq_ignore_ascii_case(&proc.name))
+                                {
+                                    protected_seen.push(proc.name.clone());
+                                }
+                            } else if !games_seen
                                 .iter()
                                 .any(|x| x.eq_ignore_ascii_case(&proc.name))
-                        {
-                            games_seen.push(proc.name.clone());
+                            {
+                                games_seen.push(proc.name.clone());
+                            }
                         }
                     }
                 }
@@ -841,49 +1059,80 @@ impl CpuManagerState {
                         && is_fullscreen_game_candidate(&proc.name, proc.memory_mb)));
 
             if is_auto_game {
+                let is_denied = lock_or_recover(&self.denied_pids).contains_key(&proc.pid);
+                if is_denied {
+                    if !protected_seen
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&proc.name))
+                    {
+                        protected_seen.push(proc.name.clone());
+                    }
+                    continue;
+                }
+
                 if !games_seen
                     .iter()
                     .any(|x| x.eq_ignore_ascii_case(&proc.name))
                 {
                     games_seen.push(proc.name.clone());
                 }
-                self.session_boosted_games
-                    .lock()
-                    .expect("session_boosted_games mutex")
-                    .insert(proc.name.to_ascii_lowercase());
-                let already = self
-                    .modified_pids
-                    .lock()
-                    .expect("modified_pids mutex")
-                    .contains_key(&proc.pid);
-                if !already
-                    && apply_process_rule(
+                lock_or_recover(&self.session_boosted_games)
+                    .entry(proc.name.to_ascii_lowercase())
+                    .or_insert_with(|| proc.name.clone());
+
+                let already = lock_or_recover(&self.modified_pids).contains_key(&proc.pid);
+                if !already {
+                    match apply_process_rule_capturing(
                         proc.pid,
                         &proc.name,
-                        &WatchdogPreset::PurePhysical,
+                        &default_game_preset,
                         &topo,
                         safety,
-                    )
-                    .is_ok()
-                {
-                    self.modified_pids
-                        .lock()
-                        .expect("modified_pids mutex")
-                        .insert(proc.pid, (proc.name.clone(), true));
+                        true,
+                    ) {
+                        Ok((_, orig)) => {
+                            lock_or_recover(&self.modified_pids).insert(proc.pid, orig);
+                        }
+                        Err((is_access_denied, _)) if is_access_denied => {
+                            lock_or_recover(&self.denied_pids).insert(proc.pid, proc.name.clone());
+                            safety.record_log(
+                                "cpu",
+                                "Anti-Cheat Protected Process",
+                                &format!("PID {} ({})", proc.pid, proc.name),
+                                false,
+                                true,
+                                "OpenProcess denied by anti-cheat; skipping direct affinity edits and optimizing OS environment instead.".to_string(),
+                            );
+                            if !protected_seen
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&proc.name))
+                            {
+                                protected_seen.push(proc.name.clone());
+                            }
+                            games_seen.retain(|x| !x.eq_ignore_ascii_case(&proc.name));
+                        }
+                        Err(_) => {}
+                    }
                 }
                 continue;
             }
 
             if smart_bg_offload && is_known_background_exe(&proc.name) {
                 if is_excluded_from_offload(&proc.name, offload_exclusions, streamer_mode) {
-                    let was_offloaded = {
-                        let mut mods = self.modified_pids.lock().expect("modified_pids mutex");
-                        matches!(mods.get(&proc.pid), Some((_, false)))
-                            && mods.remove(&proc.pid).is_some()
+                    let prev_state = {
+                        let mut mods = lock_or_recover(&self.modified_pids);
+                        if matches!(mods.get(&proc.pid), Some(s) if !s.is_game && !s.manual) {
+                            mods.remove(&proc.pid)
+                        } else {
+                            None
+                        }
                     };
-                    if was_offloaded {
-                        let _ = restore_process_defaults(proc.pid, &proc.name, &topo, safety);
+                    if let Some(orig) = prev_state {
+                        let _ = restore_process_defaults(proc.pid, &orig, &topo, safety);
                     }
+                    continue;
+                }
+                if lock_or_recover(&self.denied_pids).contains_key(&proc.pid) {
                     continue;
                 }
                 if !offload_seen
@@ -892,25 +1141,24 @@ impl CpuManagerState {
                 {
                     offload_seen.push(proc.name.clone());
                 }
-                let already = self
-                    .modified_pids
-                    .lock()
-                    .expect("modified_pids mutex")
-                    .contains_key(&proc.pid);
-                if !already
-                    && apply_process_rule(
+                let already = lock_or_recover(&self.modified_pids).contains_key(&proc.pid);
+                if !already {
+                    match apply_process_rule_capturing(
                         proc.pid,
                         &proc.name,
                         &WatchdogPreset::BackgroundOffload,
                         &topo,
                         safety,
-                    )
-                    .is_ok()
-                {
-                    self.modified_pids
-                        .lock()
-                        .expect("modified_pids mutex")
-                        .insert(proc.pid, (proc.name.clone(), false));
+                        false,
+                    ) {
+                        Ok((_, orig)) => {
+                            lock_or_recover(&self.modified_pids).insert(proc.pid, orig);
+                        }
+                        Err((is_access_denied, _)) if is_access_denied => {
+                            lock_or_recover(&self.denied_pids).insert(proc.pid, proc.name.clone());
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
         }
@@ -918,39 +1166,101 @@ impl CpuManagerState {
         let snap = SmartActivitySnapshot {
             boosted_games: games_seen,
             offloaded_apps: offload_seen,
+            protected_games: protected_seen,
         };
-        *self.smart_activity.lock().expect("smart_activity mutex") = snap.clone();
+        *lock_or_recover(&self.smart_activity) = snap.clone();
         snap
     }
 
     pub fn restore_all_modified_processes(&self, safety: &SafetyVault) -> usize {
-        let entries: Vec<(u32, (String, bool))> = {
-            let mut mods = self.modified_pids.lock().expect("modified_pids mutex");
-            mods.drain().collect()
-        };
-        let mut applied_rules_entries: Vec<(u32, String)> = Vec::new();
-        {
-            let mut app_pids = self.applied_pids.lock().expect("applied_pids mutex");
-            for (pid, _) in app_pids.drain() {
-                applied_rules_entries.push((pid, "watchdog".to_string()));
-            }
-        }
+        let entries: Vec<(u32, OriginalProcessState)> =
+            lock_or_recover(&self.modified_pids).drain().collect();
+        let applied_rules_entries: Vec<u32> = lock_or_recover(&self.applied_pids)
+            .drain()
+            .map(|(pid, _)| pid)
+            .collect();
+        lock_or_recover(&self.denied_pids).clear();
 
-        *self.smart_activity.lock().expect("smart_activity mutex") =
-            SmartActivitySnapshot::default();
-        *self.active_gaming_match.lock().expect("gaming match mutex") = None;
+        *lock_or_recover(&self.smart_activity) = SmartActivitySnapshot::default();
+        *lock_or_recover(&self.active_gaming_match) = None;
 
         let topo = self.get_topology();
         let mut seen = HashSet::new();
         let mut restored = 0usize;
 
-        for (pid, (exe, _)) in entries {
-            if seen.insert(pid) && restore_process_defaults(pid, &exe, &topo, safety).is_ok() {
+        for (pid, orig) in entries {
+            if seen.insert(pid) && restore_process_defaults(pid, &orig, &topo, safety).is_ok() {
                 restored += 1;
             }
         }
-        for (pid, tag) in applied_rules_entries {
-            if seen.insert(pid) && restore_process_defaults(pid, &tag, &topo, safety).is_ok() {
+        for pid in applied_rules_entries {
+            let fallback = OriginalProcessState {
+                exe_name: "watchdog".to_string(),
+                original_priority_class: NORMAL_PRIORITY_CLASS.0,
+                original_affinity_mask: None,
+                is_game: true,
+                manual: false,
+            };
+            if seen.insert(pid) && restore_process_defaults(pid, &fallback, &topo, safety).is_ok() {
+                restored += 1;
+            }
+        }
+        restored
+    }
+
+    pub fn is_pid_offloaded(&self, pid: u32) -> bool {
+        matches!(
+            lock_or_recover(&self.modified_pids).get(&pid),
+            Some(s) if !s.is_game
+        )
+    }
+
+    pub fn restore_pid(&self, pid: u32, safety: &SafetyVault) -> Result<String, String> {
+        let topo = self.get_topology();
+        if safety.is_dry_run() {
+            let msg = format!("[SIMULATED] Restored PID {} to default scheduling", pid);
+            safety.record_log(
+                "cpu",
+                "Restored Process Scheduling",
+                &format!("PID {pid}"),
+                true,
+                true,
+                msg.clone(),
+            );
+            return Ok(msg);
+        }
+
+        let orig = lock_or_recover(&self.modified_pids).remove(&pid);
+        lock_or_recover(&self.applied_pids).retain(|(p, _)| *p != pid);
+        if let Some(orig) = orig {
+            let exe = orig.exe_name.clone();
+            restore_process_defaults(pid, &orig, &topo, safety)?;
+            Ok(format!("Restored PID {pid} ({exe}) to default scheduling"))
+        } else {
+            Ok(format!("PID {pid} already at default scheduling"))
+        }
+    }
+
+    pub fn restore_offloaded_by_exe(&self, exe_name: &str, safety: &SafetyVault) -> usize {
+        if safety.is_dry_run() {
+            return 0;
+        }
+        let targets: Vec<(u32, OriginalProcessState)> = {
+            let mut mods = lock_or_recover(&self.modified_pids);
+            let pids: Vec<u32> = mods
+                .iter()
+                .filter(|(_, s)| !s.is_game && s.exe_name.eq_ignore_ascii_case(exe_name))
+                .map(|(pid, _)| *pid)
+                .collect();
+            pids.into_iter()
+                .filter_map(|pid| mods.remove(&pid).map(|orig| (pid, orig)))
+                .collect()
+        };
+        let topo = self.get_topology();
+        let mut restored = 0usize;
+        for (pid, orig) in targets {
+            lock_or_recover(&self.applied_pids).retain(|(p, _)| *p != pid);
+            if restore_process_defaults(pid, &orig, &topo, safety).is_ok() {
                 restored += 1;
             }
         }
@@ -965,39 +1275,70 @@ impl CpuManagerState {
         safety: &SafetyVault,
     ) -> Result<String, String> {
         let topo = self.get_topology();
-        apply_process_rule(pid, exe_name, preset, &topo, safety)
+        let is_game = !matches!(preset, WatchdogPreset::BackgroundOffload);
+        match apply_process_rule_capturing(pid, exe_name, preset, &topo, safety, is_game) {
+            Ok((msg, orig)) => {
+                if !safety.is_dry_run() {
+                    let mut mods = lock_or_recover(&self.modified_pids);
+                    mods.entry(pid)
+                        .and_modify(|existing| {
+                            existing.is_game = is_game;
+                            existing.manual = true;
+                        })
+                        .or_insert_with(|| {
+                            let mut s = orig;
+                            s.manual = true;
+                            s
+                        });
+                }
+                Ok(msg)
+            }
+            Err((_, err)) => Err(err),
+        }
     }
 
     /// Runs one Watchdog scan pass; returns `Some(exe_name)` if any `trigger_gaming_timer` rule
     /// currently has a live matching process running.
     pub fn tick_watchdog(&self, safety: &SafetyVault) -> Option<String> {
-        let enabled = *self.watchdog_enabled.lock().expect("watchdog mutex");
+        let enabled = *lock_or_recover(&self.watchdog_enabled);
         if !enabled {
             return None;
         }
-
-        let rules_snapshot = self.rules.lock().expect("rules mutex").clone();
+        let rules_snapshot = lock_or_recover(&self.rules).clone();
         if rules_snapshot.is_empty() {
-            *self.active_gaming_match.lock().expect("gaming match mutex") = None;
+            *lock_or_recover(&self.active_gaming_match) = None;
+            return None;
+        }
+        let Ok(procs) = enumerate_running_processes(&rules_snapshot) else {
+            return None;
+        };
+        self.tick_watchdog_with_list(&procs, &rules_snapshot, safety)
+    }
+
+    pub fn tick_watchdog_with_list(
+        &self,
+        procs: &[RunningProcessInfo],
+        rules_snapshot: &[WatchdogRule],
+        safety: &SafetyVault,
+    ) -> Option<String> {
+        let enabled = *lock_or_recover(&self.watchdog_enabled);
+        if !enabled {
+            return None;
+        }
+        if rules_snapshot.is_empty() {
+            *lock_or_recover(&self.active_gaming_match) = None;
             return None;
         }
 
-        let procs = match enumerate_running_processes(&rules_snapshot) {
-            Ok(p) => p,
-            Err(_) => return None,
-        };
-
         let live_pid_set: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
-        {
-            let mut applied = self.applied_pids.lock().expect("applied_pids mutex");
-            applied.retain(|(pid, _)| live_pid_set.contains(pid));
-        }
+        lock_or_recover(&self.applied_pids).retain(|(pid, _)| live_pid_set.contains(pid));
+        lock_or_recover(&self.denied_pids).retain(|pid, _| live_pid_set.contains(pid));
 
         let topo = self.get_topology();
         let mut active_gaming_exe: Option<String> = None;
         let mut updated_rule_timestamps: Vec<(String, u32)> = Vec::new();
 
-        for proc in &procs {
+        for proc in procs {
             for rule in rules_snapshot.iter().filter(|r| r.enabled) {
                 if proc.name.eq_ignore_ascii_case(&rule.exe_name) {
                     if rule.trigger_gaming_timer && active_gaming_exe.is_none() {
@@ -1005,21 +1346,32 @@ impl CpuManagerState {
                     }
 
                     let key = (proc.pid, rule.id.clone());
-                    let already_applied = self
-                        .applied_pids
-                        .lock()
-                        .expect("applied_pids mutex")
-                        .contains(&key);
+                    let already_applied = lock_or_recover(&self.applied_pids).contains(&key);
+                    let is_denied = lock_or_recover(&self.denied_pids).contains_key(&proc.pid);
 
-                    if !already_applied
-                        && apply_process_rule(proc.pid, &proc.name, &rule.preset, &topo, safety)
-                            .is_ok()
-                    {
-                        self.applied_pids
-                            .lock()
-                            .expect("applied_pids mutex")
-                            .insert(key);
-                        updated_rule_timestamps.push((rule.id.clone(), proc.pid));
+                    if !already_applied && !is_denied {
+                        let is_game = !matches!(rule.preset, WatchdogPreset::BackgroundOffload);
+                        match apply_process_rule_capturing(
+                            proc.pid,
+                            &proc.name,
+                            &rule.preset,
+                            &topo,
+                            safety,
+                            is_game,
+                        ) {
+                            Ok((_, orig)) => {
+                                lock_or_recover(&self.applied_pids).insert(key);
+                                lock_or_recover(&self.modified_pids)
+                                    .entry(proc.pid)
+                                    .or_insert(orig);
+                                updated_rule_timestamps.push((rule.id.clone(), proc.pid));
+                            }
+                            Err((is_access_denied, _)) if is_access_denied => {
+                                lock_or_recover(&self.denied_pids)
+                                    .insert(proc.pid, proc.name.clone());
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
             }
@@ -1027,7 +1379,7 @@ impl CpuManagerState {
 
         if !updated_rule_timestamps.is_empty() {
             let now_str = Local::now().format("%H:%M:%S").to_string();
-            let mut rules = self.rules.lock().expect("rules mutex");
+            let mut rules = lock_or_recover(&self.rules);
             for (rid, pid) in updated_rule_timestamps {
                 if let Some(r) = rules.iter_mut().find(|r| r.id == rid) {
                     r.last_applied = Some(now_str.clone());
@@ -1037,7 +1389,7 @@ impl CpuManagerState {
             let _ = self.save_rules_locked(&rules);
         }
 
-        *self.active_gaming_match.lock().expect("gaming match mutex") = active_gaming_exe.clone();
+        *lock_or_recover(&self.active_gaming_match) = active_gaming_exe.clone();
         active_gaming_exe
     }
 }
@@ -1094,6 +1446,7 @@ pub fn scan_cpu_topology() -> Result<CpuTopology, String> {
 
         cores.push(PhysicalCoreInfo {
             core_index: core_idx,
+            display_index: 0,
             core_kind,
             efficiency_class: primary.efficiency_class,
             scheduling_class: primary.scheduling_class,
@@ -1128,10 +1481,13 @@ pub fn scan_cpu_topology() -> Result<CpuTopology, String> {
         }
     }
 
-    // Re-sort physical cores in physical core_index order for matrix layout
+    // Re-sort physical cores in physical core_index order and assign sequential display indices
     cores.sort_by_key(|c| c.core_index);
+    for (idx, core) in cores.iter_mut().enumerate() {
+        core.display_index = idx;
+    }
 
-    // Group into CCD / L3 domains
+    // Group into CCD / L3 domains and detect asymmetric 3D V-Cache CCD (AMD Dual-CCD X3D)
     let mut ccd_map: BTreeMap<u8, (u32, Vec<u8>)> = BTreeMap::new();
     for core in &cores {
         let entry = ccd_map
@@ -1141,14 +1497,22 @@ pub fn scan_cpu_topology() -> Result<CpuTopology, String> {
         entry.1.push(core.core_index);
     }
 
+    let min_l3 = ccd_map.values().map(|(l3, _)| *l3).min().unwrap_or(0);
+    let max_l3 = ccd_map.values().map(|(l3, _)| *l3).max().unwrap_or(0);
+    let asymmetric_vcache = ccd_map.len() >= 2 && min_l3 > 0 && max_l3 >= min_l3.saturating_mul(2);
+
     let ccd_domains: Vec<CcdDomain> = ccd_map
         .into_iter()
         .map(|(id, (l3_cache_kb, core_indices))| CcdDomain {
             id,
             l3_cache_kb,
             core_indices,
+            is_vcache: asymmetric_vcache && l3_cache_kb == max_l3,
         })
         .collect();
+
+    let vcache_ccd_id = ccd_domains.iter().find(|d| d.is_vcache).map(|d| d.id);
+    let has_vcache_ccd = vcache_ccd_id.is_some();
 
     let p_core_count = cores
         .iter()
@@ -1171,6 +1535,8 @@ pub fn scan_cpu_topology() -> Result<CpuTopology, String> {
         is_hybrid,
         cppc_detected,
         smt_enabled,
+        has_vcache_ccd,
+        vcache_ccd_id,
         ccd_domains,
         cores,
     })
@@ -1231,7 +1597,7 @@ fn query_system_cpu_sets() -> Result<Vec<LogicalThreadInfo>, String> {
             result.push(LogicalThreadInfo {
                 cpu_set_id: cs.Id,
                 group: cs.Group,
-                logical_index: cs.LogicalProcessorIndex as u32,
+                logical_index: (cs.Group as u32) * 64 + (cs.LogicalProcessorIndex as u32),
                 core_index: cs.CoreIndex,
                 is_smt: false,
                 efficiency_class: cs.EfficiencyClass,
@@ -1401,6 +1767,46 @@ pub fn compute_target_cores(
             }
             ProcessPriority::High
         }
+        WatchdogPreset::VCacheCcd => {
+            let target_ccd = topology.vcache_ccd_id;
+            let iter_cores: Vec<&PhysicalCoreInfo> = if let Some(ccd_id) = target_ccd {
+                topology
+                    .cores
+                    .iter()
+                    .filter(|c| c.ccd_index == ccd_id)
+                    .collect()
+            } else {
+                topology
+                    .cores
+                    .iter()
+                    .filter(|c| c.core_kind == CoreKind::PCore)
+                    .collect()
+            };
+            for core in iter_cores {
+                if let Some(primary) = core.threads.first() {
+                    cpu_set_ids.push(primary.cpu_set_id);
+                    if primary.logical_index < 64 {
+                        mask |= 1u64 << primary.logical_index;
+                    }
+                }
+            }
+            ProcessPriority::High
+        }
+        WatchdogPreset::AllPCores => {
+            for core in topology
+                .cores
+                .iter()
+                .filter(|c| c.core_kind == CoreKind::PCore)
+            {
+                for t in &core.threads {
+                    cpu_set_ids.push(t.cpu_set_id);
+                    if t.logical_index < 64 {
+                        mask |= 1u64 << t.logical_index;
+                    }
+                }
+            }
+            ProcessPriority::High
+        }
         WatchdogPreset::GoldenCores { top_n } => {
             let mut p_cores: Vec<&PhysicalCoreInfo> = topology
                 .cores
@@ -1426,6 +1832,16 @@ pub fn compute_target_cores(
                 .collect();
             if !e_cores.is_empty() {
                 for core in e_cores {
+                    for t in &core.threads {
+                        cpu_set_ids.push(t.cpu_set_id);
+                        if t.logical_index < 64 {
+                            mask |= 1u64 << t.logical_index;
+                        }
+                    }
+                }
+            } else if let Some(vcache_id) = topology.vcache_ccd_id {
+                // On dual-CCD AMD X3D, offload background apps to the non-V-Cache CCD
+                for core in topology.cores.iter().filter(|c| c.ccd_index != vcache_id) {
                     for t in &core.threads {
                         cpu_set_ids.push(t.cpu_set_id);
                         if t.logical_index < 64 {
@@ -1478,13 +1894,30 @@ pub fn apply_process_rule(
     topology: &CpuTopology,
     safety: &SafetyVault,
 ) -> Result<String, String> {
+    let is_game = !matches!(preset, WatchdogPreset::BackgroundOffload);
+    apply_process_rule_capturing(pid, exe_name, preset, topology, safety, is_game)
+        .map(|(msg, _)| msg)
+        .map_err(|(_, err)| err)
+}
+
+fn apply_process_rule_capturing(
+    pid: u32,
+    exe_name: &str,
+    preset: &WatchdogPreset,
+    topology: &CpuTopology,
+    safety: &SafetyVault,
+    is_game: bool,
+) -> Result<(String, OriginalProcessState), (bool, String)> {
     let (cpu_set_ids, mask, priority) = compute_target_cores(topology, preset);
-    if cpu_set_ids.is_empty() || mask == 0 {
-        return Err("No target CPU cores resolved for preset.".into());
+    if cpu_set_ids.is_empty() {
+        return Err((false, "No target CPU cores resolved for preset.".into()));
     }
 
     let dry_run = safety.is_dry_run();
-    let api_label = format!("PID {} ({}) -> SetProcessDefaultCpuSets + SetProcessAffinityMask(0x{:X}) + SetPriorityClass({:?})", pid, exe_name, mask, priority);
+    let api_label = format!(
+        "PID {} ({}) -> SetProcessDefaultCpuSets + SetPriorityClass({:?})",
+        pid, exe_name, priority
+    );
 
     if dry_run {
         let msg = format!(
@@ -1502,7 +1935,16 @@ pub fn apply_process_rule(
             true,
             msg.clone(),
         );
-        return Ok(msg);
+        return Ok((
+            msg,
+            OriginalProcessState {
+                exe_name: exe_name.to_string(),
+                original_priority_class: NORMAL_PRIORITY_CLASS.0,
+                original_affinity_mask: None,
+                is_game,
+                manual: false,
+            },
+        ));
     }
 
     unsafe {
@@ -1512,46 +1954,81 @@ pub fn apply_process_rule(
             pid,
         )
         .map_err(|e| {
+            let is_denied = e.code() == ERROR_ACCESS_DENIED.to_hresult();
             let msg = format!("OpenProcess(PID {}) denied/failed: {}", pid, e);
-            safety.record_log(
-                "cpu",
-                "Apply Process Rule",
-                &api_label,
-                false,
-                false,
-                msg.clone(),
-            );
-            msg
+            if !is_denied {
+                safety.record_log(
+                    "cpu",
+                    "Apply Process Rule",
+                    &api_label,
+                    false,
+                    false,
+                    msg.clone(),
+                );
+            }
+            (is_denied, msg)
         })?;
 
+        let orig_prio_raw = GetPriorityClass(handle);
+        let original_priority_class = if orig_prio_raw == 0 {
+            NORMAL_PRIORITY_CLASS.0
+        } else {
+            orig_prio_raw
+        };
+        let mut proc_mask = 0usize;
+        let mut sys_mask = 0usize;
+        let original_affinity_mask =
+            if GetProcessAffinityMask(handle, &mut proc_mask, &mut sys_mask).is_ok() {
+                Some(proc_mask)
+            } else {
+                None
+            };
+
+        // Prefer soft Windows 10/11 CPU Sets; only apply hard affinity mask if CPU Sets fail
+        // and the system has <= 64 logical threads in group 0.
         let cpu_set_ok = SetProcessDefaultCpuSets(handle, Some(&cpu_set_ids)).as_bool();
-        let affinity_res = SetProcessAffinityMask(handle, mask as usize);
+        let affinity_applied = if !cpu_set_ok && mask != 0 && topology.logical_threads_count <= 64 {
+            SetProcessAffinityMask(handle, mask as usize).is_ok()
+        } else {
+            false
+        };
+
         let priority_res = SetPriorityClass(
             handle,
             windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(priority.to_win32_flag()),
         );
-        let is_gaming_preset = matches!(
-            preset,
-            WatchdogPreset::PurePhysical | WatchdogPreset::GoldenCores { .. }
-        ) || matches!(
-            priority,
-            ProcessPriority::AboveNormal | ProcessPriority::High
-        );
-        let throttling_disabled = if is_gaming_preset {
-            set_process_power_throttling(handle, true)
-        } else {
-            false
+        let throttle_mode = match preset {
+            WatchdogPreset::BackgroundOffload => PowerThrottlingMode::EnableEcoQos,
+            WatchdogPreset::PurePhysical
+            | WatchdogPreset::VCacheCcd
+            | WatchdogPreset::AllPCores
+            | WatchdogPreset::GoldenCores { .. } => PowerThrottlingMode::DisableForGame,
+            WatchdogPreset::Custom { priority, .. } => match priority {
+                ProcessPriority::AboveNormal | ProcessPriority::High => {
+                    PowerThrottlingMode::DisableForGame
+                }
+                ProcessPriority::BelowNormal | ProcessPriority::Idle => {
+                    PowerThrottlingMode::EnableEcoQos
+                }
+                ProcessPriority::Normal => PowerThrottlingMode::RestoreDefault,
+            },
         };
+        let throttle_ok = set_process_power_throttling_mode(handle, throttle_mode);
         let _ = CloseHandle(handle);
 
-        let success = cpu_set_ok || affinity_res.is_ok();
+        let success = cpu_set_ok || affinity_applied;
+        let throttle_label = match (throttle_ok, throttle_mode) {
+            (true, PowerThrottlingMode::DisableForGame) => "OFF",
+            (true, PowerThrottlingMode::EnableEcoQos) => "ECOQOS",
+            _ => "DEFAULT",
+        };
         let detail = format!(
-            "Preset '{}': SetProcessDefaultCpuSets={}, SetProcessAffinityMask={}, SetPriorityClass={}, PowerThrottling={}",
+            "Preset '{}': CpuSets={}, HardAffinity={}, Priority={}, PowerThrottling={}",
             preset.label(),
             if cpu_set_ok { "OK" } else { "SKIP" },
-            if affinity_res.is_ok() { "OK" } else { "ERR" },
+            if affinity_applied { "OK" } else { "SOFT" },
             if priority_res.is_ok() { "OK" } else { "ERR" },
-            if throttling_disabled { "OFF" } else { "DEFAULT" },
+            throttle_label,
         );
         safety.record_log(
             "cpu",
@@ -1563,9 +2040,18 @@ pub fn apply_process_rule(
         );
 
         if !success {
-            return Err(detail);
+            return Err((false, detail));
         }
-        Ok(detail)
+        Ok((
+            detail,
+            OriginalProcessState {
+                exe_name: exe_name.to_string(),
+                original_priority_class,
+                original_affinity_mask,
+                is_game,
+                manual: false,
+            },
+        ))
     }
 }
 
@@ -1585,21 +2071,22 @@ pub fn is_excluded_from_offload(
     })
 }
 
-pub fn restore_process_defaults(
+fn restore_process_defaults(
     pid: u32,
-    exe_name: &str,
+    orig: &OriginalProcessState,
     topology: &CpuTopology,
     safety: &SafetyVault,
 ) -> Result<(), String> {
     if safety.is_dry_run() {
         return Ok(());
     }
-    let full_mask: usize =
+    let fallback_mask: usize =
         if topology.logical_threads_count == 0 || topology.logical_threads_count >= 64 {
             usize::MAX
         } else {
             ((1u64 << topology.logical_threads_count) - 1) as usize
         };
+    let target_mask = orig.original_affinity_mask.unwrap_or(fallback_mask);
 
     unsafe {
         let handle = OpenProcess(
@@ -1610,22 +2097,27 @@ pub fn restore_process_defaults(
         .map_err(|e| format!("OpenProcess({}) failed: {}", pid, e))?;
 
         let _ = SetProcessDefaultCpuSets(handle, None);
-        let _ = SetProcessAffinityMask(handle, full_mask);
+        if topology.logical_threads_count <= 64 {
+            let _ = SetProcessAffinityMask(handle, target_mask);
+        }
         let _ = SetPriorityClass(
             handle,
-            windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(NORMAL_PRIORITY_CLASS.0),
+            windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(orig.original_priority_class),
         );
-        let _ = set_process_power_throttling(handle, false);
+        let _ = set_process_power_throttling_mode(handle, PowerThrottlingMode::RestoreDefault);
         let _ = CloseHandle(handle);
     }
 
     safety.record_log(
         "cpu",
         "Restored Process Scheduling",
-        &format!("PID {} ({})", pid, exe_name),
+        &format!("PID {} ({})", pid, orig.exe_name),
         false,
         true,
-        "Cleared CpuSets, restored full affinity mask & Normal priority".to_string(),
+        format!(
+            "Cleared CpuSets, restored affinity & original priority ({})",
+            ProcessPriority::from_win32_flag(orig.original_priority_class)
+        ),
     );
     Ok(())
 }
@@ -1801,14 +2293,18 @@ mod tests {
             is_hybrid: true,
             cppc_detected: true,
             smt_enabled: true,
+            has_vcache_ccd: false,
+            vcache_ccd_id: None,
             ccd_domains: vec![CcdDomain {
                 id: 0,
                 l3_cache_kb: 24576,
                 core_indices: vec![0, 2, 4, 5],
+                is_vcache: false,
             }],
             cores: vec![
                 PhysicalCoreInfo {
                     core_index: 0,
+                    display_index: 0,
                     core_kind: CoreKind::PCore,
                     efficiency_class: 1,
                     scheduling_class: 6,
@@ -1851,6 +2347,7 @@ mod tests {
                 },
                 PhysicalCoreInfo {
                     core_index: 2,
+                    display_index: 1,
                     core_kind: CoreKind::PCore,
                     efficiency_class: 1,
                     scheduling_class: 5,
@@ -1893,6 +2390,7 @@ mod tests {
                 },
                 PhysicalCoreInfo {
                     core_index: 4,
+                    display_index: 2,
                     core_kind: CoreKind::ECore,
                     efficiency_class: 0,
                     scheduling_class: 1,
@@ -1920,6 +2418,7 @@ mod tests {
                 },
                 PhysicalCoreInfo {
                     core_index: 5,
+                    display_index: 3,
                     core_kind: CoreKind::ECore,
                     efficiency_class: 0,
                     scheduling_class: 0,
@@ -1983,6 +2482,23 @@ mod tests {
     }
 
     #[test]
+    fn legacy_watchdog_rule_json_defaults_per_game_overrides() {
+        let raw = r#"{
+            "id": "r1",
+            "exe_name": "cs2.exe",
+            "preset": { "type": "pure_physical" },
+            "enabled": true,
+            "trigger_gaming_timer": true,
+            "last_applied": null,
+            "last_pid": null
+        }"#;
+        let parsed: WatchdogRule = serde_json::from_str(raw).expect("parse legacy rule");
+        assert!(parsed.timer_ms_override.is_none());
+        assert!(parsed.power_plan_override.is_none());
+        assert!(parsed.offload_background.is_none());
+    }
+
+    #[test]
     fn streamer_mode_protects_obs_and_discord_automatically() {
         let empty: Vec<String> = Vec::new();
         assert!(!is_excluded_from_offload("obs64.exe", &empty, false));
@@ -2003,5 +2519,61 @@ mod tests {
         let me = unsafe { GetCurrentProcess() };
         assert!(set_process_power_throttling(me, true));
         assert!(set_process_power_throttling(me, false));
+    }
+
+    #[test]
+    fn manual_offload_tracking_and_restore_pid_work() {
+        let state = CpuManagerState::new(std::env::temp_dir());
+        let safety = SafetyVault::new();
+        safety.set_dry_run(true);
+
+        assert!(!state.is_pid_offloaded(424242));
+        {
+            let mut mods = lock_or_recover(&state.modified_pids);
+            mods.insert(
+                424242,
+                OriginalProcessState {
+                    exe_name: "demo_bg.exe".to_string(),
+                    original_priority_class: NORMAL_PRIORITY_CLASS.0,
+                    original_affinity_mask: None,
+                    is_game: false,
+                    manual: true,
+                },
+            );
+        }
+        assert!(state.is_pid_offloaded(424242));
+
+        // Dry-run restore returns simulated confirmation without touching OS handles
+        let msg = state
+            .restore_pid(424242, &safety)
+            .expect("dry-run restore_pid should succeed");
+        assert!(msg.contains("SIMULATED"));
+
+        // Switching entry to game flag marks it no longer offloaded
+        lock_or_recover(&state.modified_pids)
+            .entry(424242)
+            .and_modify(|e| {
+                e.is_game = true;
+                e.manual = true;
+            });
+        assert!(!state.is_pid_offloaded(424242));
+    }
+
+    #[test]
+    fn apply_preset_to_pid_dry_run_does_not_mutate_modified_pids() {
+        let state = CpuManagerState::new(std::env::temp_dir());
+        let safety = SafetyVault::new();
+        safety.set_dry_run(true);
+
+        let msg = state
+            .apply_preset_to_pid(
+                99999,
+                "wallpaper32.exe",
+                &WatchdogPreset::BackgroundOffload,
+                &safety,
+            )
+            .expect("dry-run apply_preset_to_pid should succeed");
+        assert!(msg.contains("SIMULATED"));
+        assert!(!state.is_pid_offloaded(99999));
     }
 }

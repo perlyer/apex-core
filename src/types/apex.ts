@@ -6,6 +6,7 @@ export interface SafetyStatus {
   backups_dir: string;
   snapshot_count: number;
   baseline_entry_count: number;
+  power_baseline_count?: number;
   total_logs: number;
 }
 
@@ -24,6 +25,32 @@ export interface AppSettings {
   offload_exclusions: string[];
   auto_check_updates: boolean;
   auto_install_updates: boolean;
+  onboarding_completed?: boolean;
+  auto_battery_saver?: boolean;
+}
+
+export interface PowerSourceStatus {
+  has_battery: boolean;
+  on_battery: boolean;
+  battery_percent: number | null;
+}
+
+export interface ConflictAppInfo {
+  pid: number;
+  exe_name: string;
+  product_name: string;
+  severity: "warn" | "info" | string;
+  reason_en: string;
+  reason_ru: string;
+  advice_en: string;
+  advice_ru: string;
+  is_offloaded?: boolean;
+}
+
+export interface PickedTextFile {
+  name: string;
+  path: string;
+  content: string;
 }
 
 export interface AutostartStatus {
@@ -58,8 +85,135 @@ export interface BoostStatusReport {
   steps: BoostStepResult[];
   boosted_games: string[];
   offloaded_apps: string[];
+  protected_games?: string[];
   active_profile: string;
+  active_game_profile?: ActiveGameProfile | null;
+  on_battery_saver?: boolean;
   session_stats: SessionStats;
+}
+
+export interface ActiveGameProfile {
+  exe_name: string;
+  timer_ms_override: number | null;
+  power_plan_override: string | null;
+  offload_background: boolean | null;
+}
+
+export interface DriftedTweakItem {
+  id: string;
+  category: string;
+  label_en: string;
+  label_ru: string;
+  expected_summary: string;
+  actual_summary: string;
+  reboot_required: boolean;
+}
+
+export interface DriftReapplyResult {
+  dry_run: boolean;
+  reapplied_count: number;
+  failed_count: number;
+  reboot_required: boolean;
+  message: string;
+}
+
+export interface NetProbeReport {
+  target_ip: string;
+  sent: number;
+  received: number;
+  loss_pct: number;
+  min_ms: number;
+  avg_ms: number;
+  p95_ms: number;
+  max_ms: number;
+  jitter_ms: number;
+  samples_ms: Array<number | null>;
+  timestamp: string;
+}
+
+export interface BuiltinPresetInfo {
+  id: string;
+  name_en: string;
+  name_ru: string;
+  desc_en: string;
+  desc_ru: string;
+  badge: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  started_at: string;
+  ended_at: string;
+  duration_secs: number;
+  games_boosted: string[];
+  games_count: number;
+  avg_dpc_pct: number;
+  peak_dpc_pct: number;
+  standby_reclaimed_mb: number;
+  profile: string;
+  dpc_samples?: number[];
+}
+
+export interface NoisyProcessInfo {
+  pid: number;
+  name: string;
+  memory_mb: number;
+  thread_count: number;
+  priority_label: string;
+  is_offloaded: boolean;
+  is_excluded: boolean;
+}
+
+export interface ShaderCacheEntry {
+  id: string;
+  vendor: string;
+  label: string;
+  path: string;
+  size_mb: number;
+  file_count: number;
+}
+
+export interface ShaderCacheSummary {
+  total_mb: number;
+  total_files: number;
+  entries: ShaderCacheEntry[];
+}
+
+export interface ShaderCleanResult {
+  dry_run: boolean;
+  freed_mb: number;
+  deleted_files: number;
+  skipped_locked_files: number;
+  message: string;
+}
+
+export interface InitialAppSnapshot {
+  safety: SafetyStatus;
+  settings: AppSettings;
+  app_version: string;
+  autostart_status: AutostartStatus;
+  cached_update: UpdateCheckResult | null;
+  topology: CpuTopology;
+  watchdog: WatchdogStateSnapshot;
+  processes: RunningProcessInfo[];
+  pci_devices: PciDeviceInfo[];
+  nic_adapters: NetworkAdapterInfo[];
+  mmcss_status: MmcssStatus;
+  bus_power_status: BusPowerStatus;
+  gaming_features: GamingFeaturesStatus;
+  memory: MemorySnapshot | null;
+  auto_purge: AutoPurgeConfig;
+  timer: TimerResolutionInfo | null;
+  gaming_mode: boolean;
+  boost_report: BoostStatusReport;
+  snapshots: BackupSnapshot[];
+  logs: AuditLogEntry[];
+  system_audit: SystemAuditReport | null;
+  pending_reboot_tweaks: string[];
+  session_history: SessionRecord[];
+  config_drift?: DriftedTweakItem[];
+  power_source?: PowerSourceStatus;
+  conflicts?: ConflictAppInfo[];
 }
 
 export interface LatencyPassMetrics {
@@ -137,6 +291,9 @@ export interface UpdateProgressEvent {
     | string;
   message: string;
   latest_version: string | null;
+  progress_pct?: number | null;
+  downloaded_bytes?: number | null;
+  total_bytes?: number | null;
 }
 
 export interface UpdateInstallResult {
@@ -222,6 +379,7 @@ export interface AuditLogEntry {
 
 export type RegistryValueData =
   | { kind: "Dword"; value: number }
+  | { kind: "Qword"; value: number }
   | { kind: "Binary"; value: number[] }
   | { kind: "String"; value: string };
 
@@ -270,6 +428,7 @@ export interface LogicalThreadInfo {
 
 export interface PhysicalCoreInfo {
   core_index: number;
+  display_index?: number;
   core_kind: CoreKind;
   efficiency_class: number;
   scheduling_class: number;
@@ -288,6 +447,7 @@ export interface CcdDomain {
   id: number;
   l3_cache_kb: number;
   core_indices: number[];
+  is_vcache?: boolean;
 }
 
 export interface CpuTopology {
@@ -300,6 +460,8 @@ export interface CpuTopology {
   is_hybrid: boolean;
   cppc_detected: boolean;
   smt_enabled: boolean;
+  has_vcache_ccd?: boolean;
+  vcache_ccd_id?: number | null;
   ccd_domains: CcdDomain[];
   cores: PhysicalCoreInfo[];
 }
@@ -325,6 +487,8 @@ export type ProcessPriority =
 
 export type WatchdogPreset =
   | { type: "pure_physical" }
+  | { type: "vcache_ccd" }
+  | { type: "all_p_cores" }
   | { type: "golden_cores"; top_n: number }
   | { type: "background_offload" }
   | { type: "custom"; logical_indices: number[]; priority: ProcessPriority };
@@ -337,6 +501,9 @@ export interface WatchdogRule {
   trigger_gaming_timer: boolean;
   last_applied: string | null;
   last_pid: number | null;
+  timer_ms_override?: number | null;
+  power_plan_override?: string | null;
+  offload_background?: boolean | null;
 }
 
 export interface RunningProcessInfo {
@@ -382,6 +549,10 @@ export interface PciDeviceInfo {
   device_priority: number | null;
   resizable_bar_enabled: boolean | null;
   largest_bar_mb: number | null;
+  pcie_link_width?: number | null;
+  pcie_max_link_width?: number | null;
+  pcie_link_speed?: number | null;
+  pcie_max_link_speed?: number | null;
 }
 
 export interface GamingFeaturesStatus {
@@ -419,6 +590,7 @@ export interface MemorySnapshot {
   pagefile_total_mb: number;
   pagefile_used_mb: number;
   timestamp: string;
+  pdh_available?: boolean;
 }
 
 export interface PurgeResult {
@@ -437,6 +609,7 @@ export interface AutoPurgeConfig {
   standby_threshold_mb: number;
   free_threshold_mb: number;
   cooldown_secs: number;
+  auto_during_watched_games?: boolean;
 }
 
 export interface TimerResolutionInfo {

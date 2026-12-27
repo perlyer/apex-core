@@ -3,7 +3,12 @@ use crate::modules::safety_vault::{
     read_registry_value_raw, to_wide_null, RegistryHive, RegistryValueData, SafetyVault,
 };
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Disable_DevNode, CM_Enable_DevNode, CM_Locate_DevNodeW, CM_DISABLE_UI_NOT_OK,
+    CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
+};
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
@@ -19,6 +24,9 @@ pub const MMCSS_GAMES_SUBKEY: &str =
 
 const ALLOWED_NIC_PARAMS: &[&str] = &[
     "*InterruptModeration",
+    "*RSS",
+    "*ReceiveBuffers",
+    "*TransmitBuffers",
     "*EEE",
     "EEE",
     "AdvancedEEE",
@@ -84,6 +92,30 @@ const NIC_PARAM_SPECS: &[NicParamSpec] = &[
         label_ru: "Модерация прерываний",
         description_en: "Disables NIC interrupt batching so incoming game packets trigger CPU interrupts immediately.",
         description_ru: "Отключает буферизацию прерываний сетевой карты для минимальной задержки пакетов.",
+    },
+    NicParamSpec {
+        key_name: "*RSS",
+        recommended_value: "1",
+        label_en: "Receive Side Scaling (RSS)",
+        label_ru: "Масштабирование приёма (RSS)",
+        description_en: "Spreads incoming network packet processing across multiple CPU cores instead of stalling CPU 0.",
+        description_ru: "Распределяет обработку сетевых пакетов между несколькими ядрами CPU вместо нагрузки на CPU 0.",
+    },
+    NicParamSpec {
+        key_name: "*ReceiveBuffers",
+        recommended_value: "512",
+        label_en: "Receive Buffers",
+        label_ru: "Буферы приёма (RX)",
+        description_en: "Sets a balanced RX ring buffer size (512) to avoid dropped packets under bursts without bloating latency.",
+        description_ru: "Оптимальный размер RX-буфера (512) против потерь пакетов при всплесках трафика.",
+    },
+    NicParamSpec {
+        key_name: "*TransmitBuffers",
+        recommended_value: "512",
+        label_en: "Transmit Buffers",
+        label_ru: "Буферы передачи (TX)",
+        description_en: "Sets a balanced TX ring buffer size (512) for smooth outbound game-packet pacing.",
+        description_ru: "Оптимальный размер TX-буфера (512) для плавной отправки игровых пакетов.",
     },
     NicParamSpec {
         key_name: "*EEE",
@@ -171,6 +203,56 @@ pub fn validate_nic_param_value(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn build_numeric_buffer_options(
+    min: u32,
+    max: u32,
+    step: u32,
+    current: Option<u32>,
+) -> (Vec<NicParamOption>, String) {
+    let eff_step = step.max(1);
+    let align = |v: u32| -> u32 {
+        let clamped = v.clamp(min, max);
+        let offset = clamped.saturating_sub(min);
+        let snapped = min.saturating_add((offset / eff_step) * eff_step);
+        snapped.clamp(min, max)
+    };
+    let mut vals: Vec<u32> = [min, 128, 256, 512, 1024, 2048, max]
+        .into_iter()
+        .map(align)
+        .collect();
+    if let Some(cur) = current.filter(|&c| c >= min && c <= max) {
+        vals.push(cur);
+    }
+    vals.sort_unstable();
+    vals.dedup();
+    let options: Vec<NicParamOption> = vals
+        .iter()
+        .map(|&v| NicParamOption {
+            value: v.to_string(),
+            label: format!("{v} buffers"),
+        })
+        .collect();
+    let recommended = if vals.contains(&512) {
+        "512".to_string()
+    } else {
+        vals.iter()
+            .copied()
+            .filter(|&v| v <= 1024)
+            .max()
+            .unwrap_or(min)
+            .to_string()
+    };
+    (options, recommended)
+}
+
+fn read_reg_u32_or_string_num(subkey: &str, value_name: &str) -> Option<u32> {
+    match read_registry_value_raw(RegistryHive::Hklm, subkey, value_name) {
+        Ok(Some(RegistryValueData::Dword(v))) => Some(v),
+        Ok(Some(RegistryValueData::String(s))) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
 fn is_virtual_component_id(component_id: &str) -> bool {
     let lower = component_id.trim().to_ascii_lowercase();
     lower.starts_with("ms_") || lower.starts_with("root\\") || lower.starts_with("swd\\")
@@ -227,15 +309,38 @@ pub fn scan_network_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
                 continue;
             }
 
-            if spec.key_name == "*EEE" || spec.key_name == "EEE" {
-                has_eee = true;
-            }
-            if spec.key_name == "EnableGreenEthernet" || spec.key_name == "*GreenEthernet" {
-                has_green = true;
-            }
+            let is_buffer_param = matches!(spec.key_name, "*ReceiveBuffers" | "*TransmitBuffers");
+            let current_value = read_reg_string(&registry_subkey, spec.key_name)
+                .or_else(|| read_reg_string(&param_ndi_key, "default"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
 
             let enum_subkey = format!("{}\\enum", param_ndi_key);
             let mut options = read_enum_options(&enum_subkey);
+            let numeric_rec = if is_buffer_param && options.is_empty() {
+                let min_v = read_reg_u32_or_string_num(&param_ndi_key, "min");
+                let max_v = read_reg_u32_or_string_num(&param_ndi_key, "max");
+                let step_v = read_reg_u32_or_string_num(&param_ndi_key, "step").unwrap_or(1);
+                if let (Some(min), Some(max)) = (min_v, max_v) {
+                    if max >= min && max >= 32 {
+                        let (built_opts, rec) = build_numeric_buffer_options(
+                            min,
+                            max,
+                            step_v,
+                            current_value.parse::<u32>().ok(),
+                        );
+                        options = built_opts;
+                        Some(rec)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                None
+            };
+
             if options.is_empty() {
                 options = vec![
                     NicParamOption {
@@ -249,12 +354,41 @@ pub fn scan_network_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
                 ];
             }
 
-            let current_value = read_reg_string(&registry_subkey, spec.key_name)
-                .or_else(|| read_reg_string(&param_ndi_key, "default"))
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
+            if spec.key_name == "*EEE" || spec.key_name == "EEE" {
+                has_eee = true;
+            }
+            if spec.key_name == "EnableGreenEthernet" || spec.key_name == "*GreenEthernet" {
+                has_green = true;
+            }
 
-            let is_optimal = current_value == spec.recommended_value;
+            let recommended_value = if let Some(rec) = numeric_rec {
+                rec
+            } else if is_buffer_param {
+                if options.iter().any(|o| o.value == "512") {
+                    "512".to_string()
+                } else {
+                    options
+                        .iter()
+                        .filter_map(|o| o.value.parse::<u32>().ok().map(|v| (v, o.value.clone())))
+                        .filter(|(v, _)| *v <= 1024)
+                        .max_by_key(|(v, _)| *v)
+                        .map(|(_, s)| s)
+                        .unwrap_or_else(|| spec.recommended_value.to_string())
+                }
+            } else {
+                spec.recommended_value.to_string()
+            };
+
+            let is_optimal = if matches!(spec.key_name, "*ReceiveBuffers" | "*TransmitBuffers") {
+                current_value
+                    .parse::<u32>()
+                    .ok()
+                    .zip(recommended_value.parse::<u32>().ok())
+                    .map(|(cur, rec)| cur >= rec)
+                    .unwrap_or(false)
+            } else {
+                current_value == recommended_value
+            };
 
             params.push(NicParamInfo {
                 key_name: spec.key_name.to_string(),
@@ -263,7 +397,7 @@ pub fn scan_network_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
                 description_en: spec.description_en.to_string(),
                 description_ru: spec.description_ru.to_string(),
                 current_value,
-                recommended_value: spec.recommended_value.to_string(),
+                recommended_value,
                 is_optimal,
                 options,
             });
@@ -280,10 +414,9 @@ pub fn scan_network_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
     }
 
     adapters.sort_by(|a, b| {
-        b.params
+        a.params
             .is_empty()
-            .cmp(&a.params.is_empty())
-            .reverse()
+            .cmp(&b.params.is_empty())
             .then_with(|| a.index_key.cmp(&b.index_key))
     });
 
@@ -358,18 +491,31 @@ pub fn optimize_nic_adapter(
         });
     }
 
-    let mut dry_run = safety.is_dry_run();
-    let mut updated_count = 0usize;
-    for param in non_optimal {
-        let out = set_nic_parameter(
-            &adapter.registry_subkey,
-            &param.key_name,
-            &param.recommended_value,
-            safety,
-        )?;
-        dry_run = out.dry_run;
-        updated_count += 1;
-    }
+    let updated_count = non_optimal.len();
+    let descs: Vec<String> = non_optimal
+        .iter()
+        .map(|p| format!("Set NIC {} = \"{}\"", p.key_name, p.recommended_value))
+        .collect();
+    let writes: Vec<(RegistryHive, &str, &str, RegistryValueData, &str)> = non_optimal
+        .iter()
+        .zip(descs.iter())
+        .map(|(p, desc)| {
+            (
+                RegistryHive::Hklm,
+                adapter.registry_subkey.as_str(),
+                p.key_name.as_str(),
+                RegistryValueData::String(p.recommended_value.clone()),
+                desc.as_str(),
+            )
+        })
+        .collect();
+
+    let dry_run = safety.write_registry_batch_guarded(
+        "network",
+        "Optimize NIC Low-Latency Preset",
+        &format!("NIC low-latency tuning for {}", adapter.name),
+        &writes,
+    )?;
 
     let message = if dry_run {
         format!(
@@ -387,6 +533,137 @@ pub fn optimize_nic_adapter(
         dry_run,
         reboot_required: !dry_run,
         message,
+    })
+}
+
+pub fn validate_nic_guid(guid: &str) -> Result<(), String> {
+    let trimmed = guid.trim();
+    if trimmed.len() != 38 || !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(format!("Invalid adapter GUID: {guid}"));
+    }
+    let inner = &trimmed[1..37];
+    let ok = inner.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    });
+    if !ok {
+        return Err(format!("Invalid adapter GUID: {guid}"));
+    }
+    Ok(())
+}
+
+pub fn restart_network_adapter(
+    net_cfg_instance_id: &str,
+    safety: &SafetyVault,
+) -> Result<RegistryActionOutcome, String> {
+    validate_nic_guid(net_cfg_instance_id)?;
+    let dry_run = safety.is_dry_run();
+    if dry_run {
+        safety.record_log(
+            "network",
+            "Reconnect Network Adapter (Dry-Run)",
+            net_cfg_instance_id,
+            true,
+            true,
+            "[SIMULATED] Would restart physical network adapter to apply driver settings without reboot.".to_string(),
+        );
+        return Ok(RegistryActionOutcome {
+            dry_run: true,
+            reboot_required: false,
+            message: "[Dry-Run] Simulated reconnecting network adapter.".to_string(),
+        });
+    }
+    if !safety.is_admin() {
+        return Err(
+            "Administrator privileges required to reconnect the network adapter.".to_string(),
+        );
+    }
+
+    // Pure native CfgMgr32 device cycle (no PowerShell subprocess)
+    let conn_key = format!(
+        "SYSTEM\\CurrentControlSet\\Control\\Network\\{{4D36E972-E325-11CE-BFC1-08002BE10318}}\\{}\\Connection",
+        net_cfg_instance_id.trim()
+    );
+    let pnp_id = read_reg_string(&conn_key, "PnpInstanceID")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            let err = format!("Could not resolve PnpInstanceID for adapter {net_cfg_instance_id}.");
+            safety.record_log(
+                "network",
+                "Reconnect Network Adapter",
+                net_cfg_instance_id,
+                false,
+                false,
+                err.clone(),
+            );
+            err
+        })?;
+
+    let wide_pnp = to_wide_null(&pnp_id);
+    let cycle_res: Result<(), String> = unsafe {
+        let mut devinst = 0u32;
+        let loc_cr = CM_Locate_DevNodeW(
+            &mut devinst,
+            PCWSTR(wide_pnp.as_ptr()),
+            CM_LOCATE_DEVNODE_NORMAL,
+        );
+        if loc_cr != CR_SUCCESS {
+            Err(format!(
+                "CM_Locate_DevNodeW failed for {pnp_id} (CONFIGRET {:?}).",
+                loc_cr
+            ))
+        } else {
+            let dis_cr = CM_Disable_DevNode(devinst, CM_DISABLE_UI_NOT_OK);
+            if dis_cr != CR_SUCCESS {
+                Err(format!(
+                    "CM_Disable_DevNode failed for {pnp_id} (CONFIGRET {:?}). Administrator rights may be required.",
+                    dis_cr
+                ))
+            } else {
+                std::thread::sleep(Duration::from_millis(400));
+                let en_cr = CM_Enable_DevNode(devinst, 0);
+                if en_cr != CR_SUCCESS {
+                    Err(format!(
+                        "CM_Enable_DevNode failed for {pnp_id} (CONFIGRET {:?}). Check Device Manager.",
+                        en_cr
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    };
+
+    if let Err(err) = cycle_res {
+        safety.record_log(
+            "network",
+            "Reconnect Network Adapter",
+            &pnp_id,
+            false,
+            false,
+            err.clone(),
+        );
+        return Err(err);
+    }
+
+    let msg = "Network adapter reconnected via CfgMgr32 — new driver parameters are active without reboot."
+        .to_string();
+    safety.record_log(
+        "network",
+        "Reconnect Network Adapter",
+        &pnp_id,
+        false,
+        true,
+        msg.clone(),
+    );
+    Ok(RegistryActionOutcome {
+        dry_run: false,
+        reboot_required: false,
+        message: msg,
     })
 }
 
@@ -426,54 +703,51 @@ pub fn apply_mmcss_gaming_profile(
         (10u32, 20u32, 8u32, 2u32, "Medium")
     };
 
-    let dry_run = safety.write_registry_guarded(
+    let dry_run = safety.write_registry_batch_guarded(
         "mmcss",
         if enable_gaming {
-            "Disable NetworkThrottlingIndex"
+            "Apply MMCSS Gaming Profile"
         } else {
-            "Restore NetworkThrottlingIndex"
+            "Restore MMCSS Defaults"
         },
-        RegistryHive::Hklm,
-        MMCSS_PROFILE_SUBKEY,
-        "NetworkThrottlingIndex",
-        RegistryValueData::Dword(net_idx),
-        "MMCSS network packet throttling policy",
-    )?;
-    safety.write_registry_guarded(
-        "mmcss",
-        "Set SystemResponsiveness",
-        RegistryHive::Hklm,
-        MMCSS_PROFILE_SUBKEY,
-        "SystemResponsiveness",
-        RegistryValueData::Dword(sys_resp),
-        "MMCSS background multimedia CPU reservation",
-    )?;
-    safety.write_registry_guarded(
-        "mmcss",
-        "Set Games GPU Priority",
-        RegistryHive::Hklm,
-        MMCSS_GAMES_SUBKEY,
-        "GPU Priority",
-        RegistryValueData::Dword(gpu_prio),
-        "MMCSS Games task GPU priority",
-    )?;
-    safety.write_registry_guarded(
-        "mmcss",
-        "Set Games Scheduling Priority",
-        RegistryHive::Hklm,
-        MMCSS_GAMES_SUBKEY,
-        "Priority",
-        RegistryValueData::Dword(game_prio),
-        "MMCSS Games task CPU priority",
-    )?;
-    safety.write_registry_guarded(
-        "mmcss",
-        "Set Games Scheduling Category",
-        RegistryHive::Hklm,
-        MMCSS_GAMES_SUBKEY,
-        "Scheduling Category",
-        RegistryValueData::String(category.to_string()),
-        "MMCSS Games scheduling category",
+        "MMCSS SystemProfile & Tasks\\Games",
+        &[
+            (
+                RegistryHive::Hklm,
+                MMCSS_PROFILE_SUBKEY,
+                "NetworkThrottlingIndex",
+                RegistryValueData::Dword(net_idx),
+                "MMCSS network packet throttling policy",
+            ),
+            (
+                RegistryHive::Hklm,
+                MMCSS_PROFILE_SUBKEY,
+                "SystemResponsiveness",
+                RegistryValueData::Dword(sys_resp),
+                "MMCSS background multimedia CPU reservation",
+            ),
+            (
+                RegistryHive::Hklm,
+                MMCSS_GAMES_SUBKEY,
+                "GPU Priority",
+                RegistryValueData::Dword(gpu_prio),
+                "MMCSS Games task GPU priority",
+            ),
+            (
+                RegistryHive::Hklm,
+                MMCSS_GAMES_SUBKEY,
+                "Priority",
+                RegistryValueData::Dword(game_prio),
+                "MMCSS Games task CPU priority",
+            ),
+            (
+                RegistryHive::Hklm,
+                MMCSS_GAMES_SUBKEY,
+                "Scheduling Category",
+                RegistryValueData::String(category.to_string()),
+                "MMCSS Games scheduling category",
+            ),
+        ],
     )?;
 
     let message = if dry_run {
@@ -662,11 +936,53 @@ mod tests {
     }
 
     #[test]
+    fn build_numeric_buffer_options_snaps_realtek_and_intel_ranges() {
+        let (rt_opts, rt_rec) = build_numeric_buffer_options(64, 2048, 8, Some(512));
+        assert_eq!(rt_rec, "512");
+        assert!(rt_opts.iter().any(|o| o.value == "64"));
+        assert!(rt_opts.iter().any(|o| o.value == "512"));
+        assert!(rt_opts.iter().any(|o| o.value == "2048"));
+        assert!(!rt_opts.iter().any(|o| o.value == "0" || o.value == "1"));
+
+        let (intel_opts, intel_rec) = build_numeric_buffer_options(80, 4096, 8, Some(256));
+        assert_eq!(intel_rec, "512");
+        assert!(intel_opts.iter().any(|o| o.value == "80"));
+        assert!(intel_opts.iter().any(|o| o.value == "2048"));
+        assert!(intel_opts.iter().any(|o| o.value == "4096"));
+    }
+
+    #[test]
     fn live_nic_scan_succeeds() {
         let adapters = scan_network_adapters().expect("scan_network_adapters should succeed");
         println!("Detected {} physical NIC(s):", adapters.len());
         for a in &adapters {
-            println!("  [{}] {} ({})", a.index_key, a.name, a.component_id);
+            println!(
+                "  [{}] {} ({}) | NetCfg={}",
+                a.index_key, a.name, a.component_id, a.net_cfg_instance_id
+            );
+            if !a.net_cfg_instance_id.is_empty() {
+                let conn_key = format!(
+                    "SYSTEM\\CurrentControlSet\\Control\\Network\\{{4D36E972-E325-11CE-BFC1-08002BE10318}}\\{}\\Connection",
+                    a.net_cfg_instance_id.trim()
+                );
+                let pnp_id = read_reg_string(&conn_key, "PnpInstanceID")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                println!("    PnpInstanceID={:?}", pnp_id);
+                if let Some(id) = pnp_id {
+                    let wide = to_wide_null(&id);
+                    let mut devinst = 0u32;
+                    let cr = unsafe {
+                        CM_Locate_DevNodeW(
+                            &mut devinst,
+                            PCWSTR(wide.as_ptr()),
+                            CM_LOCATE_DEVNODE_NORMAL,
+                        )
+                    };
+                    println!("    CM_Locate_DevNodeW={:?} devinst={}", cr, devinst);
+                    assert_eq!(cr, CR_SUCCESS, "CM_Locate_DevNodeW failed for {id}");
+                }
+            }
             for p in &a.params {
                 println!(
                     "    {} = '{}' (rec='{}', optimal={}, opts={})",

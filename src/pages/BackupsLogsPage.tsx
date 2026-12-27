@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertTriangle,
   AppWindow,
   ArrowUpRight,
+  BatteryCharging,
   BellOff,
   Bot,
   Check,
   CheckCircle2,
   ChevronRight,
+  Copy,
   Download,
   FileJson,
   FolderOpen,
@@ -23,7 +26,9 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Share2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -39,11 +44,13 @@ import {
   ToggleSwitch,
 } from "../components/UiMotion";
 import { useLang } from "../lib/i18n";
+import { api, isTauriRuntime } from "../lib/tauri";
 import type {
   AppSettings,
   AuditLogEntry,
   AutostartStatus,
   BackupSnapshot,
+  BuiltinPresetInfo,
   InstalledGameInfo,
   ProfileImportResult,
   RegistryValueData,
@@ -78,6 +85,10 @@ interface BackupsLogsPageProps {
   ) => Promise<UpdateInstallResult>;
   onExportProfile: () => Promise<string>;
   onImportProfile: (json: string) => Promise<ProfileImportResult>;
+  builtinPresets: BuiltinPresetInfo[];
+  onApplyBuiltinPreset: (presetId: string) => Promise<ProfileImportResult>;
+  onExportShareCode: () => Promise<string>;
+  onImportShareCode: (code: string) => Promise<ProfileImportResult>;
   onRevertAll: () => Promise<RevertReport>;
   onRestoreSnapshot: (filename: string) => Promise<RevertReport>;
   onClearLogs: () => Promise<void>;
@@ -155,6 +166,8 @@ function formatRegValue(val: RegistryValueData | null, missingLabel: string): st
   if (!val) return missingLabel;
   if (val.kind === "Dword")
     return `REG_DWORD = ${val.value} (0x${val.value.toString(16).toUpperCase()})`;
+  if (val.kind === "Qword")
+    return `REG_QWORD = ${val.value} (0x${BigInt(val.value).toString(16).toUpperCase()})`;
   if (val.kind === "String") return `REG_SZ = "${val.value}"`;
   return `REG_BINARY [${val.value.map((b) => b.toString(16).padStart(2, "0").toUpperCase()).join(" ")}]`;
 }
@@ -179,6 +192,10 @@ export function BackupsLogsPage({
   onInstallUpdate,
   onExportProfile,
   onImportProfile,
+  builtinPresets,
+  onApplyBuiltinPreset,
+  onExportShareCode,
+  onImportShareCode,
   onRevertAll,
   onRestoreSnapshot,
   onClearLogs,
@@ -198,10 +215,20 @@ export function BackupsLogsPage({
   const autostartElevated = Boolean(autostartStatus?.elevated_task);
   const [profileStatus, setProfileStatus] = useState<{ tone: "emerald" | "amber" | "red"; text: string } | null>(null);
   const [busyProfile, setBusyProfile] = useState(false);
+  const [busyPresetId, setBusyPresetId] = useState<string | null>(null);
+  const [shareCodeInput, setShareCodeInput] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [appPickerOpen, setAppPickerOpen] = useState(false);
   const [appSearch, setAppSearch] = useState("");
+  const [showNotes, setShowNotes] = useState(false);
   const pickerRef = useRef<HTMLDivElement | null>(null);
+  const pickerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const pickerPortalRef = useRef<HTMLDivElement | null>(null);
+  const [pickerPos, setPickerPos] = useState<{ top: number; left: number; width: number }>({
+    top: 120,
+    left: 240,
+    width: 320,
+  });
   const [recordingHotkey, setRecordingHotkey] = useState(false);
 
   const exclusions = settings?.offload_exclusions ?? [];
@@ -230,13 +257,51 @@ export function BackupsLogsPage({
     if (installedApps.length === 0) {
       void onRefreshApps();
     }
+    const updatePos = () => {
+      const btn = pickerButtonRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const width = Math.min(320, Math.max(240, vw - 24));
+      const minLeft = Math.min(236, Math.max(12, vw - width - 12));
+      const maxLeft = Math.max(minLeft, vw - width - 12);
+      const preferredLeft = rect.right - width;
+      const left = Math.max(minLeft, Math.min(preferredLeft, maxLeft));
+      const estHeight = 320;
+      const top =
+        rect.bottom + 8 + estHeight > vh && rect.top - estHeight > 12
+          ? Math.max(12, rect.top - estHeight - 8)
+          : Math.min(vh - 80, rect.bottom + 8);
+      setPickerPos({ top, left, width });
+    };
+    updatePos();
     const onMouseDown = (e: MouseEvent) => {
-      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        pickerRef.current?.contains(target) ||
+        pickerPortalRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setAppPickerOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
         setAppPickerOpen(false);
       }
     };
+    window.addEventListener("resize", updatePos);
+    window.addEventListener("scroll", updatePos, true);
+    window.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("mousedown", onMouseDown);
-    return () => document.removeEventListener("mousedown", onMouseDown);
+    return () => {
+      window.removeEventListener("resize", updatePos);
+      window.removeEventListener("scroll", updatePos, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("mousedown", onMouseDown);
+    };
   }, [appPickerOpen, installedApps.length, onRefreshApps]);
 
   const pickerCandidates = useMemo(() => {
@@ -334,22 +399,118 @@ export function BackupsLogsPage({
     setProfileStatus(null);
     try {
       const json = await onExportProfile();
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const defaultName = `apexcore-profile-${dateStr}.json`;
+      if (isTauriRuntime()) {
+        const savedPath = await api.saveTextFile(
+          t("Export ApexCore Profile", "Экспорт профиля ApexCore"),
+          defaultName,
+          "JSON Profile",
+          "json",
+          json
+        );
+        if (savedPath) {
+          setProfileStatus({
+            tone: "emerald",
+            text: t(`Saved ${savedPath}`, `Сохранено: ${savedPath}`),
+          });
+        }
+        return;
+      }
       const blob = new Blob([json], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      const dateStr = new Date().toISOString().slice(0, 10);
       a.href = url;
-      a.download = `apexcore-profile-${dateStr}.json`;
+      a.download = defaultName;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
       setProfileStatus({
         tone: "emerald",
-        text: t(
-          `Downloaded apexcore-profile-${dateStr}.json`,
-          `Скачан файл apexcore-profile-${dateStr}.json`
-        ),
+        text: t(`Downloaded ${defaultName}`, `Скачан файл ${defaultName}`),
+      });
+    } catch (err) {
+      setProfileStatus({ tone: "red", text: String(err) });
+    } finally {
+      setBusyProfile(false);
+    }
+  }
+
+  async function handleCopyShareCode() {
+    setBusyProfile(true);
+    setProfileStatus(null);
+    try {
+      const code = await onExportShareCode();
+      setShareCodeInput(code);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code).catch(() => {});
+      }
+      setProfileStatus({
+        tone: "emerald",
+        text: t("Copied APEX1 share code to clipboard", "Код APEX1 скопирован в буфер обмена"),
+      });
+    } catch (err) {
+      setProfileStatus({ tone: "red", text: String(err) });
+    } finally {
+      setBusyProfile(false);
+    }
+  }
+
+  async function handleImportShareCodeClick() {
+    const trimmed = shareCodeInput.trim();
+    if (!trimmed) return;
+    setBusyProfile(true);
+    setProfileStatus(null);
+    try {
+      const res = await onImportShareCode(trimmed);
+      setProfileStatus({
+        tone: res.dry_run ? "amber" : "emerald",
+        text: res.message,
+      });
+      if (!res.dry_run) setShareCodeInput("");
+    } catch (err) {
+      setProfileStatus({ tone: "red", text: String(err) });
+    } finally {
+      setBusyProfile(false);
+    }
+  }
+
+  async function handleApplyPresetClick(presetId: string) {
+    if (busyPresetId) return;
+    setBusyPresetId(presetId);
+    setProfileStatus(null);
+    try {
+      const res = await onApplyBuiltinPreset(presetId);
+      setProfileStatus({
+        tone: res.dry_run ? "amber" : "emerald",
+        text: res.message,
+      });
+    } catch (err) {
+      setProfileStatus({ tone: "red", text: String(err) });
+    } finally {
+      setBusyPresetId(null);
+    }
+  }
+
+  async function handleImportButtonClick() {
+    if (!isTauriRuntime()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    setBusyProfile(true);
+    setProfileStatus(null);
+    try {
+      const picked = await api.pickTextFile(
+        t("Import ApexCore Profile", "Импорт профиля ApexCore"),
+        "JSON Profile",
+        ["json"]
+      );
+      if (!picked) return;
+      const res = await onImportProfile(picked.content);
+      setProfileStatus({
+        tone: res.dry_run ? "amber" : "emerald",
+        text: res.message,
       });
     } catch (err) {
       setProfileStatus({ tone: "red", text: String(err) });
@@ -424,7 +585,9 @@ export function BackupsLogsPage({
             <h2 className="apex-card-title text-sm text-zinc-100">
               {t("Behavior & Autopilot", "Поведение и автопилот")}
             </h2>
-            <span className="apex-micro-badge text-blue-400">AUTOPILOT</span>
+            <span className="apex-micro-badge text-blue-400">
+              {t("AUTOPILOT", "АВТОПИЛОТ")}
+            </span>
           </div>
           <div className="flex items-center gap-2 text-xs">
             <span className="text-zinc-400">{t("Interface Language:", "Язык интерфейса:")}</span>
@@ -747,6 +910,7 @@ export function BackupsLogsPage({
               />
             </div>
             <div
+              data-apex-recording-hotkey={recordingHotkey ? "true" : undefined}
               className="mt-2 flex items-center gap-1.5"
               onClick={(e) => e.stopPropagation()}
             >
@@ -822,6 +986,44 @@ export function BackupsLogsPage({
               )}
             </p>
           </motion.div>
+
+          <motion.div
+            whileHover={{ y: -2 }}
+            transition={APEX_SPRING}
+            onClick={() =>
+              settings &&
+              onUpdateSettings({
+                ...settings,
+                auto_battery_saver: !(settings.auto_battery_saver ?? true),
+              })
+            }
+            className={`cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+              settings?.auto_battery_saver ?? true
+                ? "border-amber-500/45 bg-amber-500/10"
+                : "border-white/[0.08] bg-[#0b0c10] hover:border-white/[0.16]"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                <BatteryCharging className="h-4 w-4 text-amber-400" />
+                {t("Battery Auto-Saver", "Авто-экономия батареи")}
+              </span>
+              <ToggleSwitch
+                checked={settings?.auto_battery_saver ?? true}
+                onChange={(next) =>
+                  settings && onUpdateSettings({ ...settings, auto_battery_saver: next })
+                }
+                accent="amber"
+                ariaLabel={t("Battery Auto-Saver", "Авто-экономия батареи")}
+              />
+            </div>
+            <p className="mt-1.5 text-[11px] text-zinc-400">
+              {t(
+                "Auto-clamps timer to 1.0 ms and restores OS power plan when a laptop unplugs from AC.",
+                "При работе от батареи автоматически ставит 1.0 мс и возвращает штатную схему питания."
+              )}
+            </p>
+          </motion.div>
         </div>
       </div>
 
@@ -851,6 +1053,7 @@ export function BackupsLogsPage({
 
           <div ref={pickerRef} className="relative">
             <button
+              ref={pickerButtonRef}
               type="button"
               onClick={() => setAppPickerOpen((v) => !v)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/25"
@@ -859,14 +1062,18 @@ export function BackupsLogsPage({
               <span>{t("Choose App", "Выбрать программу")}</span>
             </button>
 
-            <AnimatePresence>
-              {appPickerOpen && (
-                <motion.div
-                  initial={{ opacity: 0, y: 6, scale: 0.98 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 4, scale: 0.98 }}
-                  transition={{ duration: 0.14 }}
-                  className="absolute right-0 mt-2 w-80 rounded-xl border border-white/15 bg-[#0e1015] shadow-2xl z-30 p-2.5 space-y-2"
+            {appPickerOpen &&
+              typeof document !== "undefined" &&
+              createPortal(
+                <div
+                  ref={pickerPortalRef}
+                  style={{
+                    position: "fixed",
+                    top: `${pickerPos.top}px`,
+                    left: `${pickerPos.left}px`,
+                    width: `${pickerPos.width}px`,
+                  }}
+                  className="rounded-xl border border-white/15 bg-[#0e1015] shadow-2xl shadow-black/80 z-[120] p-2.5 space-y-2"
                 >
                   <div className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#090A0D] px-2.5 py-1.5">
                     <Search className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
@@ -875,6 +1082,12 @@ export function BackupsLogsPage({
                       autoFocus
                       value={appSearch}
                       onChange={(e) => setAppSearch(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.stopPropagation();
+                          setAppPickerOpen(false);
+                        }
+                      }}
                       placeholder={t("Search running or installed apps...", "Поиск по названию программы...")}
                       className="w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
                     />
@@ -955,9 +1168,9 @@ export function BackupsLogsPage({
                         </button>
                       )}
                   </div>
-                </motion.div>
+                </div>,
+                document.body
               )}
-            </AnimatePresence>
           </div>
         </div>
 
@@ -1016,6 +1229,95 @@ export function BackupsLogsPage({
         </div>
       </div>
 
+      {/* Built-in Quick Presets Grid */}
+      {builtinPresets.length > 0 && (
+        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3.5">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-blue-400" />
+            <h2 className="apex-card-title text-sm text-zinc-100">
+              {t("Built-in Optimization Presets", "Готовые пресеты оптимизации")}
+            </h2>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+            {builtinPresets.map((preset) => {
+              const isActive =
+                settings != null &&
+                ((preset.id === "competitive_fps" &&
+                  settings.boost_profile === "esports" &&
+                  settings.smart_game_detect &&
+                  settings.smart_background_offload &&
+                  settings.power_plan_boost &&
+                  !settings.streamer_mode &&
+                  !settings.auto_boost_enabled) ||
+                  (preset.id === "streaming_pc" &&
+                    settings.boost_profile === "esports" &&
+                    settings.smart_game_detect &&
+                    settings.smart_background_offload &&
+                    settings.power_plan_boost &&
+                    settings.streamer_mode) ||
+                  (preset.id === "dual_ccd_x3d" &&
+                    settings.boost_profile === "esports" &&
+                    settings.smart_game_detect &&
+                    settings.smart_background_offload &&
+                    settings.power_plan_boost &&
+                    settings.auto_boost_enabled &&
+                    !settings.streamer_mode) ||
+                  (preset.id === "silent_laptop" &&
+                    settings.boost_profile === "laptop" &&
+                    !settings.power_plan_boost &&
+                    !settings.smart_background_offload));
+              return (
+              <div
+                key={preset.id}
+                className={`rounded-xl border p-3.5 flex flex-col justify-between gap-3 transition-colors ${
+                  isActive
+                    ? "border-emerald-500/45 bg-emerald-500/[0.06]"
+                    : "border-white/[0.08] bg-[#0b0c10]"
+                }`}
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-zinc-100 truncate">
+                      {t(preset.name_en, preset.name_ru)}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isActive && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-[9.5px] font-mono text-emerald-300">
+                          {t("Active", "Активен")}
+                        </span>
+                      )}
+                      <span className="px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-[9.5px] font-mono text-blue-300">
+                        {preset.badge}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    {t(preset.desc_en, preset.desc_ru)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyPresetId !== null}
+                  onClick={() => void handleApplyPresetClick(preset.id)}
+                  className={`w-full rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                    isActive
+                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                      : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
+                  }`}
+                >
+                  {busyPresetId === preset.id
+                    ? t("Applying...", "Применение...")
+                    : isActive
+                      ? t("Re-apply Preset", "Применить снова")
+                      : t("Apply Preset", "Применить пресет")}
+                </button>
+              </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Profile Export / Import Card */}
       <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -1059,13 +1361,46 @@ export function BackupsLogsPage({
               whileHover={{ y: -1 }}
               whileTap={{ scale: 0.96 }}
               disabled={busyProfile}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => void handleImportButtonClick()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0b0c10] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:border-blue-500/45 hover:text-white disabled:opacity-50"
             >
               <Upload className="h-3.5 w-3.5" />
               <span>{t("Import JSON", "Импорт JSON")}</span>
             </motion.button>
           </div>
+        </div>
+
+        {/* Share Code (APEX1:...) Row */}
+        <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-1.5 text-xs text-zinc-400 shrink-0">
+            <Share2 className="h-3.5 w-3.5 text-indigo-400" />
+            <span>{t("Share Code:", "Код профиля:")}</span>
+          </div>
+          <input
+            type="text"
+            value={shareCodeInput}
+            onChange={(e) => setShareCodeInput(e.target.value)}
+            placeholder="APEX1:..."
+            className="flex-1 min-w-[200px] rounded-lg border border-zinc-700 bg-[#090A0D] px-2.5 py-1.5 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={busyProfile}
+            onClick={() => void handleCopyShareCode()}
+            className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-50"
+          >
+            <Copy className="h-3.5 w-3.5" />
+            <span>{t("Copy Code", "Скопировать код")}</span>
+          </button>
+          <button
+            type="button"
+            disabled={busyProfile || !shareCodeInput.trim()}
+            onClick={() => void handleImportShareCodeClick()}
+            className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-[#0b0c10] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-indigo-500/45 disabled:opacity-40"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>{t("Import Code", "Импорт кода")}</span>
+          </button>
         </div>
 
         <AnimatePresence>
@@ -1109,7 +1444,9 @@ export function BackupsLogsPage({
               </span>
               {updateInfo?.install_kind && (
                 <span className="apex-micro-badge px-2 py-0.5 rounded bg-white/[0.06] text-zinc-300 border border-white/10">
-                  {updateInfo.install_kind === "nsis" ? "NSIS" : "PORTABLE"}
+                  {updateInfo.install_kind === "nsis"
+                    ? "NSIS"
+                    : t("PORTABLE", "ПОРТАТИВНАЯ")}
                 </span>
               )}
             </div>
@@ -1140,23 +1477,43 @@ export function BackupsLogsPage({
                       </span>
                     )}
                     {updateInfo.update_available && (
-                      <button
-                        type="button"
-                        onClick={() => void onOpenGithub(updateInfo.release_url)}
-                        className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#0b0c10] px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:border-blue-500/45"
-                      >
-                        <ArrowUpRight className="h-3 w-3" />
-                        {t("Release Notes", "Страница релиза")}
-                      </button>
+                      <>
+                        {updateInfo.release_notes && (
+                          <button
+                            type="button"
+                            onClick={() => setShowNotes((v) => !v)}
+                            className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#0b0c10] px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:border-blue-500/45"
+                          >
+                            <span>
+                              {showNotes
+                                ? t("Hide notes", "Скрыть описание")
+                                : t("What's new", "Что нового")}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void onOpenGithub(updateInfo.release_url)}
+                          className="inline-flex items-center gap-1 rounded border border-white/15 bg-[#0b0c10] px-2 py-0.5 text-[11px] font-medium text-zinc-200 hover:border-blue-500/45"
+                        >
+                          <ArrowUpRight className="h-3 w-3" />
+                          {t("Release Notes", "Страница релиза")}
+                        </button>
+                      </>
                     )}
                   </div>
+                  {showNotes && updateInfo.release_notes && (
+                    <div className="max-h-40 overflow-y-auto rounded-lg border border-white/10 bg-[#090A0D] p-3 text-[11px] text-zinc-300 whitespace-pre-wrap leading-relaxed">
+                      {updateInfo.release_notes}
+                    </div>
+                  )}
                 </motion.div>
               )}
             </AnimatePresence>
 
             {updateStage && updateStage.stage !== "up_to_date" && updateStage.stage !== "available" && (
               <div
-                className={`mt-1 inline-flex items-center gap-2 rounded-md border px-2.5 py-1 font-mono text-[11px] ${
+                className={`mt-1 rounded-md border px-2.5 py-1.5 font-mono text-[11px] space-y-1.5 max-w-md ${
                   updateStage.stage === "error"
                     ? "border-red-500/40 bg-red-500/10 text-red-200"
                     : updateStage.stage === "deferred_in_game"
@@ -1164,7 +1521,25 @@ export function BackupsLogsPage({
                       : "border-blue-500/35 bg-blue-500/10 text-blue-200"
                 }`}
               >
-                <span>{updateStage.message}</span>
+                <div className="flex items-center justify-between gap-3">
+                  <span>{updateStage.message}</span>
+                  {typeof updateStage.progress_pct === "number" && (
+                    <span className="tabular-nums font-semibold">
+                      {Math.round(updateStage.progress_pct)}%
+                    </span>
+                  )}
+                </div>
+                {typeof updateStage.progress_pct === "number" &&
+                  updateStage.stage === "downloading" && (
+                    <div className="h-1.5 w-full rounded-full bg-black/40 overflow-hidden">
+                      <div
+                        className="h-full bg-blue-400 transition-all duration-150"
+                        style={{
+                          width: `${Math.max(0, Math.min(100, updateStage.progress_pct))}%`,
+                        }}
+                      />
+                    </div>
+                  )}
               </div>
             )}
 
@@ -1349,6 +1724,8 @@ export function BackupsLogsPage({
           <div className="text-xs text-zinc-400">
             {t("Baseline keys:", "Ключей в эталоне:")}{" "}
             <span className="font-mono text-zinc-100">{safety?.baseline_entry_count ?? 0}</span> ·{" "}
+            {t("Power baseline:", "Эталон питания:")}{" "}
+            <span className="font-mono text-zinc-100">{safety?.power_baseline_count ?? 0}</span> ·{" "}
             {t("Snapshots:", "Снапшотов:")}{" "}
             <span className="font-mono text-zinc-100">{snapshots.length}</span>
           </div>

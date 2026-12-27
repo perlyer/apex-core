@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   Cpu,
@@ -22,10 +23,13 @@ import type {
   CpuTopology,
   GamingFeaturesStatus,
   MmcssStatus,
+  NetProbeReport,
   NetworkAdapterInfo,
   PciDeviceCategory,
   PciDeviceInfo,
   RegistryActionOutcome,
+  ShaderCacheSummary,
+  ShaderCleanResult,
 } from "../types/apex";
 
 interface GpuInterruptsPageProps {
@@ -35,7 +39,13 @@ interface GpuInterruptsPageProps {
   busPowerStatus: BusPowerStatus | null;
   features: GamingFeaturesStatus | null;
   topology: CpuTopology | null;
+  shaderCaches: ShaderCacheSummary | null;
+  openNetProbeSignal?: number;
   onRefresh: () => void;
+  onRefreshShaderCaches: () => Promise<void>;
+  onCleanShaderCaches: (targetIds?: string[]) => Promise<ShaderCleanResult>;
+  onRestartNic: (netCfgInstanceId: string) => Promise<RegistryActionOutcome>;
+  onRunNetworkProbe: (target: string) => Promise<NetProbeReport>;
   onSetMsiMode: (regPath: string, enable: boolean) => Promise<RegistryActionOutcome>;
   onSetAffinity: (
     regPath: string,
@@ -134,7 +144,13 @@ export function GpuInterruptsPage({
   busPowerStatus,
   features,
   topology,
+  shaderCaches,
+  openNetProbeSignal,
   onRefresh,
+  onRefreshShaderCaches,
+  onCleanShaderCaches,
+  onRestartNic,
+  onRunNetworkProbe,
   onSetMsiMode,
   onSetAffinity,
   onToggleHags,
@@ -157,6 +173,89 @@ export function GpuInterruptsPage({
   const [rescanSpin, setRescanSpin] = useState(0);
   const [busyNicKey, setBusyNicKey] = useState<string | null>(null);
   const [busyPowerKey, setBusyPowerKey] = useState<string | null>(null);
+  const [busyShaderClean, setBusyShaderClean] = useState(false);
+  const [busyShaderRefresh, setBusyShaderRefresh] = useState(false);
+  const [probeTarget, setProbeTarget] = useState("1.1.1.1");
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeLatest, setProbeLatest] = useState<NetProbeReport | null>(null);
+  const [probeBaseline, setProbeBaseline] = useState<NetProbeReport | null>(null);
+
+  useEffect(() => {
+    if (openNetProbeSignal && openNetProbeSignal > 0) {
+      setFilterCat("network");
+      const id = window.setTimeout(() => {
+        document
+          .getElementById("net-probe-section")
+          ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 60);
+      return () => window.clearTimeout(id);
+    }
+  }, [openNetProbeSignal]);
+
+  async function handleRunProbe() {
+    if (probeBusy) return;
+    setProbeBusy(true);
+    setProbeError(null);
+    try {
+      const rep = await onRunNetworkProbe(probeTarget.trim() || "1.1.1.1");
+      if (probeBaseline && probeBaseline.target_ip !== rep.target_ip) {
+        setProbeBaseline(null);
+      } else if (!probeBaseline && probeLatest && probeLatest.target_ip === rep.target_ip) {
+        setProbeBaseline(probeLatest);
+      }
+      setProbeLatest(rep);
+    } catch (err) {
+      setProbeError(String(err));
+    } finally {
+      setProbeBusy(false);
+    }
+  }
+
+  async function handleCleanShaders(targetIds?: string[]) {
+    if (busyShaderClean) return;
+    setErrorMsg(null);
+    setBusyShaderClean(true);
+    try {
+      const res = await onCleanShaderCaches(targetIds);
+      setBanner({
+        dry_run: res.dry_run,
+        reboot_required: false,
+        message: res.message,
+      });
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyShaderClean(false);
+    }
+  }
+
+  async function handleRefreshShaders() {
+    if (busyShaderRefresh) return;
+    setErrorMsg(null);
+    setBusyShaderRefresh(true);
+    try {
+      await onRefreshShaderCaches();
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyShaderRefresh(false);
+    }
+  }
+
+  async function handleRestartNicClick(netCfgInstanceId: string) {
+    if (!netCfgInstanceId) return;
+    setErrorMsg(null);
+    setBusyNicKey(`restart:${netCfgInstanceId}`);
+    try {
+      const outcome = await onRestartNic(netCfgInstanceId);
+      setBanner(outcome);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setBusyNicKey(null);
+    }
+  }
 
   async function handlePowerTuningAction(key: string, fn: () => Promise<RegistryActionOutcome>) {
     setErrorMsg(null);
@@ -537,6 +636,19 @@ export function GpuInterruptsPage({
             t={t}
             onParamChange={handleNicParamChange}
             onOptimize={handleOptimizeNicClick}
+            onRestart={handleRestartNicClick}
+          />
+          <NetProbeSection
+            target={probeTarget}
+            busy={probeBusy}
+            error={probeError}
+            latest={probeLatest}
+            baseline={probeBaseline}
+            t={t}
+            onTargetChange={setProbeTarget}
+            onRun={() => void handleRunProbe()}
+            onPinBaseline={() => probeLatest && setProbeBaseline(probeLatest)}
+            onResetBaseline={() => setProbeBaseline(null)}
           />
         </>
       )}
@@ -578,6 +690,25 @@ export function GpuInterruptsPage({
                     <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400">
                       VEN_{dev.vendor_id} · DEV_{dev.device_id} · {dev.service || "pci"}
                     </span>
+                    {dev.pcie_link_width != null && (
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
+                          dev.pcie_max_link_width != null && dev.pcie_link_width < dev.pcie_max_link_width
+                            ? "border-amber-500/40 bg-amber-500/12 text-amber-300"
+                            : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                        }`}
+                        title={
+                          dev.pcie_max_link_width != null
+                            ? `PCIe Gen${dev.pcie_link_speed ?? "?"} x${dev.pcie_link_width} / Max Gen${dev.pcie_max_link_speed ?? "?"} x${dev.pcie_max_link_width}`
+                            : undefined
+                        }
+                      >
+                        PCIe{dev.pcie_link_speed ? ` Gen${dev.pcie_link_speed}` : ""} x{dev.pcie_link_width}
+                        {dev.pcie_max_link_width != null && dev.pcie_link_width < dev.pcie_max_link_width
+                          ? ` / x${dev.pcie_max_link_width}`
+                          : ""}
+                      </span>
+                    )}
                   </div>
                   <div className="text-[11px] font-mono text-zinc-500 truncate">
                     {dev.pnp_instance_id} {dev.location ? `· ${dev.location}` : ""}
@@ -660,13 +791,20 @@ export function GpuInterruptsPage({
                       {formatDevicePolicy(dev.device_policy, isEn)}
                     </span>
                   </span>
-                  <span>
+                  <span className="inline-flex items-center gap-1.5 flex-wrap">
                     {t("Active mask:", "Активная маска:")}{" "}
                     <span className="text-zinc-200">
                       {dev.active_target_mask !== null
                         ? `0x${dev.active_target_mask.toString(16).toUpperCase()} (${formatThreadCount(temporalCores.length, isEn)})`
                         : t("Dynamic", "Динамическая")}
                     </span>
+                    {dev.device_policy === 4 &&
+                      dev.assignment_mask !== null &&
+                      dev.assignment_mask !== dev.active_target_mask && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px]">
+                          {t("Reboot pending", "Ожидает рестарта")}
+                        </span>
+                      )}
                   </span>
                   {dev.message_limit !== null && (
                     <span>
@@ -724,9 +862,41 @@ export function GpuInterruptsPage({
               t={t}
               onParamChange={handleNicParamChange}
               onOptimize={handleOptimizeNicClick}
+              onRestart={handleRestartNicClick}
             />
           )}
+          <NetProbeSection
+            target={probeTarget}
+            busy={probeBusy}
+            error={probeError}
+            latest={probeLatest}
+            baseline={probeBaseline}
+            t={t}
+            onTargetChange={setProbeTarget}
+            onRun={() => void handleRunProbe()}
+            onPinBaseline={() => probeLatest && setProbeBaseline(probeLatest)}
+            onResetBaseline={() => setProbeBaseline(null)}
+          />
+          <ShaderCacheSection
+            shaderCaches={shaderCaches}
+            busyClean={busyShaderClean}
+            busyRefresh={busyShaderRefresh}
+            t={t}
+            onRefresh={() => void handleRefreshShaders()}
+            onClean={(ids) => void handleCleanShaders(ids)}
+          />
         </>
+      )}
+
+      {filterCat === "gpu" && (
+        <ShaderCacheSection
+          shaderCaches={shaderCaches}
+          busyClean={busyShaderClean}
+          busyRefresh={busyShaderRefresh}
+          t={t}
+          onRefresh={() => void handleRefreshShaders()}
+          onClean={() => void handleCleanShaders()}
+        />
       )}
 
       {/* Animated Interrupt Affinity Modal */}
@@ -827,7 +997,11 @@ export function GpuInterruptsPage({
                         {core.is_golden && <span className="text-amber-400 text-[10px]">★</span>}
                       </div>
                       <div className="text-[10px] text-zinc-500 mt-0.5">
-                        {t(`Core #${core.core_index}`, `Ядро #${core.core_index}`)} · {th.is_smt ? "SMT" : t("Phys", "Физ")}
+                        {t(
+                          `Core #${core.display_index ?? core.core_index}`,
+                          `Ядро #${core.display_index ?? core.core_index}`
+                        )}{" "}
+                        · {th.is_smt ? "SMT" : t("Phys", "Физ")}
                       </div>
                     </motion.button>
                   );
@@ -1010,13 +1184,13 @@ function MmcssAndBusPowerSection({
                 </span>
                 <TechInfoTooltip
                   spec={{
-                    title: "USB Selective Suspend (powercfg)",
+                    title: "USB Selective Suspend (powrprof.dll)",
                     mechanism: t(
                       "Prevents Windows from suspending idle USB root hub ports, eliminating stutters on 4K/8K mice and DACs.",
                       "Запрещает ОС усыплять USB-порты, убирая микрофризы 4K/8K мышей и щелчки USB-ЦАП."
                     ),
                     apiOrKey:
-                      "powercfg /setacvalueindex SCHEME_CURRENT 2a737441-... 48e6b7a6-... 0",
+                      "powrprof.dll!PowerWriteACValueIndex (2a737441-... / 48e6b7a6-... = 0)",
                     safetyNote: t(
                       "Standard Windows power plan setting; applies immediately.",
                       "Штатная настройка схемы питания Windows; применяется мгновенно."
@@ -1081,10 +1255,10 @@ function MmcssAndBusPowerSection({
                       "Не даёт шинам PCIe (видеокарта/NVMe) уходить в сонные состояния L0s/L1 при питании от сети."
                     ),
                     apiOrKey:
-                      "powercfg /setacvalueindex SCHEME_CURRENT SUB_PCIEXPRESS ASPM 0",
+                      "powrprof.dll!PowerWriteACValueIndex (SUB_PCIEXPRESS / ASPM = 0)",
                     safetyNote: t(
-                      "Standard Windows powercfg toggle; applies immediately without reboot.",
-                      "Штатный параметр powercfg; применяется сразу без перезагрузки."
+                      "Standard Windows power policy toggle; applies immediately without reboot.",
+                      "Штатный параметр питания Windows; применяется сразу без перезагрузки."
                     ),
                   }}
                 />
@@ -1148,10 +1322,10 @@ function MmcssAndBusPowerSection({
                       "Удерживает 100% ядер активными (без парковки) при питании от сети, убирая микрофризы пробуждения ядер."
                     ),
                     apiOrKey:
-                      "powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR CPMINCORES 100",
+                      "powrprof.dll!PowerWriteACValueIndex (SUB_PROCESSOR / CPMINCORES = 100)",
                     safetyNote: t(
-                      "Standard Windows powercfg setting; takes effect immediately.",
-                      "Штатная настройка powercfg Windows; применяется мгновенно."
+                      "Standard Windows power policy setting; takes effect immediately.",
+                      "Штатная настройка схемы питания Windows; применяется мгновенно."
                     ),
                   }}
                 />
@@ -1240,7 +1414,7 @@ function MmcssAndBusPowerSection({
           <button
             type="button"
             disabled={busyKey === "dvr"}
-            onClick={() => onToggleGameDvr(!dvrDisabled)}
+            onClick={() => onToggleGameDvr(dvrDisabled)}
             className={`w-full rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
               dvrDisabled
                 ? "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
@@ -1324,6 +1498,7 @@ interface NicTuningSectionProps {
   t: (en: string, ru: string) => string;
   onParamChange: (registrySubkey: string, paramName: string, value: string) => Promise<void>;
   onOptimize: (registrySubkey: string) => Promise<void>;
+  onRestart: (netCfgInstanceId: string) => Promise<void>;
 }
 
 function NicTuningSection({
@@ -1333,6 +1508,7 @@ function NicTuningSection({
   t,
   onParamChange,
   onOptimize,
+  onRestart,
 }: NicTuningSectionProps) {
   return (
     <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
@@ -1390,23 +1566,58 @@ function NicTuningSection({
                     )}
                   </div>
 
-                  {adapter.params.length > 0 && nonOptimalCount > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <motion.button
                       type="button"
                       whileHover={{ y: -1 }}
                       whileTap={{ scale: 0.96 }}
-                      disabled={adapterBusy}
-                      onClick={() => void onOptimize(adapter.registry_subkey)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                      disabled={
+                        !adapter.net_cfg_instance_id ||
+                        adapterBusy ||
+                        busyNicKey === `restart:${adapter.net_cfg_instance_id}`
+                      }
+                      onClick={() => void onRestart(adapter.net_cfg_instance_id)}
+                      title={
+                        adapter.net_cfg_instance_id
+                          ? t(
+                              "Restart network adapter to apply NIC tweaks immediately",
+                              "Переподключить сетевой адаптер, чтобы сразу применить настройки"
+                            )
+                          : t("Adapter GUID unavailable", "GUID адаптера недоступен")
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/12 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-500/20 disabled:opacity-40"
                     >
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>
-                        {adapterBusy
-                          ? t("Applying...", "Применение...")
-                          : t(`Optimize NIC (${nonOptimalCount})`, `Оптимизировать NIC (${nonOptimalCount})`)}
-                      </span>
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${
+                          busyNicKey === `restart:${adapter.net_cfg_instance_id}`
+                            ? "animate-spin"
+                            : ""
+                        }`}
+                      />
+                      <span>{t("Reconnect Adapter", "Переподключить")}</span>
                     </motion.button>
-                  )}
+
+                    {adapter.params.length > 0 && nonOptimalCount > 0 && (
+                      <motion.button
+                        type="button"
+                        whileHover={{ y: -1 }}
+                        whileTap={{ scale: 0.96 }}
+                        disabled={adapterBusy}
+                        onClick={() => void onOptimize(adapter.registry_subkey)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>
+                          {adapterBusy
+                            ? t("Applying...", "Применение...")
+                            : t(
+                                `Optimize NIC (${nonOptimalCount})`,
+                                `Оптимизировать NIC (${nonOptimalCount})`
+                              )}
+                        </span>
+                      </motion.button>
+                    )}
+                  </div>
                 </div>
 
                 {adapter.params.length === 0 ? (
@@ -1519,6 +1730,336 @@ function NicTuningSection({
               </div>
             );
           })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface ShaderCacheSectionProps {
+  shaderCaches: ShaderCacheSummary | null;
+  busyClean: boolean;
+  busyRefresh: boolean;
+  t: (en: string, ru: string) => string;
+  onRefresh: () => void;
+  onClean: (targetIds?: string[]) => void;
+}
+
+function ShaderCacheSection({
+  shaderCaches,
+  busyClean,
+  busyRefresh,
+  t,
+  onRefresh,
+  onClean,
+}: ShaderCacheSectionProps) {
+  const entries = shaderCaches?.entries ?? [];
+  const totalMb = shaderCaches?.total_mb ?? 0;
+
+  return (
+    <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3.5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <HardDrive className="h-4 w-4 text-blue-400" />
+            <h2 className="apex-card-title text-sm text-zinc-100">
+              {t("GPU Shader Cache Cleaner", "Очистка кэша шейдеров GPU")}
+            </h2>
+            <span className="apex-micro-badge text-blue-300">
+              {totalMb.toFixed(1)} {t("MB", "МБ")}
+            </span>
+          </div>
+          <p className="text-xs text-zinc-400 mt-0.5">
+            {t(
+              "Safely purges stale NVIDIA, AMD & DirectX shader caches inside %LOCALAPPDATA% (locked active files are skipped automatically).",
+              "Безопасно очищает устаревшие кэши NVIDIA, AMD и DirectX в %LOCALAPPDATA% (занятые файлы автоматически пропускаются)."
+            )}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <motion.button
+            type="button"
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.96 }}
+            disabled={busyRefresh || busyClean}
+            onClick={onRefresh}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#0b0c10] px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-500 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${busyRefresh ? "animate-spin" : ""}`} />
+            <span>{t("Refresh", "Обновить")}</span>
+          </motion.button>
+
+          <motion.button
+            type="button"
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.96 }}
+            disabled={busyClean || totalMb <= 0}
+            onClick={() => onClean()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/45 bg-blue-500/15 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-40"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            <span>
+              {busyClean
+                ? t("Cleaning...", "Очистка...")
+                : t("Safe Clean", "Безопасная очистка")}
+            </span>
+          </motion.button>
+        </div>
+      </div>
+
+      {entries.length === 0 ? (
+        <div className="rounded-lg border border-white/[0.06] bg-[#0b0c10] px-4 py-3 text-xs text-zinc-500">
+          {shaderCaches === null
+            ? t("Inspecting shader cache folders...", "Сканирование папок кэша шейдеров...")
+            : t("No GPU shader caches found.", "Кэш шейдеров GPU не обнаружен.")}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+          {entries.map((entry) => (
+            <div
+              key={entry.id}
+              className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3 flex flex-col justify-between gap-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-100 truncate">{entry.label}</span>
+                <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300 shrink-0">
+                  {entry.vendor}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] font-mono text-zinc-400">
+                  <span className="text-zinc-200">
+                    {entry.size_mb.toFixed(1)} {t("MB", "МБ")}
+                  </span>{" "}
+                  · {entry.file_count} {t("files", "файлов")}
+                </div>
+                <button
+                  type="button"
+                  disabled={busyClean || entry.size_mb <= 0}
+                  onClick={() => onClean([entry.id])}
+                  className="shrink-0 rounded border border-blue-500/35 bg-blue-500/10 px-2 py-0.5 text-[10.5px] font-medium text-blue-200 hover:bg-blue-500/20 disabled:opacity-40"
+                >
+                  {t("Clean", "Очистить")}
+                </button>
+              </div>
+              <div className="text-[10px] font-mono text-zinc-500 truncate" title={entry.path}>
+                {entry.path}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const PROBE_PRESETS = [
+  { ip: "1.1.1.1", label: "Cloudflare" },
+  { ip: "8.8.8.8", label: "Google" },
+  { ip: "9.9.9.9", label: "Quad9" },
+  { ip: "155.133.248.1", label: "Valve EU" },
+];
+
+interface NetProbeSectionProps {
+  target: string;
+  busy: boolean;
+  error: string | null;
+  latest: NetProbeReport | null;
+  baseline: NetProbeReport | null;
+  t: (en: string, ru: string) => string;
+  onTargetChange: (next: string) => void;
+  onRun: () => void;
+  onPinBaseline: () => void;
+  onResetBaseline: () => void;
+}
+
+function NetProbeSection({
+  target,
+  busy,
+  error,
+  latest,
+  baseline,
+  t,
+  onTargetChange,
+  onRun,
+  onPinBaseline,
+  onResetBaseline,
+}: NetProbeSectionProps) {
+  const validSamples = (latest?.samples_ms ?? []).filter((v): v is number => v !== null);
+  const peak = Math.max(1, ...validSamples);
+
+  const sameTarget = Boolean(latest && baseline && latest.target_ip === baseline.target_ip);
+  const hasOk = Boolean(latest && latest.received > 0);
+  const baseHasOk = Boolean(baseline && baseline.received > 0);
+  const deltaAvg = sameTarget && hasOk && baseHasOk ? latest!.avg_ms - baseline!.avg_ms : null;
+  const deltaJitter =
+    sameTarget && hasOk && baseHasOk ? latest!.jitter_ms - baseline!.jitter_ms : null;
+  const deltaP95 = sameTarget && hasOk && baseHasOk ? latest!.p95_ms - baseline!.p95_ms : null;
+
+  return (
+    <div
+      id="net-probe-section"
+      className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3.5"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Activity className="h-4 w-4 text-emerald-400" />
+            <h2 className="apex-card-title text-sm text-zinc-100">
+              {t("Network Ping & Jitter Probe (ICMP)", "Зонд пинга и джиттера сети (ICMP)")}
+            </h2>
+            <span className="apex-micro-badge text-emerald-300">iphlpapi.dll</span>
+          </div>
+          <p className="text-xs text-zinc-400 mt-0.5">
+            {t(
+              "Native Win32 ICMP Echo (12 packets · RFC 3550 jitter) to verify NIC tweaks before/after.",
+              "Нативный Win32 ICMP Echo (12 пакетов · джиттер RFC 3550) для замера до и после настройки NIC."
+            )}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {PROBE_PRESETS.map((p) => (
+            <button
+              key={p.ip}
+              type="button"
+              onClick={() => onTargetChange(p.ip)}
+              className={`rounded-md border px-2 py-1 text-[10.5px] font-mono transition-colors ${
+                target === p.ip
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200"
+                  : "border-white/10 bg-[#0b0c10] text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              {p.label}
+            </button>
+          ))}
+          <input
+            type="text"
+            value={target}
+            onChange={(e) => onTargetChange(e.target.value)}
+            placeholder="IPv4"
+            className="w-32 rounded-lg border border-zinc-700 bg-[#090A0D] px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:border-emerald-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onRun}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+            <span>{busy ? t("Probing...", "Замер...") : t("Run Probe", "Замер")}</span>
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+          {error}
+        </div>
+      )}
+
+      {latest && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+            <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2">
+              <div className="text-[10px] text-zinc-500">Avg RTT</div>
+              <div className="font-mono text-base font-bold text-zinc-100 mt-0.5 tabular-nums">
+                {hasOk ? `${latest.avg_ms.toFixed(2)} ms` : "—"}
+              </div>
+              {deltaAvg !== null && (
+                <div className={`font-mono text-[10px] ${deltaAvg <= 0 ? "text-emerald-400" : "text-amber-400"}`}>
+                  {deltaAvg > 0 ? "+" : ""}{deltaAvg.toFixed(2)} ms vs base
+                </div>
+              )}
+            </div>
+            <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2">
+              <div className="text-[10px] text-zinc-500">P95 RTT</div>
+              <div className="font-mono text-base font-bold text-zinc-100 mt-0.5 tabular-nums">
+                {hasOk ? `${latest.p95_ms.toFixed(2)} ms` : "—"}
+              </div>
+              {deltaP95 !== null && (
+                <div className={`font-mono text-[10px] ${deltaP95 <= 0 ? "text-emerald-400" : "text-amber-400"}`}>
+                  {deltaP95 > 0 ? "+" : ""}{deltaP95.toFixed(2)} ms vs base
+                </div>
+              )}
+            </div>
+            <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2">
+              <div className="text-[10px] text-zinc-500">Jitter (RFC 3550)</div>
+              <div className="font-mono text-base font-bold text-blue-300 mt-0.5 tabular-nums">
+                {hasOk ? `${latest.jitter_ms.toFixed(2)} ms` : "—"}
+              </div>
+              {deltaJitter !== null && (
+                <div className={`font-mono text-[10px] ${deltaJitter <= 0 ? "text-emerald-400" : "text-amber-400"}`}>
+                  {deltaJitter > 0 ? "+" : ""}{deltaJitter.toFixed(2)} ms vs base
+                </div>
+              )}
+            </div>
+            <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2">
+              <div className="text-[10px] text-zinc-500">{t("Packet Loss", "Потери")}</div>
+              <div className={`font-mono text-base font-bold mt-0.5 tabular-nums ${latest.loss_pct > 0 ? "text-rose-400" : "text-emerald-400"}`}>
+                {latest.loss_pct.toFixed(1)}%
+              </div>
+              <div className="font-mono text-[10px] text-zinc-500">
+                {latest.received}/{latest.sent} · {latest.timestamp}
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-[11px] font-mono text-zinc-400">
+              {latest.target_ip} · {hasOk ? `Min ${latest.min_ms.toFixed(1)} ms · Max ${latest.max_ms.toFixed(1)} ms` : t("All packets timed out", "Все пакеты потеряны")}
+            </div>
+            {latest.samples_ms.length >= 2 && (
+              <svg viewBox="0 0 220 34" className="w-56 h-8 overflow-visible">
+                {latest.samples_ms.map((val, idx) => {
+                  const x = (idx / Math.max(1, latest.samples_ms.length - 1)) * 212 + 4;
+                  if (val === null) {
+                    return (
+                      <line key={idx} x1={x} x2={x} y1={4} y2={30} stroke="#f43f5e" strokeWidth="2">
+                        <title>{`#${idx + 1}: Timeout`}</title>
+                      </line>
+                    );
+                  }
+                  const h = Math.max(3, Math.min(26, (val / peak) * 26));
+                  return (
+                    <rect
+                      key={idx}
+                      x={x - 3}
+                      y={30 - h}
+                      width={6}
+                      height={h}
+                      rx={1.5}
+                      fill={val > latest.p95_ms ? "#f59e0b" : "#34d399"}
+                      opacity={0.85}
+                    >
+                      <title>{`#${idx + 1}: ${val.toFixed(2)} ms`}</title>
+                    </rect>
+                  );
+                })}
+              </svg>
+            )}
+            <div className="flex items-center gap-2">
+              {hasOk && (
+                <button
+                  type="button"
+                  onClick={onPinBaseline}
+                  className="text-[11px] text-emerald-300 hover:text-emerald-100 underline"
+                >
+                  {t("Pin Baseline", "Зафикс. базу")}
+                </button>
+              )}
+              {baseline && (
+                <button
+                  type="button"
+                  onClick={onResetBaseline}
+                  className="text-[11px] text-zinc-400 hover:text-white underline"
+                >
+                  {t("Reset Baseline", "Сбросить базу")}
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

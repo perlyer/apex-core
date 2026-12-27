@@ -48,7 +48,7 @@ export function Sidebar({
             <div className="flex items-center gap-1.5">
               <span className="apex-hero-title text-[15px] text-zinc-100">ApexCore</span>
               <span className="apex-micro-badge px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400">
-                {appVersion ?? "0.2.1"}
+                {appVersion ?? "0.3.0"}
               </span>
             </div>
             <p className="text-[11px] text-zinc-500 truncate">User-Mode Optimizer</p>

@@ -8,6 +8,7 @@ import {
   Crown,
   Gamepad2,
   Layers,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -37,9 +38,10 @@ interface CpuCoresPageProps {
   dpcHistory: number[];
   watchdog: WatchdogStateSnapshot | null;
   processes: RunningProcessInfo[];
+  installedGames: InstalledGameInfo[];
   onRefreshTopology: () => void;
   onRefreshProcesses: () => void;
-  onScanInstalledGames: () => Promise<InstalledGameInfo[]>;
+  onRefreshApps: () => Promise<void>;
   onToggleWatchdog: (enabled: boolean) => void;
   onSaveRule: (rule: WatchdogRule) => Promise<void>;
   onDeleteRule: (ruleId: string) => Promise<void>;
@@ -50,6 +52,10 @@ function formatPreset(preset: WatchdogPreset, isEn: boolean): string {
   switch (preset.type) {
     case "pure_physical":
       return isEn ? "Pure Physical (no SMT)" : "Pure Physical (без SMT)";
+    case "vcache_ccd":
+      return isEn ? "3D V-Cache CCD" : "3D V-Cache CCD";
+    case "all_p_cores":
+      return isEn ? "All P-Cores · SMT ON" : "Все P-ядра · SMT ВКЛ";
     case "golden_cores":
       return isEn ? `Golden Cores (Top ${preset.top_n})` : `Golden Cores (Топ ${preset.top_n})`;
     case "background_offload":
@@ -67,41 +73,52 @@ export function CpuCoresPage({
   dpcHistory,
   watchdog,
   processes,
+  installedGames,
   onRefreshTopology,
   onRefreshProcesses,
-  onScanInstalledGames,
+  onRefreshApps,
   onToggleWatchdog,
   onSaveRule,
   onDeleteRule,
   onApplyPresetToPid,
 }: CpuCoresPageProps) {
   const { isEn, t } = useLang();
-  const [selectedCore, setSelectedCore] = useState<PhysicalCoreInfo | null>(null);
+  const [selectedCoreIndex, setSelectedCoreIndex] = useState<number | null>(null);
   const [exeInput, setExeInput] = useState("");
   const [presetType, setPresetType] = useState<WatchdogPreset["type"]>("pure_physical");
-  const [goldenTopN, setGoldenTopN] = useState(4);
+  const [goldenTopNDraft, setGoldenTopNDraft] = useState("4");
   const [customThreads, setCustomThreads] = useState<number[]>([0, 2, 4, 6]);
   const [customPriority, setCustomPriority] = useState<ProcessPriority>("high");
   const [triggerTimer, setTriggerTimer] = useState(true);
+  const [timerOverrideDraft, setTimerOverrideDraft] = useState<"" | "0.5" | "1.0">("");
+  const [powerOverride, setPowerOverride] = useState<"" | "high" | "keep">("");
+  const [offloadOverride, setOffloadOverride] = useState<"" | "on" | "off">("");
   const [appFilter, setAppFilter] = useState("");
   const [appTab, setAppTab] = useState<AppFilterTab>("all");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [rescanSpin, setRescanSpin] = useState(0);
-  const [installedGames, setInstalledGames] = useState<InstalledGameInfo[] | null>(null);
   const [scanningGames, setScanningGames] = useState(false);
   const [openMenuExe, setOpenMenuExe] = useState<string | null>(null);
+  const [hoveredDpcIdx, setHoveredDpcIdx] = useState<number | null>(null);
+
+  // Clamp initial customThreads whenever topology changes
+  useEffect(() => {
+    const count = topology?.logical_threads_count ?? 0;
+    if (count > 0) {
+      setCustomThreads((prev) => prev.filter((idx) => idx < count));
+    }
+  }, [topology?.logical_threads_count]);
 
   async function handleScanLibraries(silent = false) {
     setScanningGames(true);
     try {
-      const list = await onScanInstalledGames();
-      setInstalledGames(list);
+      await onRefreshApps();
       if (!silent) {
         onRefreshProcesses();
         setFeedback(
           t(
-            `Detected ${list.length} games & apps with native icons`,
-            `Найдено игр и программ с иконками: ${list.length}`
+            `Libraries and running processes refreshed`,
+            `Список игр и активных процессов обновлён`
           )
         );
       }
@@ -115,7 +132,9 @@ export function CpuCoresPage({
   }
 
   useEffect(() => {
-    void handleScanLibraries(true);
+    if (installedGames.length === 0) {
+      void handleScanLibraries(true);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -143,7 +162,7 @@ export function CpuCoresPage({
 
   const iconByExe = useMemo(() => {
     const map = new Map<string, string>();
-    for (const g of installedGames ?? []) {
+    for (const g of installedGames) {
       if (g.icon_data_url) {
         map.set(g.exe_name.toLowerCase(), g.icon_data_url);
       }
@@ -166,41 +185,36 @@ export function CpuCoresPage({
   }, [processes]);
 
   const mergedAppCatalog = useMemo(() => {
-    const list: InstalledGameInfo[] = [...(installedGames ?? [])];
+    const list: InstalledGameInfo[] = [...installedGames];
     const seen = new Set(list.map((g) => g.exe_name.toLowerCase()));
-    const q = appFilter.trim().toLowerCase();
-    if (q) {
-      for (const p of processes) {
-        const lower = p.name.toLowerCase();
-        if (seen.has(lower)) continue;
-        if (lower.includes(q) || String(p.pid).includes(q)) {
-          seen.add(lower);
-          list.push({
-            name: p.name.replace(/\.exe$/i, ""),
-            exe_name: p.name,
-            launcher: "App",
-            install_dir: "",
-            auto_recognized: false,
-            has_watchdog_rule: ruleByExe.has(lower),
-            icon_data_url: null,
-            is_running: true,
-          });
-        }
-      }
+    for (const p of processes) {
+      const lower = p.name.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      list.push({
+        name: p.name.replace(/\.exe$/i, ""),
+        exe_name: p.name,
+        launcher: "App",
+        install_dir: "",
+        auto_recognized: false,
+        has_watchdog_rule: ruleByExe.has(lower),
+        icon_data_url: null,
+        is_running: true,
+      });
     }
     return list;
-  }, [installedGames, processes, appFilter, ruleByExe]);
+  }, [installedGames, processes, ruleByExe]);
 
   const appCounts = useMemo(() => {
-    const base = installedGames ?? [];
     return {
-      all: base.length,
-      games: base.filter((g) => g.launcher !== "App" || g.auto_recognized).length,
-      running: base.filter((g) => g.is_running || runningMetaByExe.has(g.exe_name.toLowerCase()))
-        .length,
-      added: base.filter((g) => ruleByExe.has(g.exe_name.toLowerCase())).length,
+      all: mergedAppCatalog.length,
+      games: mergedAppCatalog.filter((g) => g.launcher !== "App" || g.auto_recognized).length,
+      running: mergedAppCatalog.filter(
+        (g) => g.is_running || runningMetaByExe.has(g.exe_name.toLowerCase())
+      ).length,
+      added: mergedAppCatalog.filter((g) => ruleByExe.has(g.exe_name.toLowerCase())).length,
     };
-  }, [installedGames, runningMetaByExe, ruleByExe]);
+  }, [mergedAppCatalog, runningMetaByExe, ruleByExe]);
 
   const filteredApps = useMemo(() => {
     const q = appFilter.trim().toLowerCase();
@@ -239,6 +253,9 @@ export function CpuCoresPage({
       trigger_gaming_timer: timerFlag,
       last_applied: existing?.last_applied ?? null,
       last_pid: existing?.last_pid ?? null,
+      timer_ms_override: existing?.timer_ms_override ?? null,
+      power_plan_override: existing?.power_plan_override ?? null,
+      offload_background: existing?.offload_background ?? null,
     });
     const liveMeta = runningMetaByExe.get(exeName.toLowerCase());
     if (liveMeta) {
@@ -276,10 +293,17 @@ export function CpuCoresPage({
     return map;
   }, [topology]);
 
-  function buildCurrentPreset(): WatchdogPreset {
+  function buildCurrentPreset(): WatchdogPreset | null {
     if (presetType === "pure_physical") return { type: "pure_physical" };
-    if (presetType === "golden_cores") return { type: "golden_cores", top_n: goldenTopN };
+    if (presetType === "vcache_ccd") return { type: "vcache_ccd" };
+    if (presetType === "all_p_cores") return { type: "all_p_cores" };
+    if (presetType === "golden_cores") {
+      const maxP = topology?.p_core_count ?? 8;
+      const parsed = Math.max(1, Math.min(maxP, parseInt(goldenTopNDraft, 10) || 2));
+      return { type: "golden_cores", top_n: parsed };
+    }
     if (presetType === "background_offload") return { type: "background_offload" };
+    if (customThreads.length === 0) return null;
     return {
       type: "custom",
       logical_indices: customThreads,
@@ -287,23 +311,70 @@ export function CpuCoresPage({
     };
   }
 
+  function loadRuleIntoForm(rule: WatchdogRule) {
+    setExeInput(rule.exe_name);
+    setPresetType(rule.preset.type);
+    if (rule.preset.type === "golden_cores") {
+      setGoldenTopNDraft(String(rule.preset.top_n));
+    } else if (rule.preset.type === "custom") {
+      setCustomThreads(rule.preset.logical_indices);
+      setCustomPriority(rule.preset.priority);
+    }
+    setTriggerTimer(rule.trigger_gaming_timer);
+    setTimerOverrideDraft(
+      rule.timer_ms_override === 0.5
+        ? "0.5"
+        : rule.timer_ms_override === 1
+          ? "1.0"
+          : ""
+    );
+    setPowerOverride(
+      rule.power_plan_override === "high" || rule.power_plan_override === "keep"
+        ? rule.power_plan_override
+        : ""
+    );
+    setOffloadOverride(
+      rule.offload_background === true
+        ? "on"
+        : rule.offload_background === false
+          ? "off"
+          : ""
+    );
+  }
+
   async function handleAddRule(e: React.FormEvent) {
     e.preventDefault();
     if (!exeInput.trim()) return;
+    const preset = buildCurrentPreset();
+    if (!preset) {
+      setFeedback(
+        t(
+          "Select at least one logical thread for custom affinity.",
+          "Выберите хотя бы один логический поток для своей маски."
+        )
+      );
+      return;
+    }
     const rule: WatchdogRule = {
       id: "",
       exe_name: exeInput.trim(),
-      preset: buildCurrentPreset(),
+      preset,
       enabled: true,
       trigger_gaming_timer: triggerTimer,
       last_applied: null,
       last_pid: null,
+      timer_ms_override: timerOverrideDraft ? Number(timerOverrideDraft) : null,
+      power_plan_override: powerOverride || null,
+      offload_background: offloadOverride === "on" ? true : offloadOverride === "off" ? false : null,
     };
     await onSaveRule(rule);
     setFeedback(
       t(`Watchdog rule saved for ${rule.exe_name}`, `Правило Watchdog для ${rule.exe_name} сохранено`)
     );
     setExeInput("");
+    setTimerOverrideDraft("");
+    setPowerOverride("");
+    setOffloadOverride("");
   }
 
   function toggleCustomThread(idx: number) {
@@ -312,7 +383,10 @@ export function CpuCoresPage({
     );
   }
 
-  const activeCore = selectedCore ?? topology?.cores[0] ?? null;
+  const activeCore =
+    (selectedCoreIndex !== null ? coreByIndex.get(selectedCoreIndex) : undefined) ??
+    topology?.cores[0] ??
+    null;
 
   return (
     <div className="space-y-6">
@@ -429,12 +503,26 @@ export function CpuCoresPage({
                 return `${x.toFixed(1)},${y.toFixed(1)}`;
               })
               .join(" ");
+            const hi = hoveredDpcIdx !== null && hoveredDpcIdx < dpcHistory.length ? hoveredDpcIdx : null;
+            const hiX = hi !== null ? (hi / Math.max(1, dpcHistory.length - 1)) * 120 : 0;
+            const hiY = hi !== null ? 22 - Math.min(1, dpcHistory[hi] / peak) * 19 : 0;
             return (
               <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2">
-                <span className="text-[10px] font-mono text-zinc-500">
-                  {t("60s DPC", "DPC 60с")} · Peak {Math.max(...dpcHistory).toFixed(2)}%
+                <span className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                  {hi !== null
+                    ? `-${dpcHistory.length - 1 - hi}s · ${dpcHistory[hi].toFixed(2)}%`
+                    : `${t("60s DPC", "DPC 60с")} · Peak ${Math.max(...dpcHistory).toFixed(2)}%`}
                 </span>
-                <svg viewBox="0 0 120 24" className="w-28 h-5 overflow-visible">
+                <svg
+                  viewBox="0 0 120 24"
+                  className="w-28 h-5 overflow-visible cursor-crosshair"
+                  onMouseMove={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const rel = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                    setHoveredDpcIdx(Math.round(rel * (dpcHistory.length - 1)));
+                  }}
+                  onMouseLeave={() => setHoveredDpcIdx(null)}
+                >
                   <polyline
                     fill="none"
                     stroke="#34d399"
@@ -443,6 +531,12 @@ export function CpuCoresPage({
                     strokeLinecap="round"
                     points={pts}
                   />
+                  {hi !== null && (
+                    <>
+                      <line x1={hiX} x2={hiX} y1={0} y2={24} stroke="rgba(255,255,255,0.25)" strokeWidth="0.8" />
+                      <circle cx={hiX} cy={hiY} r="2.2" fill="#34d399" />
+                    </>
+                  )}
                 </svg>
               </div>
             );
@@ -522,6 +616,11 @@ export function CpuCoresPage({
                     <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
                       L3: {(ccd.l3_cache_kb / 1024).toFixed(0)} {t(`MB (${ccdCores.length} cores)`, `МБ (${ccdCores.length} ядер)`)}
                     </span>
+                    {ccd.is_vcache && (
+                      <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/35">
+                        3D V-Cache
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center gap-3 text-[11px] text-zinc-400">
                     <span className="inline-flex items-center gap-1">
@@ -548,7 +647,7 @@ export function CpuCoresPage({
                         whileHover={{ y: -2 }}
                         whileTap={{ scale: 0.97 }}
                         transition={APEX_SPRING}
-                        onClick={() => setSelectedCore(core)}
+                        onClick={() => setSelectedCoreIndex(core.core_index)}
                         className={`text-left rounded-xl border p-3 transition ${
                           core.is_golden
                             ? isSelected
@@ -561,7 +660,10 @@ export function CpuCoresPage({
                       >
                         <div className="flex items-center justify-between gap-1">
                           <span className="text-xs font-semibold font-mono text-zinc-100">
-                            {t(`Core #${core.core_index}`, `Ядро #${core.core_index}`)}
+                            {t(
+                              `Core #${core.display_index ?? core.core_index}`,
+                              `Ядро #${core.display_index ?? core.core_index}`
+                            )}
                           </span>
                           {core.is_golden ? (
                             <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
@@ -646,7 +748,10 @@ export function CpuCoresPage({
                       {t("Core Inspector", "Инспектор ядра")}
                     </div>
                     <h3 className="text-base font-semibold text-zinc-100 mt-0.5">
-                      {t(`Physical Core #${activeCore.core_index}`, `Физическое ядро #${activeCore.core_index}`)}
+                      {t(
+                        `Physical Core #${activeCore.display_index ?? activeCore.core_index}`,
+                        `Физическое ядро #${activeCore.display_index ?? activeCore.core_index}`
+                      )}
                     </h3>
                   </div>
                   {activeCore.is_golden && (
@@ -779,7 +884,11 @@ export function CpuCoresPage({
                       animate={{ opacity: 1, y: 0, scale: 1 }}
                       exit={{ opacity: 0, x: -16, scale: 0.97 }}
                       transition={APEX_SPRING}
-                      className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-2.5 flex items-center justify-between gap-2.5"
+                      className={`rounded-lg border p-2.5 flex items-center justify-between gap-2.5 transition-opacity ${
+                        rule.enabled
+                          ? "border-white/[0.08] bg-[#0b0c10]"
+                          : "border-white/[0.05] bg-[#0b0c10]/60 opacity-60"
+                      }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <div className="h-7 w-7 rounded-md bg-[#090A0D] border border-white/[0.08] flex items-center justify-center shrink-0 overflow-hidden">
@@ -796,13 +905,34 @@ export function CpuCoresPage({
                           )}
                         </div>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-xs font-mono font-semibold text-zinc-100 truncate">
                               {rule.exe_name}
                             </span>
-                            {rule.trigger_gaming_timer && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 shrink-0">
-                                {t("0.5ms", "0.5мс")}
+                            {rule.timer_ms_override != null ? (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono shrink-0">
+                                {rule.timer_ms_override.toFixed(1)}ms
+                              </span>
+                            ) : (
+                              rule.trigger_gaming_timer && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 shrink-0">
+                                  {t("0.5ms", "0.5мс")}
+                                </span>
+                              )
+                            )}
+                            {rule.power_plan_override === "high" && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 shrink-0">
+                                High Perf
+                              </span>
+                            )}
+                            {rule.power_plan_override === "keep" && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-700/60 text-zinc-300 shrink-0">
+                                {t("OS Plan", "План ОС")}
+                              </span>
+                            )}
+                            {rule.offload_background === false && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 shrink-0">
+                                {t("No Offload", "Без разгр.")}
                               </span>
                             )}
                           </div>
@@ -816,14 +946,33 @@ export function CpuCoresPage({
                           )}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteRule(rule.id)}
-                        className="p-1.5 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 shrink-0"
-                        title={t("Delete rule", "Удалить правило")}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <ToggleSwitch
+                          checked={rule.enabled}
+                          onChange={(next) => void onSaveRule({ ...rule, enabled: next })}
+                          accent="emerald"
+                          ariaLabel={t(
+                            `Toggle rule ${rule.exe_name}`,
+                            `Переключить правило ${rule.exe_name}`
+                          )}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => loadRuleIntoForm(rule)}
+                          className="p-1.5 rounded text-zinc-500 hover:text-blue-300 hover:bg-blue-500/10"
+                          title={t("Edit rule", "Редактировать правило")}
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteRule(rule.id)}
+                          className="p-1.5 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10"
+                          title={t("Delete rule", "Удалить правило")}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </motion.div>
                   );
                 })}
@@ -863,6 +1012,14 @@ export function CpuCoresPage({
                 <option value="pure_physical">
                   {t("Pure Physical (no SMT) · High Priority", "Pure Physical (без SMT) · High Priority")}
                 </option>
+                {topology?.has_vcache_ccd && (
+                  <option value="vcache_ccd">
+                    {t("3D V-Cache CCD · High Priority", "3D V-Cache CCD · High Priority")}
+                  </option>
+                )}
+                <option value="all_p_cores">
+                  {t("All P-Cores · SMT ON · High Priority", "Все P-ядра · SMT ВКЛ · High Priority")}
+                </option>
                 <option value="golden_cores">
                   {t("Golden Cores (CPPC Top-N) · High", "Golden Cores (CPPC Топ-N) · High")}
                 </option>
@@ -880,8 +1037,13 @@ export function CpuCoresPage({
                   type="number"
                   min={1}
                   max={topology?.p_core_count ?? 8}
-                  value={goldenTopN}
-                  onChange={(e) => setGoldenTopN(Number(e.target.value) || 2)}
+                  value={goldenTopNDraft}
+                  onChange={(e) => setGoldenTopNDraft(e.target.value)}
+                  onBlur={() => {
+                    const maxP = topology?.p_core_count ?? 8;
+                    const clamped = Math.max(1, Math.min(maxP, parseInt(goldenTopNDraft, 10) || 2));
+                    setGoldenTopNDraft(String(clamped));
+                  }}
                   className="w-20 rounded border border-zinc-700 bg-[#090A0D] px-2 py-1 text-xs font-mono text-zinc-100"
                 />
               </div>
@@ -930,6 +1092,39 @@ export function CpuCoresPage({
                 accent="blue"
                 ariaLabel={t("Auto 0.5 ms timer on launch", "Авто-таймер 0.5 мс при запуске процесса")}
               />
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5 pt-1">
+              <select
+                value={timerOverrideDraft}
+                onChange={(e) => setTimerOverrideDraft(e.target.value as "" | "0.5" | "1.0")}
+                aria-label={t("Per-game timer override", "Таймер для игры")}
+                className="rounded border border-zinc-700 bg-[#090A0D] px-1.5 py-1 text-[10.5px] text-zinc-200 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="">{t("Timer: Default", "Таймер: авто")}</option>
+                <option value="0.5">0.5 ms</option>
+                <option value="1.0">1.0 ms</option>
+              </select>
+              <select
+                value={powerOverride}
+                onChange={(e) => setPowerOverride(e.target.value as "" | "high" | "keep")}
+                aria-label={t("Per-game power plan override", "Питание для игры")}
+                className="rounded border border-zinc-700 bg-[#090A0D] px-1.5 py-1 text-[10.5px] text-zinc-200 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="">{t("Plan: Default", "План: авто")}</option>
+                <option value="high">High Perf</option>
+                <option value="keep">{t("Keep OS Plan", "План ОС")}</option>
+              </select>
+              <select
+                value={offloadOverride}
+                onChange={(e) => setOffloadOverride(e.target.value as "" | "on" | "off")}
+                aria-label={t("Per-game background offload", "Разгрузка фона")}
+                className="rounded border border-zinc-700 bg-[#090A0D] px-1.5 py-1 text-[10.5px] text-zinc-200 focus:border-blue-500 focus:outline-none"
+              >
+                <option value="">{t("Offload: Auto", "Фон: авто")}</option>
+                <option value="on">{t("Offload ON", "Фон ВКЛ")}</option>
+                <option value="off">{t("No Offload", "Без разгр.")}</option>
+              </select>
             </div>
 
             <button
@@ -1031,11 +1226,7 @@ export function CpuCoresPage({
 
           {/* Spacious Cards List */}
           <div className="max-h-[470px] overflow-y-auto space-y-1.5 pr-1">
-            {installedGames === null ? (
-              <div className="py-10 text-center text-xs text-zinc-500">
-                {t("Scanning installed games & live processes...", "Сканирование игр и процессов...")}
-              </div>
-            ) : filteredApps.length === 0 ? (
+            {filteredApps.length === 0 ? (
               <div className="py-10 text-center text-xs text-zinc-500 border border-dashed border-white/[0.08] rounded-lg">
                 {t(
                   "No matching games or apps — try clearing filters or type a PID / .exe.",
@@ -1147,6 +1338,38 @@ export function CpuCoresPage({
                           >
                             <span>Pure Physical</span>
                             <span className="text-[9.5px] font-mono text-zinc-400">High · No SMT</span>
+                          </button>
+                          {topology?.has_vcache_ccd && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleAssignPresetForExe(
+                                  g.exe_name,
+                                  g.name,
+                                  { type: "vcache_ccd" },
+                                  true
+                                )
+                              }
+                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-violet-500/20 hover:text-violet-200 flex items-center justify-between"
+                            >
+                              <span>3D V-Cache CCD</span>
+                              <span className="text-[9.5px] font-mono text-violet-400/90">X3D</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleAssignPresetForExe(
+                                g.exe_name,
+                                g.name,
+                                { type: "all_p_cores" },
+                                true
+                              )
+                            }
+                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-emerald-500/20 hover:text-emerald-200 flex items-center justify-between"
+                          >
+                            <span>{t("All P-Cores", "Все P-ядра")}</span>
+                            <span className="text-[9.5px] font-mono text-emerald-400/80">SMT ON</span>
                           </button>
                           <button
                             type="button"

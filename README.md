@@ -5,13 +5,13 @@
 # ApexCore
 
 **Anti-cheat-safe user-mode gaming & FPS optimizer for Windows 10/11 (Zero Ring-0)**  
-Lower input lag, reduce micro-stutters, and boost 1% Low FPS — up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention, in a tiny **2.93 MiB** installer.
+Lower input lag, reduce micro-stutters, and boost 1% Low FPS — up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention, in a tiny **3.32 MiB** installer.
 
-[![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-stable-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#core-architecture)
 [![Safety](https://img.shields.io/badge/Kernel%20Drivers-Zero%20Ring--0-10B981?style=flat-square)](#safety--rollback)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.93%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-3.32%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [Download](https://github.com/perlyer/apex-core/releases/latest) · [Install](#download--install) · [Benchmarks](#real-hardware-benchmarks) · [FAQ](#faq) · [Website](https://perlyer.github.io/apex-core/) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
@@ -34,9 +34,9 @@ Download the latest Windows 10/11 x64 release from [GitHub Releases](https://git
 
 | Package | Size | Notes |
 | :--- | :--- | :--- |
-| **[`ApexCore_0.2.1_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `2.93 MiB` | **Recommended** — lightweight NSIS installer with desktop/tray integration |
-| **[`ApexCore_0.2.1_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `4.57 MiB` | Standard Windows Installer package |
-| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `11.45 MiB` | Standalone portable executable (no install required) |
+| **[`ApexCore_0.3.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.32 MiB` | **Recommended** — lightweight NSIS installer with desktop/tray integration |
+| **[`ApexCore_0.3.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.15 MiB` | Standard Windows Installer package |
+| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.65 MiB` | Standalone portable executable (no install required) |
 
 > **Windows SmartScreen:** Open-source binaries are not EV-signed. If SmartScreen prompts on first launch, click **More info → Run anyway**. Every release includes `SHA256SUMS.txt` and per-file `.sha256` checksums so you can verify file integrity before running.
 
@@ -65,7 +65,7 @@ Measured locally across **3 trials (median)** on a real desktop PC running **Win
 | **0.1% Low FPS / Stutter Floor (16-thread load)** | `29.4 FPS` | `117.5 FPS` | **4.00× higher** |
 | **Max Frame Spike (16-thread load)** | `33.97 ms` | `8.51 ms` | **3.99× lower** |
 | **Core Throughput (SMT Sibling Contention vs Pure Physical)** | `741.9 FPS` | `1110.5 FPS` | **+49.7% faster** |
-| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `2.89 MiB` | **Zero background bloat** |
+| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `3.32 MiB` | **Zero background bloat** |
 
 ### Reproduce on Your PC
 
@@ -81,12 +81,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 ## Core Architecture
 
-- **Zero-Config 1-Click Boost & Custom Global Hotkey (`Ctrl+Shift+B`)** — Automatically detects ~40 popular games and fullscreen 3D titles, promotes them to `Pure Physical` cores + `High Priority` + disables Windows 11 `EcoQoS` Power Throttling (`SetProcessInformation`), offloads background apps onto tail threads (with searchable icon-backed App Exclusions & 1-click **Streamer Mode**), switches `Desktop (0.5 ms + High Perf)` / `Laptop (1.0 ms)` profiles, supports custom user-recorded global hotkeys, and cleanly restores every process, timer, and power plan on disable/exit.
-- **Built-In Latency Test, Session Summary & 9-Point Audit** — Includes a live 2-second before/after `Sleep(1)` scheduler benchmark (`P99`, `Avg`, `Jitter`), a 60s DPC sparkline & post-session summary, and a 9-point Windows gaming audit (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, `Power Plan`, `MMCSS`, `Core Parking / USB / PCIe ASPM`, `GameDVR`) with 1-click fixes.
-- **CPU Topology, Native App/Game Scanner & Watchdog** — Queries `GetSystemCpuSetInformation` and `GetLogicalProcessorInformationEx` directly from Windows to map CCD/L3 domains and CPPC2 preferred cores, plus auto-scans Steam/Epic/Riot installs and running user apps with native `.exe` icons and a 1-click `+ Add ▾` preset menu.
-- **GPU MSI Mode, Core Parking, MPO, GameDVR, MMCSS & NIC Tuning** — Scans PCIe devices via `SetupDi*` / `CfgMgr32`, inspects Resizable BAR (>256 MB), HAGS (`HwSchMode`), Game Mode, and Flip Model DXGI optimizations, moves GPU interrupts off `CPU 0`, unparks CPU cores (`CPMINCORES = 100%`), disables background `GameDVR` & optional `MPO`, optimizes Windows MMCSS & `NetworkThrottlingIndex`, toggles USB Selective Suspend & PCIe ASPM (`powercfg`), and tunes physical NIC registry flags (`*InterruptModeration`, `*EEE`, `PowerSavingMode`, `*FlowControl`, Green Ethernet) via `SafetyVault`.
-- **Standby RAM Guard & NTAPI Timer** — Monitors locale-independent English PDH memory page lists (`Standby`, `Modified`, `Free & Zero`) and only purges stale Standby pages when *both* dual thresholds (`Standby > X` AND `Free < Y`) trigger. Always releases the timer handle on shutdown (`RunEvent::Exit`).
-- **Bilingual EN / RU UI, Portable Profiles & SHA-256 Updater** — Instant `EN / RU` switcher (`--lang=en` / `--lang=ru`), clean minimize-to-tray (`WM_CLOSE`) with Green/Amber/Red status dot, Win32 Named Mutex single-instance guard, optional `--minimized` autostart, 1-click JSON profile export/import, and an in-app GitHub Release updater with SHA-256 verification.
+- **Zero-Config 1-Click Boost, Per-Game Overrides & Compact Mini-HUD** — Automatically detects ~40 popular games and fullscreen 3D titles, promotes them to `Pure Physical` / `3D V-Cache CCD` cores + `High Priority` + disables Windows 11 `EcoQoS` Power Throttling (`SetProcessInformation`), offloads background apps onto tail threads (with searchable icon-backed App Exclusions & 1-click **Streamer Mode**), supports per-game timer/power/offload overrides, switches `Desktop (0.5 ms + High Perf)` / `Laptop (1.0 ms)` profiles with automatic **Battery Auto-Saver** (`GetSystemPowerStatus`), includes an always-on-top **Compact Mini-HUD**, custom global hotkeys (`Ctrl+Shift+B`), and `Ctrl+K` Command Palette.
+- **16-Point Audit, Overlay Conflict Detector, Frame-Time A/B & Latency Test** — Includes a live 2-second before/after `Sleep(1)` scheduler benchmark (`P99`, `Avg`, `Jitter`), PresentMon / CapFrameX / FrameView / RTSS CSV **Frame-Time A/B Analyzer** (`Avg`, `1% Low`, `0.1% Low`, stutters, dual SVG curve), Session History A/B Compare with overlaid 60-point DPC curves & CSV export, **Config Drift Guardian** (`desired_tweaks.json`), and a **16-point Windows gaming audit** (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, `Power Plan`, `MMCSS`, `Core Parking / USB / PCIe ASPM`, `GameDVR`, `Display Hz`, `HVCI/VBS`, `HAGS`, `PCIe Link Gen/Width`, `RAM XMP/EXPO`, `Startup Apps`, `Overlay & RGB Conflicts`) with 1-click fixes.
+- **100% Zero-PowerShell Native Engine** — Pure Win32/NTAPI backend (`powrprof.dll`, `WinHTTP`, `CfgMgr32` NIC cycling, `ShellExecuteExW` Task Scheduler elevation, built-in `--apex-update-helper` self-updater, and `iphlpapi.dll` ICMP **Network Ping & Jitter Probe** with RFC 3550 jitter and A/B deltas). Zero `powershell.exe` calls anywhere in the Rust runtime (enforced in CI).
+- **CPU Topology, Native App/Game Scanner & Watchdog** — Queries `GetSystemCpuSetInformation` and `GetLogicalProcessorInformationEx` directly from Windows to map CCD/L3 domains (including AMD **3D V-Cache CCD**) and CPPC2 preferred cores, plus auto-scans Steam/Epic/Riot installs and running user apps with native `.exe` icons and a 1-click `+ Add ▾` preset menu.
+- **GPU MSI Mode, Shader Cleaner, MMCSS & NIC Tuning** — Scans PCIe devices via `CfgMgr32` (with live vs max PCIe link speed/width for GPU, NVMe & NIC), inspects Resizable BAR (>256 MB), HAGS (`HwSchMode`), Game Mode, and Flip Model DXGI optimizations, moves GPU interrupts off `CPU 0`, cleans stale `%LOCALAPPDATA%` GPU shader caches, unparks CPU cores (`CPMINCORES = 100%`), disables background `GameDVR` & optional `MPO`, optimizes Windows MMCSS & `NetworkThrottlingIndex`, toggles USB Selective Suspend & PCIe ASPM (`powrprof.dll`), and tunes physical NIC registry flags (`*InterruptModeration`, `*RSS`, buffers, `*EEE`, `PowerSavingMode`, `*FlowControl`, Green Ethernet) via `SafetyVault`.
+- **Standby RAM Guard, Presets & `APEX1:` Share Codes** — Monitors locale-independent English PDH memory page lists (`Standby`, `Modified`, `Free & Zero`) and only purges stale Standby pages when *both* dual thresholds (`Standby > X` AND `Free < Y`) trigger. Includes 4 built-in presets (`Competitive FPS`, `Streaming PC`, `Dual-CCD X3D`, `Silent Laptop`), `APEX1:` share codes, JSON profile export/import, bilingual EN / RU UI (`--lang=en` / `--lang=ru`), enriched tray menu, and SHA-256 verified updates.
 
 ## Safety & Rollback
 
@@ -130,9 +130,9 @@ npm run tauri build
 ```
 
 Outputs:
-- `src-tauri/target/release/ApexCore.exe` (`11.45 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.1_x64-setup.exe` (`2.93 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.2.1_x64_en-US.msi` (`4.57 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`13.65 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.0_x64-setup.exe` (`3.32 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.3.0_x64_en-US.msi` (`5.15 MiB`)
 
 ## License
 

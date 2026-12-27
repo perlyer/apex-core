@@ -29,6 +29,3 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
-
-# Local docs
-docs/

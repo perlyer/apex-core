@@ -94,11 +94,12 @@ pre {
   background: rgba(255, 255, 255, 0.24);
 }
 
-/* Tactile Micro-Interactions & Focus Polish */
+/* Tactile Micro-Interactions & Focus Polish
+ * Keep transform out of global button transitions so Framer Motion
+ * whileHover/whileTap springs never fight CSS transitions. */
 button:not(:disabled) {
   cursor: pointer;
   transition:
-    transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
     background-color 180ms ease,
     border-color 180ms ease,
     color 180ms ease,
@@ -106,7 +107,7 @@ button:not(:disabled) {
     opacity 150ms ease;
 }
 
-button:not(:disabled):active {
+.apex-press:not(:disabled):active {
   transform: scale(0.975);
 }
 

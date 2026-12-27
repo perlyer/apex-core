@@ -1,19 +1,65 @@
 use crate::modules::gpu_interrupts::RegistryActionOutcome;
-use crate::modules::safety_vault::SafetyVault;
+use crate::modules::safety_vault::{lock_or_recover, PowerSettingBackupEntry, SafetyVault};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::os::windows::process::CommandExt;
-use std::process::Command;
 use std::sync::Mutex;
+use windows::core::GUID;
+use windows::Win32::Foundation::{LocalFree, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HLOCAL};
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, PowerDuplicateScheme, PowerEnumerate, PowerGetActiveScheme,
+    PowerReadACValueIndex, PowerReadFriendlyName, PowerSetActiveScheme, PowerWriteACValueIndex,
+    PowerWriteFriendlyName, ACCESS_SCHEME, SYSTEM_POWER_STATUS,
+};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const GUID_ULTIMATE_PERFORMANCE: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
-const GUID_HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
-const SUB_USB: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
-const SETTING_USB_SUSPEND: &str = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
-const SUB_PCIE: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
-const SETTING_PCIE_ASPM: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
-const SUB_PROCESSOR: &str = "54533251-82be-4824-96c1-47b60b740d00";
-const SETTING_CPMINCORES: &str = "0cc5b647-c1df-4637-891a-dec35c318583";
+const GUID_ULTIMATE_PERFORMANCE_STR: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
+const GUID_HIGH_PERFORMANCE_STR: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+const GUID_ULTIMATE_PERFORMANCE: GUID = GUID::from_u128(0xe9a42b02_d5df_448d_aa00_03f14749eb61);
+const GUID_HIGH_PERFORMANCE: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
+
+const SUB_USB: GUID = GUID::from_u128(0x2a737441_1930_4402_8d77_b2bebba308a3);
+const SETTING_USB_SUSPEND: GUID = GUID::from_u128(0x48e6b7a6_50f5_4782_a5d4_53bb8f07e226);
+const SUB_PCIE: GUID = GUID::from_u128(0x501a4d13_42af_4429_9fd1_a8218c268e20);
+const SETTING_PCIE_ASPM: GUID = GUID::from_u128(0xee12f906_d277_404b_b6da_e5fa1a576df5);
+const SUB_PROCESSOR: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
+const SETTING_CPMINCORES: GUID = GUID::from_u128(0x0cc5b647_c1df_4637_891a_dec35c318583);
+
+const SUB_USB_STR: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
+const SETTING_USB_SUSPEND_STR: &str = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
+const SUB_PCIE_STR: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
+const SETTING_PCIE_ASPM_STR: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
+const SUB_PROCESSOR_STR: &str = "54533251-82be-4824-96c1-47b60b740d00";
+const SETTING_CPMINCORES_STR: &str = "0cc5b647-c1df-4637-891a-dec35c318583";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PowerSourceStatus {
+    pub has_battery: bool,
+    pub on_battery: bool,
+    pub battery_percent: Option<u8>,
+}
+
+pub fn query_power_source_status() -> PowerSourceStatus {
+    unsafe {
+        let mut s = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut s).is_err() {
+            return PowerSourceStatus::default();
+        }
+        // BatteryFlag 128 = no system battery, 255 = unknown
+        let has_battery = s.BatteryFlag != 128 && s.BatteryFlag != 255;
+        // ACLineStatus: 0 = Offline (battery), 1 = Online (AC), 255 = Unknown
+        let on_battery = has_battery && s.ACLineStatus == 0;
+        let battery_percent = if has_battery && s.BatteryLifePercent <= 100 {
+            Some(s.BatteryLifePercent)
+        } else {
+            None
+        };
+        PowerSourceStatus {
+            has_battery,
+            on_battery,
+            battery_percent,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BusPowerStatus {
@@ -48,36 +94,16 @@ impl PowerPlanState {
     }
 
     pub fn query_active_scheme(&self) -> Option<(String, String)> {
-        let out = Command::new("powercfg.exe")
-            .args(["/getactivescheme"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        parse_powercfg_line(&text)
+        let guid = get_active_scheme_guid()?;
+        let name = read_scheme_friendly_name(&guid).unwrap_or_else(|| format_guid(&guid));
+        Some((format_guid(&guid), name))
     }
 
     pub fn find_high_perf_scheme(&self, is_en: bool) -> Option<(String, String)> {
-        let out = Command::new("powercfg.exe")
-            .args(["/list"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let schemes: Vec<(String, String)> = text.lines().filter_map(parse_powercfg_line).collect();
-
-        if let Some(u) = schemes
-            .iter()
-            .find(|(g, _)| g.eq_ignore_ascii_case(GUID_ULTIMATE_PERFORMANCE))
-        {
+        let schemes = enumerate_power_schemes();
+        if schemes.contains(&GUID_ULTIMATE_PERFORMANCE) {
             return Some((
-                u.0.clone(),
+                GUID_ULTIMATE_PERFORMANCE_STR.to_string(),
                 if is_en {
                     "Ultimate Performance".to_string()
                 } else {
@@ -85,12 +111,9 @@ impl PowerPlanState {
                 },
             ));
         }
-        if let Some(h) = schemes
-            .iter()
-            .find(|(g, _)| g.eq_ignore_ascii_case(GUID_HIGH_PERFORMANCE))
-        {
+        if schemes.contains(&GUID_HIGH_PERFORMANCE) {
             return Some((
-                h.0.clone(),
+                GUID_HIGH_PERFORMANCE_STR.to_string(),
                 if is_en {
                     "High Performance".to_string()
                 } else {
@@ -98,12 +121,73 @@ impl PowerPlanState {
                 },
             ));
         }
+        // Check if we previously created a tuned ApexCore scheme on Modern Standby (S0ix) systems
+        for g in &schemes {
+            if let Some(name) = read_scheme_friendly_name(g) {
+                if name.to_ascii_lowercase().contains("apexcore") {
+                    return Some((format_guid(g), name));
+                }
+            }
+        }
         None
     }
 
-    pub fn engage_boost(&self, safety: &SafetyVault, is_en: bool) -> PowerPlanStatus {
+    fn find_or_duplicate_boost_scheme(&self, source: &GUID, is_en: bool) -> Option<(GUID, String)> {
+        if let Some((guid_str, label)) = self.find_high_perf_scheme(is_en) {
+            if let Some(parsed) = parse_guid(&guid_str) {
+                return Some((parsed, label));
+            }
+        }
+        // Modern Standby (S0ix) fallback: duplicate active scheme and tune AC indices.
+        unsafe {
+            let mut dest_ptr: *mut GUID = std::ptr::null_mut();
+            if PowerDuplicateScheme(None, source, &mut dest_ptr) == ERROR_SUCCESS
+                && !dest_ptr.is_null()
+            {
+                let dest = *dest_ptr;
+                let _ = LocalFree(HLOCAL(dest_ptr.cast()));
+                let _ = PowerWriteACValueIndex(
+                    None,
+                    &dest,
+                    Some(&SUB_PROCESSOR),
+                    Some(&SETTING_CPMINCORES),
+                    100,
+                );
+                let _ = PowerWriteACValueIndex(
+                    None,
+                    &dest,
+                    Some(&SUB_PCIE),
+                    Some(&SETTING_PCIE_ASPM),
+                    0,
+                );
+                let _ = PowerWriteACValueIndex(
+                    None,
+                    &dest,
+                    Some(&SUB_USB),
+                    Some(&SETTING_USB_SUSPEND),
+                    0,
+                );
+                let label = "ApexCore Performance";
+                let _ = PowerWriteFriendlyName(None, &dest, None, None, &encode_utf16le_nul(label));
+                let display_label = if is_en {
+                    "ApexCore Performance (Tuned S0ix)".to_string()
+                } else {
+                    "ApexCore Производительность (S0ix)".to_string()
+                };
+                return Some((dest, display_label));
+            }
+        }
+        None
+    }
+
+    fn engage_boost_inner(
+        &self,
+        safety: &SafetyVault,
+        is_en: bool,
+        permanent: bool,
+    ) -> PowerPlanStatus {
         let dry_run = safety.is_dry_run();
-        let Some((current_guid, current_name)) = self.query_active_scheme() else {
+        let Some(current_guid) = get_active_scheme_guid() else {
             return PowerPlanStatus {
                 current_guid: String::new(),
                 current_name: if is_en {
@@ -114,22 +198,27 @@ impl PowerPlanState {
                 boost_applied: false,
                 previous_guid: None,
                 detail: if is_en {
-                    "Failed to query powercfg".to_string()
+                    "Failed to query PowerGetActiveScheme".to_string()
                 } else {
-                    "Не удалось опросить powercfg".to_string()
+                    "Не удалось опросить PowerGetActiveScheme".to_string()
                 },
             };
         };
 
-        if current_guid.eq_ignore_ascii_case(GUID_ULTIMATE_PERFORMANCE)
-            || current_guid.eq_ignore_ascii_case(GUID_HIGH_PERFORMANCE)
+        let current_guid_str = format_guid(&current_guid);
+        let current_name =
+            read_scheme_friendly_name(&current_guid).unwrap_or_else(|| current_guid_str.clone());
+
+        if current_guid == GUID_ULTIMATE_PERFORMANCE
+            || current_guid == GUID_HIGH_PERFORMANCE
+            || current_name.to_ascii_lowercase().contains("apexcore")
         {
-            *self.boost_applied.lock().expect("power boost mutex") = true;
+            *lock_or_recover(&self.boost_applied) = true;
             return PowerPlanStatus {
-                current_guid,
+                current_guid: current_guid_str,
                 current_name: current_name.clone(),
                 boost_applied: true,
-                previous_guid: self.previous_guid.lock().expect("prev_guid mutex").clone(),
+                previous_guid: lock_or_recover(&self.previous_guid).clone(),
                 detail: if is_en {
                     format!("Active plan: {}", current_name)
                 } else {
@@ -138,9 +227,16 @@ impl PowerPlanState {
             };
         }
 
-        let Some((target_guid, target_label)) = self.find_high_perf_scheme(is_en) else {
+        let target_opt = if dry_run {
+            self.find_high_perf_scheme(is_en)
+                .and_then(|(g, lbl)| parse_guid(&g).map(|parsed| (parsed, lbl)))
+        } else {
+            self.find_or_duplicate_boost_scheme(&current_guid, is_en)
+        };
+
+        let Some((target_guid, target_label)) = target_opt else {
             return PowerPlanStatus {
-                current_guid,
+                current_guid: current_guid_str,
                 current_name: current_name.clone(),
                 boost_applied: false,
                 previous_guid: None,
@@ -151,21 +247,22 @@ impl PowerPlanState {
                 },
             };
         };
+        let target_guid_str = format_guid(&target_guid);
 
         if dry_run {
             safety.record_log(
                 "power",
                 "Switch Power Plan (Dry-Run)",
-                &format!("powercfg /setactive {}", target_guid),
+                &format!("PowerSetActiveScheme({})", target_guid_str),
                 true,
                 true,
                 format!("[SIMULATED] {} -> {}", current_name, target_label),
             );
             return PowerPlanStatus {
-                current_guid: target_guid,
+                current_guid: target_guid_str,
                 current_name: target_label.clone(),
                 boost_applied: false,
-                previous_guid: Some(current_guid),
+                previous_guid: Some(current_guid_str),
                 detail: if is_en {
                     format!("Simulated: {}", target_label)
                 } else {
@@ -174,43 +271,42 @@ impl PowerPlanState {
             };
         }
 
-        {
-            let mut prev = self.previous_guid.lock().expect("prev_guid mutex");
+        if !permanent {
+            let mut prev = lock_or_recover(&self.previous_guid);
             if prev.is_none() {
-                *prev = Some(current_guid.clone());
+                *prev = Some(current_guid_str.clone());
             }
         }
 
-        let status = Command::new("powercfg.exe")
-            .args(["/setactive", &target_guid])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-
-        match status {
-            Ok(s) if s.success() => {
-                *self.boost_applied.lock().expect("power boost mutex") = true;
-                safety.record_log(
-                    "power",
-                    "Engaged High Performance Power Plan",
-                    &format!("powercfg /setactive {}", target_guid),
-                    false,
-                    true,
-                    format!("{} -> {}", current_name, target_label),
-                );
-                PowerPlanStatus {
-                    current_guid: target_guid,
-                    current_name: target_label.clone(),
-                    boost_applied: true,
-                    previous_guid: Some(current_guid),
-                    detail: if is_en {
-                        format!("Active: {}", target_label)
-                    } else {
-                        format!("Активна: {}", target_label)
-                    },
-                }
+        let err = unsafe { PowerSetActiveScheme(None, Some(&target_guid)) };
+        if err == ERROR_SUCCESS {
+            *lock_or_recover(&self.boost_applied) = true;
+            safety.record_log(
+                "power",
+                if permanent {
+                    "Set High Performance Power Plan (Audit Fix)"
+                } else {
+                    "Engaged High Performance Power Plan"
+                },
+                &format!("PowerSetActiveScheme({})", target_guid_str),
+                false,
+                true,
+                format!("{} -> {}", current_name, target_label),
+            );
+            PowerPlanStatus {
+                current_guid: target_guid_str,
+                current_name: target_label.clone(),
+                boost_applied: true,
+                previous_guid: Some(current_guid_str),
+                detail: if is_en {
+                    format!("Active: {}", target_label)
+                } else {
+                    format!("Активна: {}", target_label)
+                },
             }
-            _ => PowerPlanStatus {
-                current_guid,
+        } else {
+            PowerPlanStatus {
+                current_guid: current_guid_str,
                 current_name: current_name.clone(),
                 boost_applied: false,
                 previous_guid: None,
@@ -219,32 +315,39 @@ impl PowerPlanState {
                 } else {
                     format!("Оставлена схема ОС ({})", current_name)
                 },
-            },
+            }
         }
     }
 
-    pub fn restore_previous(&self, safety: &SafetyVault, is_en: bool) -> PowerPlanStatus {
-        let prev = self.previous_guid.lock().expect("prev_guid mutex").take();
-        *self.boost_applied.lock().expect("power boost mutex") = false;
+    pub fn engage_boost(&self, safety: &SafetyVault, is_en: bool) -> PowerPlanStatus {
+        self.engage_boost_inner(safety, is_en, false)
+    }
 
-        if let Some(prev_guid) = prev {
+    pub fn engage_boost_permanent(&self, safety: &SafetyVault, is_en: bool) -> PowerPlanStatus {
+        self.engage_boost_inner(safety, is_en, true)
+    }
+
+    pub fn restore_previous(&self, safety: &SafetyVault, is_en: bool) -> PowerPlanStatus {
+        let prev = lock_or_recover(&self.previous_guid).take();
+        *lock_or_recover(&self.boost_applied) = false;
+
+        if let Some(prev_guid_str) = prev {
             if !safety.is_dry_run() {
-                let _ = Command::new("powercfg.exe")
-                    .args(["/setactive", &prev_guid])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status();
-                safety.record_log(
-                    "power",
-                    "Restored Original Power Plan",
-                    &format!("powercfg /setactive {}", prev_guid),
-                    false,
-                    true,
-                    "Restored original OS power plan".to_string(),
-                );
+                if let Some(prev_guid) = parse_guid(&prev_guid_str) {
+                    let _ = unsafe { PowerSetActiveScheme(None, Some(&prev_guid)) };
+                    safety.record_log(
+                        "power",
+                        "Restored Original Power Plan",
+                        &format!("PowerSetActiveScheme({})", prev_guid_str),
+                        false,
+                        true,
+                        "Restored original OS power plan".to_string(),
+                    );
+                }
             }
         }
 
-        let (cur_guid, cur_name) = self.query_active_scheme().unwrap_or_else(|| {
+        let (_, cur_name) = self.query_active_scheme().unwrap_or_else(|| {
             (
                 String::new(),
                 if is_en {
@@ -254,6 +357,10 @@ impl PowerPlanState {
                 },
             )
         });
+        let cur_guid = self
+            .query_active_scheme()
+            .map(|(g, _)| g)
+            .unwrap_or_default();
         PowerPlanStatus {
             current_guid: cur_guid,
             current_name: cur_name.clone(),
@@ -268,13 +375,12 @@ impl PowerPlanState {
     }
 
     pub fn restore_on_exit(&self) {
-        let prev = self.previous_guid.lock().expect("prev_guid mutex").take();
-        *self.boost_applied.lock().expect("power boost mutex") = false;
-        if let Some(prev_guid) = prev {
-            let _ = Command::new("powercfg.exe")
-                .args(["/setactive", &prev_guid])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+        let prev = lock_or_recover(&self.previous_guid).take();
+        *lock_or_recover(&self.boost_applied) = false;
+        if let Some(prev_guid_str) = prev {
+            if let Some(prev_guid) = parse_guid(&prev_guid_str) {
+                let _ = unsafe { PowerSetActiveScheme(None, Some(&prev_guid)) };
+            }
         }
     }
 }
@@ -285,94 +391,207 @@ impl Default for PowerPlanState {
     }
 }
 
-fn is_guid_str(s: &str) -> bool {
-    if s.len() != 36 {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if b != b'-' {
-                return false;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
+pub fn format_guid(g: &GUID) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7]
+    )
 }
 
-pub fn parse_powercfg_line(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
+pub fn parse_guid(s: &str) -> Option<GUID> {
+    let clean = s.trim().trim_matches(|c| c == '{' || c == '}');
+    let parts: Vec<&str> = clean.split('-').collect();
+    if parts.len() != 5
+        || parts[0].len() != 8
+        || parts[1].len() != 4
+        || parts[2].len() != 4
+        || parts[3].len() != 4
+        || parts[4].len() != 12
+    {
         return None;
     }
+    let data1 = u32::from_str_radix(parts[0], 16).ok()?;
+    let data2 = u16::from_str_radix(parts[1], 16).ok()?;
+    let data3 = u16::from_str_radix(parts[2], 16).ok()?;
+    let mut data4 = [0u8; 8];
+    data4[0] = u8::from_str_radix(&parts[3][0..2], 16).ok()?;
+    data4[1] = u8::from_str_radix(&parts[3][2..4], 16).ok()?;
+    for i in 0..6 {
+        data4[2 + i] = u8::from_str_radix(&parts[4][i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(GUID {
+        data1,
+        data2,
+        data3,
+        data4,
+    })
+}
 
-    let mut found_guid = None;
-    for token in trimmed.split_whitespace() {
-        let clean = token.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != '-');
-        if is_guid_str(clean) {
-            found_guid = Some(clean.to_lowercase());
+fn get_active_scheme_guid() -> Option<GUID> {
+    unsafe {
+        let mut ptr: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut ptr) == ERROR_SUCCESS && !ptr.is_null() {
+            let guid = *ptr;
+            let _ = LocalFree(HLOCAL(ptr.cast()));
+            Some(guid)
+        } else {
+            None
+        }
+    }
+}
+
+fn enumerate_power_schemes() -> Vec<GUID> {
+    let mut out = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut guid = GUID::zeroed();
+        let mut size = std::mem::size_of::<GUID>() as u32;
+        let err = unsafe {
+            PowerEnumerate(
+                None,
+                None,
+                None,
+                ACCESS_SCHEME,
+                index,
+                Some((&mut guid as *mut GUID).cast()),
+                &mut size,
+            )
+        };
+        if err == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if err == ERROR_SUCCESS {
+            out.push(guid);
+        }
+        index += 1;
+        if index > 64 {
             break;
         }
     }
-    let guid = found_guid?;
+    out
+}
 
-    let name = if let (Some(open), Some(close)) = (trimmed.find('('), trimmed.rfind(')')) {
-        if close > open + 1 {
-            trimmed[open + 1..close].trim().to_string()
+fn encode_utf16le_nul(s: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity((s.len() + 1) * 2);
+    for unit in s.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
+fn read_scheme_friendly_name(scheme: &GUID) -> Option<String> {
+    unsafe {
+        let mut size = 0u32;
+        let _ = PowerReadFriendlyName(None, Some(scheme), None, None, None, &mut size);
+        if size < 2 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if PowerReadFriendlyName(
+            None,
+            Some(scheme),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            &mut size,
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let units: Vec<u16> = buf[..(size as usize).min(buf.len())]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&u| u != 0)
+            .collect();
+        let name = String::from_utf16_lossy(&units).trim().to_string();
+        if name.is_empty() {
+            None
         } else {
-            guid.clone()
+            Some(name)
         }
-    } else {
-        guid.clone()
-    };
-
-    Some((guid, name))
-}
-
-pub fn parse_powercfg_ac_index(output: &str) -> Option<u32> {
-    let mut vals = Vec::new();
-    for line in output.lines() {
-        for token in line.split_whitespace() {
-            let clean = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            if let Some(hex) = clean
-                .strip_prefix("0x")
-                .or_else(|| clean.strip_prefix("0X"))
-            {
-                if !hex.is_empty() && hex.len() <= 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    if let Ok(val) = u32::from_str_radix(hex, 16) {
-                        vals.push(val);
-                    }
-                }
-            }
-        }
-    }
-    // In `powercfg /qh`, the final two hex tokens on both enum and range settings are AC and DC indices.
-    if vals.len() >= 2 {
-        Some(vals[vals.len() - 2])
-    } else {
-        vals.first().copied()
     }
 }
 
-fn query_power_setting_ac(sub_guid: &str, setting_guid: &str) -> Option<u32> {
-    let out = Command::new("powercfg.exe")
-        .args(["/qh", "SCHEME_CURRENT", sub_guid, setting_guid])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+fn read_power_ac_index(scheme: &GUID, subgroup: &GUID, setting: &GUID) -> Option<u32> {
+    unsafe {
+        let mut value = 0u32;
+        if PowerReadACValueIndex(
+            None,
+            Some(scheme),
+            Some(subgroup),
+            Some(setting),
+            &mut value,
+        ) == ERROR_SUCCESS
+        {
+            Some(value)
+        } else {
+            None
+        }
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_powercfg_ac_index(&text)
+}
+
+pub fn read_active_power_ac_index(subgroup_guid: &str, setting_guid: &str) -> Option<u32> {
+    let scheme = get_active_scheme_guid()?;
+    let sub = parse_guid(subgroup_guid)?;
+    let setting = parse_guid(setting_guid)?;
+    read_power_ac_index(&scheme, &sub, &setting)
+}
+
+pub fn write_active_power_ac_index(
+    subgroup_guid: &str,
+    setting_guid: &str,
+    index: u32,
+    safety: &SafetyVault,
+    label: &str,
+) -> Result<(), String> {
+    let sub = parse_guid(subgroup_guid)
+        .ok_or_else(|| format!("Invalid power subgroup GUID: {subgroup_guid}"))?;
+    let setting = parse_guid(setting_guid)
+        .ok_or_else(|| format!("Invalid power setting GUID: {setting_guid}"))?;
+    let _ = apply_power_ac_value(
+        label,
+        &sub,
+        subgroup_guid,
+        &setting,
+        setting_guid,
+        index,
+        safety,
+        format!("Re-applied power setting {label} -> {index}"),
+        format!("[SIMULATED] Would re-apply power setting {label} -> {index}"),
+    )?;
+    Ok(())
 }
 
 pub fn query_bus_power_status() -> BusPowerStatus {
-    let usb_selective_suspend_ac = query_power_setting_ac(SUB_USB, SETTING_USB_SUSPEND);
-    let pcie_aspm_ac = query_power_setting_ac(SUB_PCIE, SETTING_PCIE_ASPM);
-    let core_parking_min_cores_ac = query_power_setting_ac(SUB_PROCESSOR, SETTING_CPMINCORES);
+    let Some(scheme) = get_active_scheme_guid() else {
+        return BusPowerStatus {
+            usb_selective_suspend_ac: None,
+            pcie_aspm_ac: None,
+            core_parking_min_cores_ac: None,
+            usb_optimal: false,
+            pcie_optimal: false,
+            core_parking_optimal: false,
+        };
+    };
+
+    let usb_selective_suspend_ac = read_power_ac_index(&scheme, &SUB_USB, &SETTING_USB_SUSPEND);
+    let pcie_aspm_ac = read_power_ac_index(&scheme, &SUB_PCIE, &SETTING_PCIE_ASPM);
+    let core_parking_min_cores_ac =
+        read_power_ac_index(&scheme, &SUB_PROCESSOR, &SETTING_CPMINCORES);
+
     BusPowerStatus {
         usb_selective_suspend_ac,
         pcie_aspm_ac,
@@ -383,20 +602,22 @@ pub fn query_bus_power_status() -> BusPowerStatus {
     }
 }
 
-fn apply_powercfg_ac_value(
+#[allow(clippy::too_many_arguments)]
+fn apply_power_ac_value(
     module_label: &str,
-    sub_guid: &str,
-    setting_guid: &str,
+    sub_guid: &GUID,
+    sub_str: &str,
+    setting_guid: &GUID,
+    setting_str: &str,
     index: u32,
     safety: &SafetyVault,
     success_msg: String,
     sim_msg: String,
 ) -> Result<RegistryActionOutcome, String> {
     let dry_run = safety.is_dry_run();
-    let idx_str = index.to_string();
     let api_label = format!(
-        "powercfg /setacvalueindex SCHEME_CURRENT {} {} {}",
-        sub_guid, setting_guid, idx_str
+        "PowerWriteACValueIndex(SCHEME_CURRENT, {}, {}, {})",
+        sub_str, setting_str, index
     );
 
     if dry_run {
@@ -415,31 +636,35 @@ fn apply_powercfg_ac_value(
         });
     }
 
-    let status = Command::new("powercfg.exe")
-        .args([
-            "/setacvalueindex",
-            "SCHEME_CURRENT",
-            sub_guid,
-            setting_guid,
-            &idx_str,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|e| format!("Failed to invoke powercfg.exe: {e}"))?;
+    let scheme = get_active_scheme_guid()
+        .ok_or_else(|| "Failed to query active Windows power scheme.".to_string())?;
+    let scheme_str = format_guid(&scheme);
 
-    if !status.success() {
+    if let Some(orig) = read_power_ac_index(&scheme, sub_guid, setting_guid) {
+        let entry = PowerSettingBackupEntry {
+            id: format!("{}\\{}\\{}", scheme_str, sub_str, setting_str),
+            scheme_guid: scheme_str,
+            subgroup_guid: sub_str.to_string(),
+            setting_guid: setting_str.to_string(),
+            original_ac_index: orig,
+            captured_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            description: module_label.to_string(),
+        };
+        let _ = safety.record_power_baseline(entry);
+    }
+
+    let write_err =
+        unsafe { PowerWriteACValueIndex(None, &scheme, Some(sub_guid), Some(setting_guid), index) };
+    if write_err != ERROR_SUCCESS {
         let err = format!(
-            "powercfg /setacvalueindex failed (code {:?}). Administrator rights may be required.",
-            status.code()
+            "PowerWriteACValueIndex failed (WIN32_ERROR {}). Administrator rights may be required.",
+            write_err.0
         );
         safety.record_log("power", module_label, &api_label, false, false, err.clone());
         return Err(err);
     }
 
-    let _ = Command::new("powercfg.exe")
-        .args(["/setactive", "SCHEME_CURRENT"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
+    let _ = unsafe { PowerSetActiveScheme(None, Some(&scheme)) };
 
     safety.record_log(
         "power",
@@ -454,6 +679,72 @@ fn apply_powercfg_ac_value(
         reboot_required: false,
         message: success_msg,
     })
+}
+
+pub fn restore_power_baseline(safety: &SafetyVault) -> (usize, usize, Vec<String>) {
+    let entries = safety.get_power_baseline();
+    if entries.is_empty() {
+        return (0, 0, Vec::new());
+    }
+    let dry_run = safety.is_dry_run();
+    let mut restored = 0usize;
+    let mut failed = 0usize;
+    let mut messages = Vec::new();
+    let active = get_active_scheme_guid();
+
+    for entry in &entries {
+        if dry_run {
+            restored += 1;
+            messages.push(format!(
+                "[SIMULATED] Restore power setting {} -> {}",
+                entry.description, entry.original_ac_index
+            ));
+            continue;
+        }
+        let (Some(scheme), Some(sub), Some(setting)) = (
+            parse_guid(&entry.scheme_guid),
+            parse_guid(&entry.subgroup_guid),
+            parse_guid(&entry.setting_guid),
+        ) else {
+            failed += 1;
+            messages.push(format!("FAILED invalid GUID in {}", entry.id));
+            continue;
+        };
+
+        let err = unsafe {
+            PowerWriteACValueIndex(
+                None,
+                &scheme,
+                Some(&sub),
+                Some(&setting),
+                entry.original_ac_index,
+            )
+        };
+        if err == ERROR_SUCCESS {
+            restored += 1;
+            messages.push(format!(
+                "Restored power setting {} -> {}",
+                entry.description, entry.original_ac_index
+            ));
+        } else {
+            failed += 1;
+            messages.push(format!(
+                "FAILED restoring {} (WIN32_ERROR {})",
+                entry.description, err.0
+            ));
+        }
+    }
+
+    if !dry_run {
+        if let Some(scheme) = active {
+            let _ = unsafe { PowerSetActiveScheme(None, Some(&scheme)) };
+        }
+        if failed == 0 {
+            let _ = safety.clear_power_baseline();
+        }
+    }
+
+    (restored, failed, messages)
 }
 
 pub fn set_usb_selective_suspend(
@@ -471,14 +762,16 @@ pub fn set_usb_selective_suspend(
     } else {
         "USB Selective Suspend re-enabled on active AC power scheme."
     };
-    apply_powercfg_ac_value(
+    apply_power_ac_value(
         if disable {
             "Disable USB Selective Suspend"
         } else {
             "Enable USB Selective Suspend"
         },
-        SUB_USB,
-        SETTING_USB_SUSPEND,
+        &SUB_USB,
+        SUB_USB_STR,
+        &SETTING_USB_SUSPEND,
+        SETTING_USB_SUSPEND_STR,
         index,
         safety,
         ok.to_string(),
@@ -501,14 +794,16 @@ pub fn set_pcie_aspm(
     } else {
         "PCIe ASPM set to Moderate Power Savings."
     };
-    apply_powercfg_ac_value(
+    apply_power_ac_value(
         if disable_aspm {
             "Disable PCIe ASPM"
         } else {
             "Enable PCIe ASPM (Moderate)"
         },
-        SUB_PCIE,
-        SETTING_PCIE_ASPM,
+        &SUB_PCIE,
+        SUB_PCIE_STR,
+        &SETTING_PCIE_ASPM,
+        SETTING_PCIE_ASPM_STR,
         index,
         safety,
         ok.to_string(),
@@ -531,14 +826,16 @@ pub fn set_core_parking_disabled(
     } else {
         "Restored Windows default CPU Core Parking (CPMINCORES = 10%) on active AC power scheme."
     };
-    apply_powercfg_ac_value(
+    apply_power_ac_value(
         if disable_parking {
             "Disable CPU Core Parking (100%)"
         } else {
             "Restore CPU Core Parking (10%)"
         },
-        SUB_PROCESSOR,
-        SETTING_CPMINCORES,
+        &SUB_PROCESSOR,
+        SUB_PROCESSOR_STR,
+        &SETTING_CPMINCORES,
+        SETTING_CPMINCORES_STR,
         index,
         safety,
         ok.to_string(),
@@ -551,56 +848,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_powercfg_guid_locale_independently() {
-        let ru_line =
-            "GUID схемы питания: 381b4222-f694-41f0-9685-ff5bb260df2e  (Сбалансированная)";
-        assert_eq!(
-            parse_powercfg_line(ru_line),
-            Some((
-                "381b4222-f694-41f0-9685-ff5bb260df2e".to_string(),
-                "Сбалансированная".to_string()
-            ))
-        );
-
-        let en_line =
-            "Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c  (High performance) *";
-        assert_eq!(
-            parse_powercfg_line(en_line),
-            Some((
-                "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".to_string(),
-                "High performance".to_string()
-            ))
-        );
-
-        assert_eq!(
-            parse_powercfg_line("Существующие схемы питания (* активна)"),
-            None
-        );
+    fn guid_roundtrip_works() {
+        let formatted = format_guid(&GUID_HIGH_PERFORMANCE);
+        assert_eq!(formatted, GUID_HIGH_PERFORMANCE_STR);
+        let parsed = parse_guid(&formatted).expect("should parse valid guid");
+        assert_eq!(parsed, GUID_HIGH_PERFORMANCE);
+        assert!(parse_guid("not-a-guid").is_none());
     }
 
     #[test]
-    fn parses_powercfg_ac_index_locale_independently() {
-        let ru_out = "\
-GUID схемы питания: efca0581-b76c-4218-87e5-fab31627998c (Максимальная производительность)\n\
-    Текущий индекс настройки питания от сети: 0x00000001\n\
-    Текущий индекс настройки питания от батарей: 0x00000000\n";
-        assert_eq!(parse_powercfg_ac_index(ru_out), Some(1));
+    fn encode_utf16le_nul_works() {
+        let bytes = encode_utf16le_nul("Apex");
+        assert_eq!(bytes, vec![b'A', 0, b'p', 0, b'e', 0, b'x', 0, 0, 0]);
+    }
 
-        let en_out = "\
-Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c (High performance)\n\
-    Current AC Power Setting Index: 0x00000000\n\
-    Current DC Power Setting Index: 0x00000002\n";
-        assert_eq!(parse_powercfg_ac_index(en_out), Some(0));
-
-        let cpm_ru_out = "\
-GUID схемы питания: efca0581-b76c-4218-87e5-fab31627998c (Максимальная производительность)\n\
-  GUID подгруппы: 54533251-82be-4824-96c1-47b60b740d00\n\
-    GUID настройки питания: 0cc5b647-c1df-4637-891a-dec35c318583\n\
-      Минимальная возможная настройка: 0x00000000\n\
-      Максимальная возможная настройка: 0x00000064\n\
-      Инкремент возможных настроек: 0x00000001\n\
-    Текущий индекс настройки питания от сети: 0x00000064\n\
-    Текущий индекс настройки питания от батарей: 0x0000000a\n";
-        assert_eq!(parse_powercfg_ac_index(cpm_ru_out), Some(100));
+    #[test]
+    fn live_power_source_and_bus_power_query() {
+        let ps = query_power_source_status();
+        let bp = query_bus_power_status();
+        let active = PowerPlanState::new().query_active_scheme();
+        println!(
+            "PowerSource: has_battery={} on_battery={} pct={:?}",
+            ps.has_battery, ps.on_battery, ps.battery_percent
+        );
+        println!(
+            "BusPower: usb_ac={:?}(opt={}) pcie_ac={:?}(opt={}) parking_ac={:?}(opt={})",
+            bp.usb_selective_suspend_ac,
+            bp.usb_optimal,
+            bp.pcie_aspm_ac,
+            bp.pcie_optimal,
+            bp.core_parking_min_cores_ac,
+            bp.core_parking_optimal
+        );
+        println!("ActivePowerScheme: {:?}", active);
+        assert!(active.is_some(), "Expected an active Windows power scheme");
     }
 }

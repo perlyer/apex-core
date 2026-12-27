@@ -5,13 +5,13 @@
 # ApexCore
 
 **Безопасный user-mode игровой оптимизатор и FPS-бустер для Windows 10/11 (Zero Ring-0)**  
-Снижает input lag и микрофризы, поднимает 1% Low FPS — до **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой в компактном установщике весом всего **2.93 МБ**.
+Снижает input lag и микрофризы, поднимает 1% Low FPS — до **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой в компактном установщике весом всего **3.32 МБ**.
 
-[![Rust](https://img.shields.io/badge/Rust-1.99-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-stable-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#возможности-и-архитектура)
 [![Safety](https://img.shields.io/badge/Драйверы%20ядра-Zero%20Ring--0-10B981?style=flat-square)](#безопасность-и-откат)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-2.93%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-3.32%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [Скачать](https://github.com/perlyer/apex-core/releases/latest) · [Установка](#скачать-и-установить) · [Замеры](#реальные-замеры-на-железе-до--после) · [FAQ](#частые-вопросы) · [Сайт](https://perlyer.github.io/apex-core/) · [English](README.md) · [Changelog](CHANGELOG.md)
@@ -34,9 +34,9 @@
 
 | Пакет | Размер | Примечание |
 | :--- | :--- | :--- |
-| **[`ApexCore_0.2.1_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `2.93 MiB` | **Рекомендуется** — компактный NSIS-установщик |
-| **[`ApexCore_0.2.1_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `4.57 MiB` | Стандартный пакет Windows Installer |
-| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `11.45 MiB` | Портативная версия без установки |
+| **[`ApexCore_0.3.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.32 MiB` | **Рекомендуется** — компактный NSIS-установщик |
+| **[`ApexCore_0.3.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.15 MiB` | Стандартный пакет Windows Installer |
+| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.65 MiB` | Портативная версия без установки |
 
 > **Предупреждение Windows SmartScreen:** Open-source сборки не подписаны коммерческим EV-сертификатом. При первом запуске нажмите **Подробнее → Выполнить в любом случае**. Для проверки целостности в каждом релизе лежат `SHA256SUMS.txt` и отдельные `.sha256` файлы.
 
@@ -65,7 +65,7 @@
 | **0.1% Low FPS / редкие фризы (при нагрузке)** | `29.4 FPS` | `117.5 FPS` | **в 4.00× выше** |
 | **Максимальный спайк кадра (при нагрузке)** | `33.97 мс` | `8.51 мс` | **в 3.99× меньше** |
 | **Изоляция ядер (SMT-сосед vs чистое физическое ядро)** | `741.9 FPS` | `1110.5 FPS` | **+49.7% быстрее** |
-| **Потребление и вес (Rust-хост / Установщик)** | — | `33.55 МБ` / `2.89 MiB` | **Минимум нагрузки на ПК** |
+| **Потребление и вес (Rust-хост / Установщик)** | — | `33.55 МБ` / `3.32 MiB` | **Минимум нагрузки на ПК** |
 
 ### Воспроизвести замер у себя на ПК
 
@@ -79,12 +79,12 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 ## Возможности и архитектура
 
-- **Boost в 1 клик, Авто-детект игр, Режим стримера и Свой хоткей** — автоматически распознаёт ~40 популярных игр и полноэкранные 3D-приложения (`Pure Physical` + `High Priority` + отключение `EcoQoS` Power Throttling), уводит браузеры и фоновые программы на хвостовые потоки с удобным поиском исключений по иконкам и **Режимом стримера** (автозащита OBS, Streamlabs, NVIDIA Broadcast, Discord, Voicemeeter), позволяет записать собственный глобальный хоткей, переключает профили `ПК (0.5 мс + High Perf)` / `Ноутбук (1.0 мс)` и полностью откатывает процессы, таймер и питание при выключении или выходе.
-- **Встроенный тест задержки, Итоги сессии и 9-пунктный Аудит ПК** — 2-секундный реальный A/B замер `Sleep(1)` (`P99`, `Avg`, `Jitter`), график DPC за 60 сек, сводка по итогам сессии и проверка 9 параметров Windows (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, схема питания, `MMCSS`, `Парковка ядер / USB / PCIe ASPM`, `GameDVR`) с исправлением в 1 клик.
-- **Топология CPU, автосканер игр/программ и Watchdog** — считывает `GetSystemCpuSetInformation` и `GetLogicalProcessorInformationEx` (P/E-ядра, SMT-пары, L3/CCD-домены, ранги CPPC2), автоматически находит установленные игры (Steam/Epic/Riot) и запущенные приложения с родными иконками из `.exe`, позволяя назначить любой режим (`Pure Physical`, `Golden Cores`, `Разгрузка фона`, своя маска) через выпадающее меню `+ Добавить ▾`.
-- **GPU MSI Mode, Парковка ядер, MPO, GameDVR, MMCSS и тюнинг NIC** — сканирует PCIe-устройства через `SetupDi*` / `CfgMgr32`, проверяет ReBAR, HAGS, Game Mode и Flip Model, переносит прерывания GPU с `CPU 0`, отключает парковку ядер (`CPMINCORES = 100%`), фоновую запись `GameDVR` и опционально `MPO`, оптимизирует MMCSS / `NetworkThrottlingIndex`, переключает USB Suspend и PCIe ASPM (`powercfg`) и настраивает параметры физического сетевого адаптера (`*InterruptModeration`, `*EEE`, `PowerSavingMode`, `*FlowControl`, Green Ethernet).
-- **Standby RAM Guard и Таймер NTAPI** — читает англоязычные счётчики PDH независимо от языка Windows и очищает Standby-кэш только при выполнении **обоих** порогов (`Standby > X` И `Free < Y`). При закрытии программы (`RunEvent::Exit`) всегда освобождает дескриптор таймера.
-- **Двуязычность EN / RU, Профили JSON и SHA-256 Обновление** — мгновенный переключатель языка `EN / RU` (`--lang=en` / `--lang=ru`), сворачивание в трей (`×`) с цветным индикатором, защита от повторного запуска, автозапуск (`--minimized`), экспорт/импорт настроек и правил в JSON и обновление из GitHub Releases в 1 клик с проверкой SHA-256.
+- **Boost в 1 клик, Per-Game overrides и Compact Mini-HUD** — автоматически распознаёт ~40 популярных игр и полноэкранные 3D-приложения (`Pure Physical` / `3D V-Cache CCD` + `High Priority` + отключение `EcoQoS` Power Throttling), уводит фоновые программы на хвостовые потоки с **Режимом стримера** (автозащита OBS, Streamlabs, NVIDIA Broadcast, Discord, Voicemeeter), поддерживает отдельные overrides на каждую игру (таймер / питание / разгрузка фона), профили `ПК (0.5 мс + High Perf)` / `Ноутбук (1.0 мс)` с **Battery Auto-Saver** (`GetSystemPowerStatus`), мини-окно **Compact Mini-HUD**, свой хоткей (`Ctrl+Shift+B`) и палитру команд `Ctrl+K`.
+- **16-пунктный Аудит, Детектор конфликтов и Frame-Time A/B** — встроенный 2-секундный тест `Sleep(1)` (`P99`, `Avg`, `Jitter`), анализатор CSV **Frame-Time A/B** (PresentMon / CapFrameX / FrameView / RTSS: `Avg`, `1% Low`, `0.1% Low`, статтеры и наложенный график), история сессий с наложенными 60-точечными DPC-кривыми и экспортом CSV, **Config Drift Guardian** (`desired_tweaks.json`) и проверка **16 параметров Windows** (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, схема питания, `MMCSS`, `Парковка ядер / USB / PCIe ASPM`, `GameDVR`, герцовка экрана, `HVCI/VBS`, `HAGS`, ширина/поколение `PCIe Link`, `RAM XMP/EXPO`, автозагрузка и **конфликты оверлеев/RGB**) с исправлением в 1 клик.
+- **100% Zero-PowerShell нативный движок** — чистые Win32/NTAPI (`powrprof.dll`, `WinHTTP`, `CfgMgr32` рестарт NIC, `ShellExecuteExW` для Task Scheduler, встроенный `--apex-update-helper` самообновитель и нативный `iphlpapi.dll` ICMP **зонд пинга и джиттера** с RFC 3550 и A/B дельтами). Ноль вызовов `powershell.exe` в Rust-рантайме (проверяется в CI).
+- **Топология CPU, автосканер игр/программ и Watchdog** — считывает `GetSystemCpuSetInformation` и `GetLogicalProcessorInformationEx` (P/E-ядра, SMT-пары, L3/CCD-домены, AMD **3D V-Cache CCD**, ранги CPPC2), автоматически находит игры (Steam/Epic/Riot) и запущенные приложения с родными иконками из `.exe`.
+- **GPU MSI Mode, очистка кэша шейдеров, MMCSS и тюнинг NIC** — сканирует PCIe-устройства через `CfgMgr32` (показывает реальный и максимальный режим PCIe для GPU, NVMe и NIC), проверяет ReBAR, HAGS, Game Mode и Flip Model, переносит прерывания GPU с `CPU 0`, безопасно чистит кэши шейдеров в `%LOCALAPPDATA%`, снимает парковку ядер (`CPMINCORES = 100%`), отключает `GameDVR` и опционально `MPO`, оптимизирует MMCSS и параметры физического сетевого адаптера (`*InterruptModeration`, `*RSS`, буферы, `*EEE`, `PowerSavingMode`, `*FlowControl`, Green Ethernet).
+- **Standby RAM Guard, Пресеты и `APEX1:` коды профиля** — читает англоязычные счётчики PDH независимо от языка Windows и очищает Standby-кэш только при выполнении **обоих** порогов (`Standby > X` И `Free < Y`). Включает 4 встроенных пресета (`Киберспорт FPS`, `Стрим / OBS`, `Ryzen X3D`, `Тихий ноутбук`), обмен профилями через `APEX1:`, экспорт/импорт JSON, двуязычный интерфейс EN / RU (`--lang=en` / `--lang=ru`), расширенный трей и автообновление с проверкой SHA-256.
 
 ## Безопасность и откат
 
@@ -127,9 +127,9 @@ npm run tauri build
 ```
 
 Готовые артефакты:
-- `src-tauri/target/release/ApexCore.exe` (`11.45 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.2.1_x64-setup.exe` (`2.93 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.2.1_x64_en-US.msi` (`4.57 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`13.65 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.0_x64-setup.exe` (`3.32 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.3.0_x64_en-US.msi` (`5.15 MiB`)
 
 ## Лицензия
 

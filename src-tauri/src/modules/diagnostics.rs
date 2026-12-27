@@ -1,25 +1,36 @@
-use crate::modules::cpu_manager::{is_known_background_exe, is_known_game_exe, WatchdogRule};
+use crate::modules::cpu_manager::{
+    is_known_background_exe, is_known_game_exe, RunningProcessInfo, WatchdogRule,
+};
 use crate::modules::gpu_interrupts::{GamingFeaturesStatus, PciDeviceCategory, PciDeviceInfo};
 use crate::modules::memory_timer::TimerResolutionInfo;
 use crate::modules::nic_tuner::MmcssStatus;
 use crate::modules::power_plan::BusPowerStatus;
-use crate::modules::safety_vault::{read_registry_value_raw, RegistryHive, RegistryValueData};
+use crate::modules::safety_vault::{
+    read_registry_value_raw, to_wide_null, RegistryHive, RegistryValueData, SafetyVault,
+};
 use image::{ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, MAX_PATH};
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS,
+    DeleteObject, EnumDisplaySettingsExW, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS,
+    ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ,
+};
+use windows::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -88,15 +99,17 @@ pub struct InstalledGameInfo {
 
 struct ScopedTimerHold {
     target_100ns: u32,
+    restore_100ns: Option<u32>,
     active: bool,
 }
 
 impl ScopedTimerHold {
-    fn acquire(target_100ns: u32) -> Self {
+    fn acquire(target_100ns: u32, restore_100ns: Option<u32>) -> Self {
         let mut cur = 0u32;
         let status = unsafe { NtSetTimerResolution(target_100ns, 1, &mut cur) };
         Self {
             target_100ns,
+            restore_100ns,
             active: status >= 0,
         }
     }
@@ -108,6 +121,9 @@ impl Drop for ScopedTimerHold {
             let mut cur = 0u32;
             unsafe {
                 let _ = NtSetTimerResolution(self.target_100ns, 0, &mut cur);
+                if let Some(prev) = self.restore_100ns {
+                    let _ = NtSetTimerResolution(prev, 1, &mut cur);
+                }
             }
         }
     }
@@ -194,6 +210,7 @@ fn measure_sleep_1ms_pass(max_samples: usize, max_duration: Duration) -> Latency
 
 pub fn run_latency_benchmark(
     boost_currently_active: bool,
+    restore_hold_100ns: Option<u32>,
 ) -> Result<LatencyBenchmarkReport, String> {
     let total_start = Instant::now();
     let (hardware_default_ms, _) = query_timer_bounds_ms();
@@ -201,7 +218,7 @@ pub fn run_latency_benchmark(
     let current_pass = measure_sleep_1ms_pass(100, Duration::from_millis(1100));
 
     let (boosted_pass, p99_speedup_x) = if !boost_currently_active && current_pass.timer_ms > 0.75 {
-        let hold = ScopedTimerHold::acquire(5_000);
+        let hold = ScopedTimerHold::acquire(5_000, restore_hold_100ns);
         std::thread::sleep(Duration::from_millis(15));
         let boosted = measure_sleep_1ms_pass(120, Duration::from_millis(600));
         drop(hold);
@@ -236,6 +253,150 @@ fn decode_bitmask_cores(mask: u64) -> Vec<u32> {
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConflictAppInfo {
+    pub pid: u32,
+    pub exe_name: String,
+    pub product_name: String,
+    pub severity: String, // "warn" | "info"
+    pub reason_en: String,
+    pub reason_ru: String,
+    pub advice_en: String,
+    pub advice_ru: String,
+    #[serde(default)]
+    pub is_offloaded: bool,
+}
+
+struct ConflictSignature {
+    exes: &'static [&'static str],
+    product_name: &'static str,
+    severity: &'static str,
+    reason_en: &'static str,
+    reason_ru: &'static str,
+    advice_en: &'static str,
+    advice_ru: &'static str,
+}
+
+const CONFLICT_SIGNATURES: &[ConflictSignature] = &[
+    ConflictSignature {
+        exes: &["nahimicservice.exe", "nahimicsvc64.exe", "nahimic3.exe"],
+        product_name: "Nahimic Audio",
+        severity: "warn",
+        reason_en: "Injects audio hooks & frequently triggers DPC spikes or crashes in DX12 games.",
+        reason_ru: "Внедряет аудио-хуки и часто вызывает DPC-спайки или вылеты в DX12-играх.",
+        advice_en: "Disable Nahimic service or offload its companion process during gaming.",
+        advice_ru: "Отключите службу Nahimic или уведите фоновый процесс на хвостовые ядра.",
+    },
+    ConflictSignature {
+        exes: &["armourycrate.exe", "lightingservice.exe"],
+        product_name: "ASUS Armoury Crate / Aura",
+        severity: "warn",
+        reason_en: "RGB polling service wakes CPU cores frequently, raising idle DPC latency.",
+        reason_ru: "Служба опроса RGB регулярно будит ядра CPU и повышает DPC-задержку.",
+        advice_en: "Offload to EcoQoS or switch to static motherboard hardware lighting.",
+        advice_ru: "Уведите процесс в EcoQoS или используйте статическую аппаратную подсветку.",
+    },
+    ConflictSignature {
+        exes: &["icue.exe", "corsair.service.exe"],
+        product_name: "Corsair iCUE",
+        severity: "warn",
+        reason_en: "Continuous USB HID polling can compete with 4K/8K gaming mice and add micro-stutters.",
+        reason_ru: "Постоянный опрос USB HID может конкурировать с игровыми мышами 4K/8K и вызывать статтеры.",
+        advice_en: "Save profile to device onboard memory or offload iCUE during Boost.",
+        advice_ru: "Сохраните профиль в память устройства или разгрузите iCUE на время Boost.",
+    },
+    ConflictSignature {
+        exes: &["wallpaper32.exe", "wallpaper64.exe"],
+        product_name: "Wallpaper Engine",
+        severity: "warn",
+        reason_en: "Consumes GPU VRAM & frame scheduler time when not paused on fullscreen apps.",
+        reason_ru: "Расходует VRAM и ресурсы планировщика GPU, если не ставится на паузу.",
+        advice_en: "Set Wallpaper Engine to 'Stop' on fullscreen apps or offload it.",
+        advice_ru: "Включите паузу/остановку для полноэкранных игр или уведите в фон.",
+    },
+    ConflictSignature {
+        exes: &["overwolf.exe", "overwolfbrowser.exe"],
+        product_name: "Overwolf Overlay",
+        severity: "warn",
+        reason_en: "Chromium-based overlay hooks DirectX/Vulkan present calls and increases 1% Low jitter.",
+        reason_ru: "Оверлей на Chromium перехватывает кадры DirectX/Vulkan и ухудшает 1% Low FPS.",
+        advice_en: "Close Overwolf during ranked matches or offload its browser helpers.",
+        advice_ru: "Закрывайте Overwolf на время рейтинговых матчей или разгрузите процессы.",
+    },
+    ConflictSignature {
+        exes: &["medal.exe", "medalencoder.exe", "outplayed.exe"],
+        product_name: "Medal / Outplayed",
+        severity: "warn",
+        reason_en: "Continuous background video encoding competes with NVENC/VCN and disk I/O.",
+        reason_ru: "Фоновая запись клипов нагружает энкодер GPU и диск.",
+        advice_en: "Pause clipping during benchmark or offload encoder helper.",
+        advice_ru: "Ставьте запись на паузу при замерах или разгрузите кодировщик.",
+    },
+    ConflictSignature {
+        exes: &["nzxt cam.exe"],
+        product_name: "NZXT CAM",
+        severity: "warn",
+        reason_en: "Sensor polling loops add periodic kernel/DPC spikes on Ryzen & Intel CPUs.",
+        reason_ru: "Циклы опроса датчиков создают периодические DPC-спайки.",
+        advice_en: "Offload to EcoQoS or close while playing competitive FPS.",
+        advice_ru: "Уведите в EcoQoS или закрывайте во время соревновательных FPS.",
+    },
+    ConflictSignature {
+        exes: &["lghub_agent.exe"],
+        product_name: "Logitech G HUB",
+        severity: "info",
+        reason_en: "Background agent polls HID/USB devices; usually harmless but worth checking.",
+        reason_ru: "Фоновый агент опрашивает HID/USB-устройства; обычно безопасен, но стоит учитывать.",
+        advice_en: "Use On-Board Memory Mode when possible for lowest overhead.",
+        advice_ru: "По возможности включите встроенную память мыши для минимальных накладных расходов.",
+    },
+    ConflictSignature {
+        exes: &["rtss.exe", "msiafterburner.exe"],
+        product_name: "MSI Afterburner / RTSS",
+        severity: "info",
+        reason_en: "Monitoring overlay hooks DirectX; aggressive 100 ms sensor polling can cause frame spikes.",
+        reason_ru: "Мониторинг внедряется в DirectX; частый опрос датчиков может давать микро-пики.",
+        advice_en: "Set hardware polling interval to 1000 ms+ (especially GPU power sensors).",
+        advice_ru: "Увеличьте интервал опроса датчиков до 1000 мс+ (особенно датчиков питания GPU).",
+    },
+];
+
+pub fn detect_conflicting_processes_in_list(procs: &[RunningProcessInfo]) -> Vec<ConflictAppInfo> {
+    let mut found = Vec::new();
+    let mut seen_products = HashSet::new();
+
+    for proc in procs {
+        let lower = proc.name.to_ascii_lowercase();
+        for sig in CONFLICT_SIGNATURES {
+            if sig.exes.iter().any(|e| *e == lower) {
+                if seen_products.insert(sig.product_name) {
+                    found.push(ConflictAppInfo {
+                        pid: proc.pid,
+                        exe_name: proc.name.clone(),
+                        product_name: sig.product_name.to_string(),
+                        severity: sig.severity.to_string(),
+                        reason_en: sig.reason_en.to_string(),
+                        reason_ru: sig.reason_ru.to_string(),
+                        advice_en: sig.advice_en.to_string(),
+                        advice_ru: sig.advice_ru.to_string(),
+                        is_offloaded: false,
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    found.sort_by(|a, b| {
+        let sa = if a.severity == "warn" { 0 } else { 1 };
+        let sb = if b.severity == "warn" { 0 } else { 1 };
+        sa.cmp(&sb)
+            .then_with(|| a.product_name.cmp(&b.product_name))
+    });
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn build_system_audit(
     devices: &[PciDeviceInfo],
     features: &GamingFeaturesStatus,
@@ -244,6 +405,7 @@ pub fn build_system_audit(
     active_power_name: Option<&str>,
     mmcss: &MmcssStatus,
     bus_power: &BusPowerStatus,
+    running_procs: &[RunningProcessInfo],
 ) -> SystemAuditReport {
     let mut items = Vec::new();
 
@@ -558,12 +720,786 @@ pub fn build_system_audit(
         fix_target: None,
     });
 
+    // 10. Primary Display Refresh Rate Check
+    if let Some((cur_hz, max_hz)) = query_primary_display_refresh_hz() {
+        let hz_ok = cur_hz >= max_hz || max_hz == 0;
+        items.push(AuditCheckItem {
+            id: "display_hz".to_string(),
+            status: if hz_ok { "ok" } else { "warn" }.to_string(),
+            title_en: "Display Refresh Rate".to_string(),
+            title_ru: "Частота обновления монитора".to_string(),
+            detail_en: if hz_ok {
+                format!("Running at native maximum ({cur_hz} Hz)")
+            } else {
+                format!("Set to {cur_hz} Hz, but your monitor supports {max_hz} Hz! Change in Display Settings.")
+            },
+            detail_ru: if hz_ok {
+                format!("Работает на максимуме ({cur_hz} Гц)")
+            } else {
+                format!("Выбрано {cur_hz} Гц, но монитор поддерживает {max_hz} Гц! Повысьте в параметрах экрана.")
+            },
+            fix_action: None,
+            fix_target: None,
+        });
+    }
+
+    // 11. VBS / HVCI (Memory Integrity) — Read-Only Informational Audit
+    let hvci_enabled = matches!(
+        read_registry_value_raw(
+            RegistryHive::Hklm,
+            "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity",
+            "Enabled"
+        ),
+        Ok(Some(RegistryValueData::Dword(1)))
+    );
+    items.push(AuditCheckItem {
+        id: "hvci_vbs".to_string(),
+        status: if hvci_enabled { "info" } else { "ok" }.to_string(),
+        title_en: "Memory Integrity (VBS / HVCI)".to_string(),
+        title_ru: "Целостность памяти (VBS / HVCI)".to_string(),
+        detail_en: if hvci_enabled {
+            "Enabled (extra security, can reduce FPS by 5–10% on Windows 11). Toggle manually in Windows Security if desired.".to_string()
+        } else {
+            "Disabled — zero hypervisor overhead on gaming frame times".to_string()
+        },
+        detail_ru: if hvci_enabled {
+            "Включена (защита ОС, может снижать FPS на 5–10% в Win11). Отключается вручную в «Безопасности Windows».".to_string()
+        } else {
+            "Отключена — нет потерь FPS от виртуализации ядра".to_string()
+        },
+        fix_action: None,
+        fix_target: None,
+    });
+
+    // 12. HAGS (Hardware-Accelerated GPU Scheduling)
+    let hags_on = features.hags_enabled == Some(true);
+    items.push(AuditCheckItem {
+        id: "hags".to_string(),
+        status: if hags_on { "ok" } else { "info" }.to_string(),
+        title_en: "HAGS (GPU Scheduling)".to_string(),
+        title_ru: "HAGS (Планирование GPU)".to_string(),
+        detail_en: if hags_on {
+            "Enabled (HwSchMode=2) — required for DLSS Frame Generation".to_string()
+        } else {
+            "Disabled or unset — enable for DLSS Frame Generation / modern DX12 titles".to_string()
+        },
+        detail_ru: if hags_on {
+            "Включён (HwSchMode=2) — необходим для DLSS Frame Generation".to_string()
+        } else {
+            "Выключен — нужен для DLSS Frame Generation и современных DX12-игр".to_string()
+        },
+        fix_action: if hags_on {
+            None
+        } else {
+            Some("enable_hags".to_string())
+        },
+        fix_target: None,
+    });
+
+    // 13. PCIe Link Width / Speed for primary discrete GPU
+    if let Some(gpu_dev) = gpu {
+        if let (Some(cur_w), Some(max_w)) = (gpu_dev.pcie_link_width, gpu_dev.pcie_max_link_width) {
+            let cur_s = gpu_dev.pcie_link_speed.unwrap_or(0);
+            let max_s = gpu_dev.pcie_max_link_speed.unwrap_or(0);
+            let width_ok = cur_w >= max_w;
+            let gen_en = if cur_s > 0 && max_s > 0 && cur_s != max_s {
+                format!("PCIe Gen{cur_s} (max Gen{max_s}) x{cur_w}")
+            } else if cur_s > 0 {
+                format!("PCIe Gen{cur_s} x{cur_w}")
+            } else {
+                format!("x{cur_w}")
+            };
+            items.push(AuditCheckItem {
+                id: "pcie_link".to_string(),
+                status: if width_ok { "ok" } else { "warn" }.to_string(),
+                title_en: "GPU PCIe Link Speed".to_string(),
+                title_ru: "Шина PCIe видеокарты".to_string(),
+                detail_en: if width_ok {
+                    format!("Running at {gen_en} (max x{max_w})")
+                } else {
+                    format!(
+                        "Link width degraded: {gen_en} active vs x{max_w} max (check slot/M.2 lane sharing)"
+                    )
+                },
+                detail_ru: if width_ok {
+                    format!("Активен режим {gen_en} (макс. x{max_w})")
+                } else {
+                    format!(
+                        "Линия урезана: {gen_en} вместо x{max_w} (проверьте слот или общие линии M.2)"
+                    )
+                },
+                fix_action: None,
+                fix_target: None,
+            });
+        }
+    }
+
+    // 14. RAM XMP/EXPO & Dual-Channel Check (SMBIOS Type 17)
+    if let Some(mem_info) = read_smbios_memory_summary() {
+        let xmp_off = mem_info.configured_mts > 0
+            && mem_info.rated_mts > 0
+            && mem_info.configured_mts < mem_info.rated_mts;
+        let single_dimm = mem_info.populated_dimms == 1
+            && mem_info.total_dimms >= 2
+            && !mem_info.generation.starts_with("LP");
+        let status = if xmp_off || single_dimm { "warn" } else { "ok" };
+        let gen_lbl = mem_info.generation.as_str();
+        let detail_en = if xmp_off {
+            format!(
+                "{gen_lbl} running at {} MT/s (rated {} MT/s) — enable XMP/EXPO in BIOS",
+                mem_info.configured_mts, mem_info.rated_mts
+            )
+        } else if single_dimm {
+            format!(
+                "Single {gen_lbl} DIMM detected ({} MT/s) — dual-channel improves 1% Low FPS",
+                mem_info.configured_mts
+            )
+        } else {
+            format!(
+                "{}x {gen_lbl} @ {} MT/s",
+                mem_info.populated_dimms, mem_info.configured_mts
+            )
+        };
+        let detail_ru = if xmp_off {
+            format!(
+                "{gen_lbl} работает на {} MT/s (паспорт {} MT/s) — включите XMP/EXPO в BIOS",
+                mem_info.configured_mts, mem_info.rated_mts
+            )
+        } else if single_dimm {
+            format!(
+                "Один модуль {gen_lbl} ({} MT/s) — двухканал ощутимо поднимает 1% Low FPS",
+                mem_info.configured_mts
+            )
+        } else {
+            format!(
+                "{}x {gen_lbl} @ {} MT/s",
+                mem_info.populated_dimms, mem_info.configured_mts
+            )
+        };
+        items.push(AuditCheckItem {
+            id: "ram_xmp".to_string(),
+            status: status.to_string(),
+            title_en: "RAM XMP/EXPO & Channels".to_string(),
+            title_ru: "Память XMP/EXPO и каналы".to_string(),
+            detail_en,
+            detail_ru,
+            fix_action: None,
+            fix_target: None,
+        });
+    }
+
+    // 15. Active Windows Startup Entries Check
+    let startup_count = count_active_startup_apps();
+    let startup_ok = startup_count < 10;
+    items.push(AuditCheckItem {
+        id: "startup_apps".to_string(),
+        status: if startup_ok { "ok" } else { "warn" }.to_string(),
+        title_en: "Startup Apps Impact".to_string(),
+        title_ru: "Автозагрузка Windows".to_string(),
+        detail_en: if startup_ok {
+            format!("{startup_count} active Run entry/entries (clean)")
+        } else {
+            format!("{startup_count} active startup apps — consider disabling unused entries in Task Manager")
+        },
+        detail_ru: if startup_ok {
+            format!("Активно записей автозагрузки: {startup_count} (норма)")
+        } else {
+            format!("В автозагрузке {startup_count} программ — отключите лишние в Диспетчере задач")
+        },
+        fix_action: None,
+        fix_target: None,
+    });
+
+    // 16. Conflicting Overlays & RGB Background Utilities
+    let conflicts = detect_conflicting_processes_in_list(running_procs);
+    let warn_conflicts: Vec<&ConflictAppInfo> =
+        conflicts.iter().filter(|c| c.severity == "warn").collect();
+    let conflict_status = if !warn_conflicts.is_empty() {
+        "warn"
+    } else if !conflicts.is_empty() {
+        "info"
+    } else {
+        "ok"
+    };
+    let conflict_names = conflicts
+        .iter()
+        .map(|c| c.product_name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    items.push(AuditCheckItem {
+        id: "conflict_apps".to_string(),
+        status: conflict_status.to_string(),
+        title_en: "Overlays & RGB Conflicts".to_string(),
+        title_ru: "Конфликты оверлеев и RGB".to_string(),
+        detail_en: if conflicts.is_empty() {
+            "No known DPC-heavy overlays or RGB utilities detected".to_string()
+        } else {
+            format!(
+                "Detected {}: {conflict_names} (review in BG Radar)",
+                conflicts.len()
+            )
+        },
+        detail_ru: if conflicts.is_empty() {
+            "Конфликтующих оверлеев и RGB-утилит не обнаружено".to_string()
+        } else {
+            format!(
+                "Обнаружено {}: {conflict_names} (см. Фон-радар)",
+                conflicts.len()
+            )
+        },
+        fix_action: None,
+        fix_target: None,
+    });
+
     let passed = items.iter().filter(|i| i.status == "ok").count();
     let total = items.len();
     SystemAuditReport {
         passed,
         total,
         items,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmbiosMemorySummary {
+    pub total_dimms: usize,
+    pub populated_dimms: usize,
+    pub configured_mts: u32,
+    pub rated_mts: u32,
+    pub generation: String,
+}
+
+pub fn parse_smbios_memory_devices(raw_rsmb: &[u8]) -> Option<SmbiosMemorySummary> {
+    if raw_rsmb.len() < 8 {
+        return None;
+    }
+    let table_len =
+        u32::from_le_bytes([raw_rsmb[4], raw_rsmb[5], raw_rsmb[6], raw_rsmb[7]]) as usize;
+    let end = raw_rsmb.len().min(8usize.saturating_add(table_len));
+    let mut offset = 8usize;
+    let mut total_dimms = 0usize;
+    let mut populated_dimms = 0usize;
+    let mut max_rated = 0u32;
+    let mut max_configured = 0u32;
+    let mut mem_type_code = 0u8;
+
+    while offset + 4 <= end {
+        let entry_type = raw_rsmb[offset];
+        let entry_len = raw_rsmb[offset + 1] as usize;
+        if entry_len < 4 || offset + entry_len > end {
+            break;
+        }
+        if entry_type == 17 && entry_len >= 0x17 {
+            total_dimms += 1;
+            let size_raw = u16::from_le_bytes([raw_rsmb[offset + 0x0C], raw_rsmb[offset + 0x0D]]);
+            let mut populated = size_raw != 0 && size_raw != 0xFFFF;
+            if size_raw == 0x7FFF && entry_len >= 0x20 {
+                let ext = u32::from_le_bytes([
+                    raw_rsmb[offset + 0x1C],
+                    raw_rsmb[offset + 0x1D],
+                    raw_rsmb[offset + 0x1E],
+                    raw_rsmb[offset + 0x1F],
+                ]);
+                populated = ext > 0;
+            }
+            if populated {
+                populated_dimms += 1;
+                let t = raw_rsmb[offset + 0x12];
+                if t != 0 {
+                    mem_type_code = t;
+                }
+                let speed =
+                    u16::from_le_bytes([raw_rsmb[offset + 0x15], raw_rsmb[offset + 0x16]]) as u32;
+                let rated = if speed != 0 && speed != 0xFFFF {
+                    speed
+                } else {
+                    0
+                };
+                let configured = if entry_len >= 0x22 {
+                    let cs = u16::from_le_bytes([raw_rsmb[offset + 0x20], raw_rsmb[offset + 0x21]])
+                        as u32;
+                    if cs != 0 && cs != 0xFFFF {
+                        cs
+                    } else {
+                        rated
+                    }
+                } else {
+                    rated
+                };
+                max_rated = max_rated.max(rated);
+                max_configured = max_configured.max(configured);
+            }
+        }
+        // Advance past formatted section + double-null string terminator.
+        let mut str_pos = offset + entry_len;
+        while str_pos + 1 < end {
+            if raw_rsmb[str_pos] == 0 && raw_rsmb[str_pos + 1] == 0 {
+                str_pos += 2;
+                break;
+            }
+            str_pos += 1;
+        }
+        if str_pos <= offset {
+            break;
+        }
+        offset = str_pos;
+    }
+
+    if populated_dimms == 0 {
+        return None;
+    }
+    let generation = match mem_type_code {
+        0x18 => "DDR3",
+        0x1A => "DDR4",
+        0x1E => "LPDDR4",
+        0x22 => "DDR5",
+        0x23 => "LPDDR5",
+        0x24 => "LPDDR5X",
+        _ => "DDR",
+    }
+    .to_string();
+    Some(SmbiosMemorySummary {
+        total_dimms,
+        populated_dimms,
+        configured_mts: max_configured,
+        rated_mts: max_rated,
+        generation,
+    })
+}
+
+fn read_smbios_memory_summary() -> Option<SmbiosMemorySummary> {
+    unsafe {
+        let needed = GetSystemFirmwareTable(RSMB, 0, None);
+        if !(8..=2 * 1024 * 1024).contains(&needed) {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let written = GetSystemFirmwareTable(RSMB, 0, Some(&mut buf));
+        if written < 8 {
+            return None;
+        }
+        buf.truncate(written as usize);
+        parse_smbios_memory_devices(&buf)
+    }
+}
+
+fn enum_reg_value_names_with_bytes(root: HKEY, subkey: &str) -> Vec<(String, Vec<u8>)> {
+    let wide = to_wide_null(subkey);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut data_buf = [0u8; 64];
+            let mut data_len = data_buf.len() as u32;
+            let status = RegEnumValueW(
+                hkey,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                None,
+                Some(data_buf.as_mut_ptr()),
+                Some(&mut data_len),
+            );
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_SUCCESS {
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize])
+                    .trim()
+                    .to_string();
+                if !name.is_empty() {
+                    out.push((
+                        name,
+                        data_buf[..(data_len as usize).min(data_buf.len())].to_vec(),
+                    ));
+                }
+            }
+            index += 1;
+        }
+        let _ = RegCloseKey(hkey);
+        out
+    }
+}
+
+fn enum_reg_value_names(root: HKEY, subkey: &str) -> Vec<String> {
+    let wide = to_wide_null(subkey);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let status = RegEnumValueW(
+                hkey,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            );
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_SUCCESS {
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize])
+                    .trim()
+                    .to_string();
+                if !name.is_empty() {
+                    out.push(name);
+                }
+            }
+            index += 1;
+        }
+        let _ = RegCloseKey(hkey);
+        out
+    }
+}
+
+fn count_active_startup_apps() -> usize {
+    const RUN_KEYS: [&str; 2] = [
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+    ];
+    const APPROVED_KEYS: [&str; 2] = [
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
+    ];
+
+    let mut disabled = HashSet::new();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for approved_key in APPROVED_KEYS {
+            for (name, bytes) in enum_reg_value_names_with_bytes(root, approved_key) {
+                if bytes.first().is_some_and(|&b| (b & 1) == 1) {
+                    disabled.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    let mut active = HashSet::new();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for run_key in RUN_KEYS {
+            for name in enum_reg_value_names(root, run_key) {
+                let lower = name.to_ascii_lowercase();
+                if !disabled.contains(&lower) {
+                    active.insert(lower);
+                }
+            }
+        }
+    }
+    active.len()
+}
+
+fn query_primary_display_refresh_hz() -> Option<(u32, u32)> {
+    unsafe {
+        let mut current = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !EnumDisplaySettingsExW(
+            PCWSTR::null(),
+            ENUM_CURRENT_SETTINGS,
+            &mut current,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+        .as_bool()
+        {
+            return None;
+        }
+        let cur_w = current.dmPelsWidth;
+        let cur_h = current.dmPelsHeight;
+        let cur_bpp = current.dmBitsPerPel;
+        let cur_hz = current.dmDisplayFrequency;
+        let mut max_hz = cur_hz;
+        let mut mode_idx = 0u32;
+        loop {
+            let mut mode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsExW(
+                PCWSTR::null(),
+                ENUM_DISPLAY_SETTINGS_MODE(mode_idx),
+                &mut mode,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+            {
+                break;
+            }
+            if mode.dmPelsWidth == cur_w
+                && mode.dmPelsHeight == cur_h
+                && mode.dmBitsPerPel == cur_bpp
+            {
+                max_hz = max_hz.max(mode.dmDisplayFrequency);
+            }
+            mode_idx += 1;
+            if mode_idx > 2048 {
+                break;
+            }
+        }
+        Some((cur_hz, max_hz))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShaderCacheEntry {
+    pub id: String,
+    pub vendor: String,
+    pub label: String,
+    pub path: String,
+    pub size_mb: f64,
+    pub file_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShaderCacheSummary {
+    pub total_mb: f64,
+    pub total_files: usize,
+    pub entries: Vec<ShaderCacheEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShaderCleanResult {
+    pub dry_run: bool,
+    pub freed_mb: f64,
+    pub deleted_files: usize,
+    pub skipped_locked_files: usize,
+    pub message: String,
+}
+
+fn shader_cache_targets() -> Vec<(&'static str, &'static str, &'static str, PathBuf)> {
+    let mut out = Vec::new();
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let root = PathBuf::from(local_app_data);
+        out.extend([
+            (
+                "nvidia_dxcache",
+                "NVIDIA",
+                "DXCache (DirectX)",
+                root.join("NVIDIA").join("DXCache"),
+            ),
+            (
+                "nvidia_glcache",
+                "NVIDIA",
+                "GLCache (OpenGL/Vulkan)",
+                root.join("NVIDIA").join("GLCache"),
+            ),
+            (
+                "nvidia_nv_cache_local",
+                "NVIDIA",
+                "NV_Cache (Local)",
+                root.join("NVIDIA").join("NV_Cache"),
+            ),
+            (
+                "amd_dxcache",
+                "AMD",
+                "DxCache (DirectX)",
+                root.join("AMD").join("DxCache"),
+            ),
+            (
+                "amd_glcache",
+                "AMD",
+                "GLCache (OpenGL)",
+                root.join("AMD").join("GLCache"),
+            ),
+            (
+                "amd_vkcache",
+                "AMD",
+                "VkCache (Vulkan)",
+                root.join("AMD").join("VkCache"),
+            ),
+            (
+                "intel_shadercache",
+                "Intel",
+                "ShaderCache",
+                root.join("Intel").join("ShaderCache"),
+            ),
+            (
+                "windows_d3d",
+                "DirectX",
+                "D3DSCache",
+                root.join("D3DSCache"),
+            ),
+        ]);
+    }
+    if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
+        out.push((
+            "nvidia_nv_cache_pd",
+            "NVIDIA",
+            "NV_Cache (ProgramData)",
+            PathBuf::from(program_data)
+                .join("NVIDIA Corporation")
+                .join("NV_Cache"),
+        ));
+    }
+    out
+}
+
+fn dir_size_and_count(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let (b, c) = dir_size_and_count(&p);
+            bytes = bytes.saturating_add(b);
+            files += c;
+        } else if let Ok(meta) = entry.metadata() {
+            bytes = bytes.saturating_add(meta.len());
+            files += 1;
+        }
+    }
+    (bytes, files)
+}
+
+pub fn inspect_shader_caches() -> ShaderCacheSummary {
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut total_files = 0usize;
+
+    for (id, vendor, label, path) in shader_cache_targets() {
+        if !path.exists() {
+            continue;
+        }
+        let (bytes, count) = dir_size_and_count(&path);
+        total_bytes = total_bytes.saturating_add(bytes);
+        total_files += count;
+        entries.push(ShaderCacheEntry {
+            id: id.to_string(),
+            vendor: vendor.to_string(),
+            label: label.to_string(),
+            path: path.to_string_lossy().to_string(),
+            size_mb: (bytes as f64) / (1024.0 * 1024.0),
+            file_count: count,
+        });
+    }
+
+    ShaderCacheSummary {
+        total_mb: (total_bytes as f64) / (1024.0 * 1024.0),
+        total_files,
+        entries,
+    }
+}
+
+fn clean_files_recursive(dir: &Path, freed: &mut u64, deleted: &mut usize, skipped: &mut usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            clean_files_recursive(&p, freed, deleted, skipped);
+            continue;
+        }
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        match fs::remove_file(&p) {
+            Ok(()) => {
+                *freed = freed.saturating_add(size);
+                *deleted += 1;
+            }
+            Err(_) => {
+                *skipped += 1;
+            }
+        }
+    }
+}
+
+pub fn clean_shader_caches(
+    safety: &SafetyVault,
+    is_en: bool,
+    target_ids: Option<&[String]>,
+) -> ShaderCleanResult {
+    let filter_ids: Option<HashSet<&str>> = target_ids
+        .filter(|ids| !ids.is_empty())
+        .map(|ids| ids.iter().map(String::as_str).collect());
+    let dry_run = safety.is_dry_run();
+    if dry_run {
+        let summary = inspect_shader_caches();
+        let (total_files, total_mb) = if let Some(ref wanted) = filter_ids {
+            summary
+                .entries
+                .iter()
+                .filter(|e| wanted.contains(e.id.as_str()))
+                .fold((0usize, 0.0f64), |(f, m), e| {
+                    (f + e.file_count, m + e.size_mb)
+                })
+        } else {
+            (summary.total_files, summary.total_mb)
+        };
+        let msg = if is_en {
+            format!("[Dry-Run] Would clean {total_files} shader cache file(s) (~{total_mb:.1} MB).")
+        } else {
+            format!("[Dry-Run] Очистил бы {total_files} файл(ов) шейдеров (~{total_mb:.1} МБ).")
+        };
+        safety.record_log(
+            "gpu",
+            "Clean Shader Cache (Dry-Run)",
+            "%LOCALAPPDATA%\\NVIDIA|AMD|Intel|D3DSCache",
+            true,
+            true,
+            msg.clone(),
+        );
+        return ShaderCleanResult {
+            dry_run: true,
+            freed_mb: total_mb,
+            deleted_files: total_files,
+            skipped_locked_files: 0,
+            message: msg,
+        };
+    }
+
+    let mut freed_bytes = 0u64;
+    let mut deleted = 0usize;
+    let mut skipped = 0usize;
+    for (id, _, _, path) in shader_cache_targets() {
+        if filter_ids.as_ref().is_some_and(|w| !w.contains(id)) {
+            continue;
+        }
+        if path.exists() {
+            clean_files_recursive(&path, &mut freed_bytes, &mut deleted, &mut skipped);
+        }
+    }
+    let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+    let msg = if is_en {
+        format!(
+            "Cleaned {deleted} shader cache file(s) ({freed_mb:.1} MB freed, {skipped} in use skipped)."
+        )
+    } else {
+        format!(
+            "Очищено {deleted} файл(ов) кэша шейдеров (освобождено {freed_mb:.1} МБ, занято/пропущено: {skipped})."
+        )
+    };
+    safety.record_log(
+        "gpu",
+        "Clean Shader Cache",
+        "%LOCALAPPDATA%\\NVIDIA|AMD|Intel|D3DSCache",
+        false,
+        true,
+        msg.clone(),
+    );
+    ShaderCleanResult {
+        dry_run: false,
+        freed_mb,
+        deleted_files: deleted,
+        skipped_locked_files: skipped,
+        message: msg,
     }
 }
 
@@ -712,10 +1648,31 @@ pub fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+fn icon_cache() -> &'static Mutex<HashMap<PathBuf, Option<String>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<String>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn extract_exe_icon_data_url(exe_path: &Path) -> Option<String> {
     if !exe_path.exists() {
         return None;
     }
+    if let Some(cached) = icon_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(exe_path)
+    {
+        return cached.clone();
+    }
+    let extracted = extract_exe_icon_data_url_uncached(exe_path);
+    icon_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(exe_path.to_path_buf(), extracted.clone());
+    extracted
+}
+
+fn extract_exe_icon_data_url_uncached(exe_path: &Path) -> Option<String> {
     let mut wide: Vec<u16> = exe_path
         .as_os_str()
         .to_string_lossy()
@@ -1070,22 +2027,94 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
         }
     }
 
-    // 3. Riot Games
-    let riot_candidates = [
-        (
-            "VALORANT",
-            r"C:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe",
-        ),
-        (
-            "League of Legends",
-            r"C:\Riot Games\League of Legends\Game\League of Legends.exe",
-        ),
-    ];
-    for (name, exe_path_str) in riot_candidates {
-        let p = Path::new(exe_path_str);
-        if p.exists() {
-            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                push_item(name.to_string(), fname.to_string(), "Riot", p, false);
+    // 3. Riot Games (discover across ALL drives via RiotClientInstalls.json + Metadata)
+    let mut riot_roots: Vec<PathBuf> = vec![PathBuf::from(r"C:\Riot Games")];
+    if let Ok(raw) = fs::read_to_string(r"C:\ProgramData\Riot Games\RiotClientInstalls.json") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            for key in ["rc_default", "rc_live", "rc_beta"] {
+                if let Some(p) = v.get(key).and_then(|x| x.as_str()) {
+                    if let Some(parent) = Path::new(p).parent().and_then(|d| d.parent()) {
+                        let candidate = parent.to_path_buf();
+                        if !riot_roots.contains(&candidate) {
+                            riot_roots.push(candidate);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for root in &riot_roots {
+        let candidates = [
+            (
+                "VALORANT",
+                root.join(r"VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"),
+            ),
+            (
+                "League of Legends",
+                root.join(r"League of Legends\Game\League of Legends.exe"),
+            ),
+        ];
+        for (name, p) in candidates {
+            if p.exists() {
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    push_item(name.to_string(), fname.to_string(), "Riot", &p, false);
+                }
+            }
+        }
+    }
+
+    // 3b. GOG Galaxy (registry)
+    if let Ok(gog_root) = enumerate_registry_subkeys_hklm("SOFTWARE\\WOW6432Node\\GOG.com\\Games") {
+        for gid in gog_root {
+            let sub = format!("SOFTWARE\\WOW6432Node\\GOG.com\\Games\\{gid}");
+            let name = read_registry_value_raw(RegistryHive::Hklm, &sub, "gameName")
+                .ok()
+                .flatten()
+                .and_then(|v| match v {
+                    RegistryValueData::String(s) if !s.trim().is_empty() => Some(s),
+                    _ => None,
+                });
+            let exe_full = read_registry_value_raw(RegistryHive::Hklm, &sub, "exe")
+                .ok()
+                .flatten()
+                .and_then(|v| match v {
+                    RegistryValueData::String(s) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+                    _ => None,
+                });
+            if let (Some(n), Some(p)) = (name, exe_full) {
+                if p.exists() {
+                    if let Some(fname) = p.file_name().and_then(|f| f.to_str()) {
+                        push_item(n, fname.to_string(), "GOG", &p, false);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3c. Xbox / Game Pass folders across common drives
+    for drive in ['C', 'D', 'E', 'F', 'G'] {
+        let xbox_dir = PathBuf::from(format!(r"{}:\XboxGames", drive));
+        let Ok(entries) = fs::read_dir(&xbox_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let game_dir = entry.path();
+            if !game_dir.is_dir() {
+                continue;
+            }
+            let content_dir = game_dir.join("Content");
+            let scan_dir = if content_dir.exists() {
+                content_dir
+            } else {
+                game_dir.clone()
+            };
+            if let Some((exe, exe_path)) = find_primary_game_exe(&scan_dir) {
+                let display_name = game_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&exe)
+                    .to_string();
+                push_item(display_name, exe, "Xbox", &exe_path, false);
             }
         }
     }
@@ -1149,9 +2178,79 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
     results
 }
 
+fn enumerate_registry_subkeys_hklm(subkey: &str) -> Result<Vec<String>, String> {
+    use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let wide = crate::modules::safety_vault::to_wide_null(subkey);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        ) != ERROR_SUCCESS
+        {
+            return Err("RegOpenKeyExW failed".to_string());
+        }
+        let mut out = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut buf = [0u16; 256];
+            let mut len = buf.len() as u32;
+            let status = RegEnumKeyExW(
+                hkey,
+                index,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            );
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_SUCCESS {
+                out.push(String::from_utf16_lossy(&buf[..len as usize]));
+            }
+            index += 1;
+        }
+        let _ = RegCloseKey(hkey);
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_smbios_type17_detects_xmp_and_ddr5() {
+        let mut table = vec![0u8; 0x22];
+        table[0] = 17; // Type 17 Memory Device
+        table[1] = 0x22; // Length 34 bytes
+        table[0x0C] = 0x00;
+        table[0x0D] = 0x40; // 16384 MB
+        table[0x12] = 0x22; // DDR5
+        table[0x15..0x17].copy_from_slice(&6000u16.to_le_bytes()); // Rated 6000 MT/s
+        table[0x20..0x22].copy_from_slice(&4800u16.to_le_bytes()); // Configured 4800 MT/s
+        table.extend_from_slice(&[0, 0]); // Double-null terminator
+
+        let mut rsmb = vec![0u8; 8];
+        let len = table.len() as u32;
+        rsmb[4..8].copy_from_slice(&len.to_le_bytes());
+        rsmb.extend_from_slice(&table);
+
+        let parsed = parse_smbios_memory_devices(&rsmb).expect("should parse SMBIOS Type 17");
+        assert_eq!(parsed.populated_dimms, 1);
+        assert_eq!(parsed.generation, "DDR5");
+        assert_eq!(parsed.rated_mts, 6000);
+        assert_eq!(parsed.configured_mts, 4800);
+    }
 
     #[test]
     fn compute_pass_metrics_calculates_stats() {
@@ -1229,5 +2328,115 @@ mod tests {
         assert_eq!(encode_base64(b"fo"), "Zm8=");
         assert_eq!(encode_base64(b"foo"), "Zm9v");
         assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn smbios_handles_short_type17_and_lpddr5x_without_panic() {
+        // Truncated 0x16-byte Type 17 entry must be skipped safely without OOB read at 0x16
+        let mut short_table = vec![0u8; 8 + 0x16 + 2];
+        short_table[4..8].copy_from_slice(&((0x16u32 + 2).to_le_bytes()));
+        short_table[8] = 17;
+        short_table[9] = 0x16;
+        assert!(parse_smbios_memory_devices(&short_table).is_none());
+
+        // Single populated LPDDR5X DIMM (0x24) in a 2-slot table
+        let entry_len = 0x22usize;
+        let mut lp_table = vec![0u8; 8 + (entry_len + 2) * 2];
+        let payload_len = ((entry_len + 2) * 2) as u32;
+        lp_table[4..8].copy_from_slice(&payload_len.to_le_bytes());
+        // Entry 1: populated LPDDR5X 7500 MT/s
+        let e1 = 8;
+        lp_table[e1] = 17;
+        lp_table[e1 + 1] = entry_len as u8;
+        lp_table[e1 + 0x0C..e1 + 0x0E].copy_from_slice(&16384u16.to_le_bytes());
+        lp_table[e1 + 0x12] = 0x24;
+        lp_table[e1 + 0x15..e1 + 0x17].copy_from_slice(&7500u16.to_le_bytes());
+        lp_table[e1 + 0x20..e1 + 0x22].copy_from_slice(&7500u16.to_le_bytes());
+        // Entry 2: empty slot
+        let e2 = 8 + entry_len + 2;
+        lp_table[e2] = 17;
+        lp_table[e2 + 1] = entry_len as u8;
+        let summary = parse_smbios_memory_devices(&lp_table).expect("should parse LPDDR5X");
+        assert_eq!(summary.generation, "LPDDR5X");
+        assert_eq!(summary.populated_dimms, 1);
+        assert_eq!(summary.total_dimms, 2);
+        assert_eq!(summary.configured_mts, 7500);
+    }
+
+    #[test]
+    fn conflict_detector_deduplicates_and_sorts_warnings_first() {
+        let mk = |pid: u32, name: &str| RunningProcessInfo {
+            pid,
+            name: name.to_string(),
+            thread_count: 10,
+            memory_mb: 120.0,
+            priority_label: "Normal".to_string(),
+            affinity_mask: None,
+            matched_rule_id: None,
+        };
+        let procs = vec![
+            mk(10, "RTSS.exe"),
+            mk(20, "NahimicService.exe"),
+            mk(30, "NahimicSvc64.exe"),
+            mk(40, "wallpaper64.exe"),
+            mk(50, "notepad.exe"),
+        ];
+        let found = detect_conflicting_processes_in_list(&procs);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].severity, "warn");
+        assert_eq!(found[0].product_name, "Nahimic Audio");
+        assert_eq!(found[1].product_name, "Wallpaper Engine");
+        assert_eq!(found[2].severity, "info");
+        assert_eq!(found[2].product_name, "MSI Afterburner / RTSS");
+    }
+
+    #[test]
+    fn live_system_audit_smbios_and_startup_smoke() {
+        let smbios = read_smbios_memory_summary();
+        println!("SMBIOS RAM summary: {:?}", smbios);
+        let startup_count = count_active_startup_apps();
+        println!("Active startup apps count: {startup_count}");
+
+        let devices = crate::modules::gpu_interrupts::scan_pci_devices()
+            .expect("scan_pci_devices should succeed");
+        let features = crate::modules::gpu_interrupts::read_gaming_features(&devices);
+        let mem_state = crate::modules::memory_timer::MemoryTimerState::new(std::env::temp_dir());
+        let timer = mem_state
+            .query_timer_resolution()
+            .expect("query_timer_resolution should succeed");
+        let mmcss = crate::modules::nic_tuner::read_mmcss_status();
+        let bus_power = crate::modules::power_plan::query_bus_power_status();
+        let power = crate::modules::power_plan::PowerPlanState::new().query_active_scheme();
+        let (p_guid, p_name) = match &power {
+            Some((g, n)) => (Some(g.as_str()), Some(n.as_str())),
+            None => (None, None),
+        };
+        let procs = crate::modules::cpu_manager::enumerate_running_processes(&[])
+            .expect("enumerate_running_processes should succeed");
+        let conflicts = detect_conflicting_processes_in_list(&procs);
+        println!(
+            "Detected {} running process(es), {} conflict(s):",
+            procs.len(),
+            conflicts.len()
+        );
+        for c in &conflicts {
+            println!(
+                "  [{}] {} ({}, PID {})",
+                c.severity, c.product_name, c.exe_name, c.pid
+            );
+        }
+
+        let audit = build_system_audit(
+            &devices, &features, &timer, p_guid, p_name, &mmcss, &bus_power, &procs,
+        );
+        println!("System Audit: {}/{} passed", audit.passed, audit.total);
+        for item in &audit.items {
+            println!("  [{}] {}: {}", item.status, item.id, item.detail_en);
+        }
+        assert!(
+            audit.items.len() >= 12,
+            "Expected >= 12 audit items, got {}",
+            audit.items.len()
+        );
     }
 }

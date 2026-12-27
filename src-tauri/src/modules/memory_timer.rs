@@ -1,5 +1,5 @@
 use crate::modules::safety_vault::{
-    read_registry_value_raw, RegistryHive, RegistryValueData, SafetyVault,
+    lock_or_recover, read_registry_value_raw, RegistryHive, RegistryValueData, SafetyVault,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,12 @@ pub struct MemorySnapshot {
     pub pagefile_total_mb: u64,
     pub pagefile_used_mb: u64,
     pub timestamp: String,
+    #[serde(default = "default_true")]
+    pub pdh_available: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +113,8 @@ pub struct AutoPurgeConfig {
     pub standby_threshold_mb: u64,
     pub free_threshold_mb: u64,
     pub cooldown_secs: u64,
+    #[serde(default = "default_true")]
+    pub auto_during_watched_games: bool,
 }
 
 impl Default for AutoPurgeConfig {
@@ -116,6 +124,7 @@ impl Default for AutoPurgeConfig {
             standby_threshold_mb: 4096,
             free_threshold_mb: 1024,
             cooldown_secs: 60,
+            auto_during_watched_games: true,
         }
     }
 }
@@ -249,6 +258,7 @@ impl MemoryTimerState {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let initial_auto_timer = auto_purge.auto_during_watched_games;
         Self {
             pdh: Mutex::new(PdhMemoryQuery::new()),
             config_path,
@@ -258,7 +268,7 @@ impl MemoryTimerState {
                 active: false,
                 requested_100ns: None,
                 reason: "Default OS quantum".into(),
-                auto_during_watched_games: true,
+                auto_during_watched_games: initial_auto_timer,
             }),
             session_reclaimed_mb: AtomicU64::new(0),
         }
@@ -266,6 +276,19 @@ impl MemoryTimerState {
 
     pub fn session_reclaimed_mb(&self) -> u64 {
         self.session_reclaimed_mb.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_session_reclaimed_mb(&self) {
+        self.session_reclaimed_mb.store(0, Ordering::Relaxed);
+    }
+
+    pub fn current_hold_100ns(&self) -> Option<u32> {
+        let hold = lock_or_recover(&self.timer_hold);
+        if hold.active {
+            hold.requested_100ns
+        } else {
+            None
+        }
     }
 
     pub fn sample_memory(&self) -> Result<MemorySnapshot, String> {
@@ -285,12 +308,23 @@ impl MemoryTimerState {
         let pagefile_avail_mb = mem.ullAvailPageFile / (1024 * 1024);
         let pagefile_used_mb = pagefile_total_mb.saturating_sub(pagefile_avail_mb);
 
-        let (standby_core_mb, standby_normal_mb, standby_reserve_mb, modified_mb, free_mb) = {
-            let pdh_guard = self.pdh.lock().expect("pdh mutex");
-            pdh_guard
-                .as_ref()
-                .and_then(|q| q.read_mb())
-                .unwrap_or((0, available_mb, 0, 0, 0))
+        let pdh_reading = {
+            let pdh_guard = lock_or_recover(&self.pdh);
+            pdh_guard.as_ref().and_then(|q| q.read_mb())
+        };
+
+        let (
+            standby_core_mb,
+            standby_normal_mb,
+            standby_reserve_mb,
+            modified_mb,
+            free_mb,
+            pdh_available,
+        ) = match pdh_reading {
+            Some((sc, sn, sr, md, fz)) => (sc, sn, sr, md, fz, true),
+            // Safe fallback when PDH counters are broken: report free=available and pdh_available=false
+            // so Smart Auto-Purge never enters an infinite purge loop.
+            None => (0, 0, 0, 0, available_mb, false),
         };
 
         let standby_total_mb = standby_core_mb + standby_normal_mb + standby_reserve_mb;
@@ -309,11 +343,12 @@ impl MemoryTimerState {
             pagefile_total_mb,
             pagefile_used_mb,
             timestamp: Local::now().format("%H:%M:%S").to_string(),
+            pdh_available,
         })
     }
 
     pub fn get_auto_purge_config(&self) -> AutoPurgeConfig {
-        self.auto_purge.lock().expect("auto_purge mutex").clone()
+        lock_or_recover(&self.auto_purge).clone()
     }
 
     pub fn set_auto_purge_config(
@@ -325,14 +360,9 @@ impl MemoryTimerState {
         cfg.free_threshold_mb = cfg.free_threshold_mb.max(128);
         cfg.cooldown_secs = cfg.cooldown_secs.max(10);
 
-        *self.auto_purge.lock().expect("auto_purge mutex") = cfg.clone();
-        if let Some(parent) = self.config_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let json = serde_json::to_string_pretty(&cfg)
-            .map_err(|e| format!("Failed to serialize AutoPurgeConfig: {e}"))?;
-        fs::write(&self.config_path, json)
-            .map_err(|e| format!("Failed to write memory_timer_config.json: {e}"))?;
+        *lock_or_recover(&self.auto_purge) = cfg.clone();
+        lock_or_recover(&self.timer_hold).auto_during_watched_games = cfg.auto_during_watched_games;
+        self.persist_auto_purge_locked(&cfg)?;
 
         safety.record_log(
             "memory",
@@ -346,6 +376,16 @@ impl MemoryTimerState {
             ),
         );
         Ok(cfg)
+    }
+
+    fn persist_auto_purge_locked(&self, cfg: &AutoPurgeConfig) -> Result<(), String> {
+        if let Some(parent) = self.config_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let json = serde_json::to_string_pretty(cfg)
+            .map_err(|e| format!("Failed to serialize AutoPurgeConfig: {e}"))?;
+        fs::write(&self.config_path, json)
+            .map_err(|e| format!("Failed to write memory_timer_config.json: {e}"))
     }
 
     pub fn purge_memory(
@@ -440,8 +480,11 @@ impl MemoryTimerState {
         if !cfg.enabled {
             return;
         }
+        if !safety.is_admin() && !safety.is_dry_run() {
+            return;
+        }
         {
-            let last = self.last_auto_purge.lock().expect("last_auto_purge mutex");
+            let last = lock_or_recover(&self.last_auto_purge);
             if let Some(prev) = *last {
                 if prev.elapsed() < Duration::from_secs(cfg.cooldown_secs) {
                     return;
@@ -451,10 +494,13 @@ impl MemoryTimerState {
         let Ok(snap) = self.sample_memory() else {
             return;
         };
-        if should_trigger_auto_purge(&cfg, snap.standby_total_mb, snap.free_mb)
-            && self.purge_memory(PurgeMode::StandbyList, safety).is_ok()
-        {
-            *self.last_auto_purge.lock().expect("last_auto_purge mutex") = Some(Instant::now());
+        if !snap.pdh_available {
+            return;
+        }
+        if should_trigger_auto_purge(&cfg, snap.standby_total_mb, snap.free_mb) {
+            // Update cooldown even on error so failures never spam audit logs every 5 seconds.
+            *lock_or_recover(&self.last_auto_purge) = Some(Instant::now());
+            let _ = self.purge_memory(PurgeMode::StandbyList, safety);
         }
     }
 
@@ -481,7 +527,7 @@ impl MemoryTimerState {
             _ => None,
         };
 
-        let hold = self.timer_hold.lock().expect("timer_hold mutex");
+        let hold = lock_or_recover(&self.timer_hold);
 
         Ok(TimerResolutionInfo {
             min_ms: (min_100ns as f64) / 10_000.0,
@@ -497,8 +543,13 @@ impl MemoryTimerState {
 
     pub fn set_auto_during_watched_games(&self, enabled: bool) -> TimerResolutionInfo {
         {
-            let mut hold = self.timer_hold.lock().expect("timer_hold mutex");
+            let mut hold = lock_or_recover(&self.timer_hold);
             hold.auto_during_watched_games = enabled;
+        }
+        {
+            let mut cfg = lock_or_recover(&self.auto_purge);
+            cfg.auto_during_watched_games = enabled;
+            let _ = self.persist_auto_purge_locked(&cfg);
         }
         self.query_timer_resolution()
             .unwrap_or(TimerResolutionInfo {
@@ -514,10 +565,7 @@ impl MemoryTimerState {
     }
 
     pub fn is_auto_during_watched_games(&self) -> bool {
-        self.timer_hold
-            .lock()
-            .expect("timer_hold mutex")
-            .auto_during_watched_games
+        lock_or_recover(&self.timer_hold).auto_during_watched_games
     }
 
     pub fn set_timer_resolution(
@@ -541,7 +589,7 @@ impl MemoryTimerState {
 
         if dry_run {
             {
-                let mut hold = self.timer_hold.lock().expect("timer_hold mutex");
+                let mut hold = lock_or_recover(&self.timer_hold);
                 hold.active = enable;
                 hold.requested_100ns = if enable { Some(desired_100ns) } else { None };
                 hold.reason = if enable {
@@ -589,7 +637,7 @@ impl MemoryTimerState {
         }
 
         {
-            let mut hold = self.timer_hold.lock().expect("timer_hold mutex");
+            let mut hold = lock_or_recover(&self.timer_hold);
             hold.active = enable;
             hold.requested_100ns = if enable { Some(desired_100ns) } else { None };
             hold.reason = if enable {
@@ -623,7 +671,7 @@ impl MemoryTimerState {
     /// or when Gaming Mode / Watchdog game triggers deactivate.
     pub fn release_timer_on_exit(&self) {
         let requested = {
-            let mut hold = self.timer_hold.lock().expect("timer_hold mutex");
+            let mut hold = lock_or_recover(&self.timer_hold);
             if !hold.active {
                 return;
             }
@@ -751,6 +799,7 @@ mod tests {
             standby_threshold_mb: 4096,
             free_threshold_mb: 1024,
             cooldown_secs: 60,
+            auto_during_watched_games: true,
         };
         // Disabled -> never triggers
         assert!(!should_trigger_auto_purge(&cfg, 8192, 256));
