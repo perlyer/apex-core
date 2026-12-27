@@ -124,8 +124,9 @@
     .stat-val { font-family: var(--font-display); font-size: 21px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.2; }
     .stat-val .accent { color: #60a5fa; }
     .stat-lbl { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
-    .hero-shot { border-radius: var(--radius-lg); overflow: hidden; background: var(--bg-surface); box-shadow: var(--shadow-frame); line-height: 0; max-width: 1040px; margin: 0 auto; }
-    .hero-shot img { width: 100%; height: auto; display: block; }
+    .hero-shot { display: grid; border-radius: var(--radius-lg); overflow: hidden; background: var(--bg-surface); box-shadow: var(--shadow-frame); line-height: 0; max-width: 1040px; margin: 0 auto; }
+    .hero-slide { grid-area: 1 / 1; width: 100%; height: auto; display: block; opacity: 0; pointer-events: none; transition: opacity 150ms ease; }
+    .hero-slide.is-active { opacity: 1; pointer-events: auto; }
 
     /* Sections */
     section { padding: 64px 0 0; }
@@ -140,8 +141,9 @@
     .tour-tab:hover { background: var(--bg-elevated); color: var(--text-primary); }
     .tour-tab[aria-selected="true"] { background: var(--accent-soft); border-color: var(--border-accent); color: #dbeafe; }
     .tour-panel { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); padding: 18px; box-shadow: var(--shadow-card); max-width: 1020px; margin: 0 auto; }
-    .tour-media { border-radius: 12px; overflow: hidden; border: 1px solid var(--border-hairline); background: var(--bg-canvas); line-height: 0; }
-    .tour-media img { width: 100%; height: auto; display: block; }
+    .tour-media { display: grid; align-items: center; border-radius: 12px; overflow: hidden; border: 1px solid var(--border-hairline); background: var(--bg-canvas); line-height: 0; }
+    .tour-slide { grid-area: 1 / 1; width: 100%; height: auto; display: block; opacity: 0; pointer-events: none; transition: opacity 150ms ease; }
+    .tour-slide.is-active { opacity: 1; pointer-events: auto; }
     .tour-caption { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px 24px; padding: 16px 6px 4px; }
     .tour-caption h3 { margin: 0; font-size: 17px; }
     .tour-caption p { margin: 0; font-size: 14px; color: var(--text-secondary); max-width: 650px; }
@@ -294,7 +296,8 @@
         </div>
 
         <div class="hero-shot">
-          <img id="hero-img" src="./assets/preview.png" width="1196" height="799" alt="ApexCore Windows gaming optimizer interface" />
+          <img class="hero-slide is-active" data-hero-lang="en" src="./assets/preview.webp" width="1196" height="799" fetchpriority="high" decoding="async" alt="ApexCore Windows gaming optimizer interface" />
+          <img class="hero-slide" data-hero-lang="ru" src="./assets/preview-ru.webp" width="1196" height="799" decoding="async" alt="Интерфейс оптимизатора ApexCore на русском языке" />
         </div>
       </div>
     </section>
@@ -315,7 +318,9 @@
 
         <div class="tour-panel" id="tour-panel" role="tabpanel" aria-labelledby="tab-overview">
           <div class="tour-media">
-            <img id="tour-img" src="./assets/preview.png" width="1196" height="799" alt="ApexCore overview and one-click Boost dashboard" />
+            <img class="tour-slide is-active" data-slide="overview" src="./assets/preview.webp" width="1196" height="799" decoding="async" alt="ApexCore overview and one-click Boost dashboard" />
+            <img class="tour-slide" data-slide="bench" src="./assets/benchmarks.webp" width="1200" height="660" decoding="async" alt="ApexCore hardware benchmarks comparison chart" />
+            <img class="tour-slide" data-slide="ru" src="./assets/preview-ru.webp" width="1196" height="799" decoding="async" alt="ApexCore Russian interface preview" />
           </div>
           <div class="tour-caption">
             <h3 id="tour-cap-title">Overview &amp; Boost</h3>
@@ -349,43 +354,43 @@
                   <td class="b-metric" data-i18n="b1_m">P99 Wakeup Latency (Sleep(1) under 16T load)</td>
                   <td class="b-num">31.987 ms</td>
                   <td class="b-num">2.006 ms</td>
-                  <td><span class="b-gain">15.95× faster</span></td>
+                  <td><span class="b-gain" data-i18n="g1">15.95× faster</span></td>
                 </tr>
                 <tr>
                   <td class="b-metric" data-i18n="b2_m">Avg Wakeup Latency (Sleep(1) under 16T load)</td>
                   <td class="b-num">10.214 ms</td>
                   <td class="b-num">1.517 ms</td>
-                  <td><span class="b-gain">6.73× faster</span></td>
+                  <td><span class="b-gain" data-i18n="g2">6.73× faster</span></td>
                 </tr>
                 <tr>
                   <td class="b-metric" data-i18n="b3_m">NTAPI System Timer Quantum (NtSetTimerResolution)</td>
                   <td class="b-num">15.625 ms</td>
                   <td class="b-num">0.500 ms</td>
-                  <td><span class="b-gain">31.25× finer</span></td>
+                  <td><span class="b-gain" data-i18n="g3">31.25× finer</span></td>
                 </tr>
                 <tr>
                   <td class="b-metric" data-i18n="b4_m">Frame Jitter StdDev (16-thread background load)</td>
                   <td class="b-num">7.059 ms</td>
                   <td class="b-num">0.397 ms</td>
-                  <td><span class="b-gain">17.78× smoother</span></td>
+                  <td><span class="b-gain" data-i18n="g4">17.78× smoother</span></td>
                 </tr>
                 <tr>
                   <td class="b-metric" data-i18n="b5_m">1% Low FPS (16-thread background load)</td>
                   <td class="b-num">32.4 FPS</td>
                   <td class="b-num">183.3 FPS</td>
-                  <td><span class="b-gain">5.66× higher</span></td>
+                  <td><span class="b-gain" data-i18n="g5">5.66× higher</span></td>
                 </tr>
                 <tr>
                   <td class="b-metric" data-i18n="b6_m">0.1% Low FPS / Stutter Floor (16T load)</td>
                   <td class="b-num">29.4 FPS</td>
                   <td class="b-num">117.5 FPS</td>
-                  <td><span class="b-gain">4.00× higher</span></td>
+                  <td><span class="b-gain" data-i18n="g6">4.00× higher</span></td>
                 </tr>
                 <tr>
                   <td class="b-metric" data-i18n="b7_m">Core Throughput (SMT Contention vs Pure Physical)</td>
                   <td class="b-num">741.9 FPS</td>
                   <td class="b-num">1110.5 FPS</td>
-                  <td><span class="b-gain">+49.7% faster</span></td>
+                  <td><span class="b-gain" data-i18n="g7">+49.7% faster</span></td>
                 </tr>
               </tbody>
             </table>
@@ -598,6 +603,7 @@
           b5_m: "1% Low FPS (16-thread background load)",
           b6_m: "0.1% Low FPS / Stutter Floor (16T load)",
           b7_m: "Core Throughput (SMT Contention vs Pure Physical)",
+          g1: "15.95× faster", g2: "6.73× faster", g3: "31.25× finer", g4: "17.78× smoother", g5: "5.66× higher", g6: "4.00× higher", g7: "+49.7% faster",
           repro_lbl: "Reproduce on your own PC (A/B 3-trial median):",
           copy_btn: "Copy", copied_btn: "Copied",
           feat_eyebrow: "Architecture & Safety", feat_title: "100% documented Windows user-mode APIs", feat_sub: "No custom .sys kernel drivers, no DLL injection, no memory patching — every tweak is reversible.",
@@ -639,6 +645,7 @@
           b5_m: "1% Low FPS (фоновая нагрузка 16 потоков)",
           b6_m: "0.1% Low FPS / нижняя граница статтеров (16T)",
           b7_m: "Пропускная способность ядер (SMT против физических)",
+          g1: "15.95× быстрее", g2: "6.73× быстрее", g3: "31.25× точнее", g4: "17.78× ровнее", g5: "5.66× выше", g6: "4.00× выше", g7: "+49.7% быстрее",
           repro_lbl: "Повторите на своём ПК (A/B, медиана 3 прогонов):",
           copy_btn: "Копировать", copied_btn: "Скопировано",
           feat_eyebrow: "Архитектура и безопасность", feat_title: "100% документированные user-mode API Windows", feat_sub: "Без кастомных .sys-драйверов, инжекта DLL и патчинга памяти — каждое изменение обратимо.",
@@ -671,9 +678,10 @@
         var s = slides[id];
         if (!s) return;
         currentSlide = id;
-        var img = document.getElementById("tour-img");
-        img.src = currentLang === "ru" ? s.srcRu : s.srcEn;
-        img.alt = currentLang === "ru" ? s.altRu : s.altEn;
+        var activeKey = (id === "overview" && currentLang === "ru") ? "ru" : id;
+        document.querySelectorAll(".tour-slide").forEach(function (el) {
+          el.classList.toggle("is-active", el.getAttribute("data-slide") === activeKey);
+        });
         document.getElementById("tour-cap-title").textContent = currentLang === "ru" ? s.titleRu : s.titleEn;
         document.getElementById("tour-cap-desc").textContent = currentLang === "ru" ? s.descRu : s.descEn;
         document.getElementById("tour-panel").setAttribute("aria-labelledby", "tab-" + id);
@@ -695,16 +703,25 @@
           var k = el.getAttribute("data-i18n-html");
           if (dict[k]) el.innerHTML = dict[k];
         });
-        var heroImg = document.getElementById("hero-img");
-        if (heroImg) {
-          heroImg.src = lang === "ru" ? "./assets/preview-ru.png" : "./assets/preview.png";
-        }
+        document.querySelectorAll(".hero-slide").forEach(function (el) {
+          el.classList.toggle("is-active", el.getAttribute("data-hero-lang") === lang);
+        });
+        document.querySelectorAll(".tour-slide").forEach(function (el) {
+          var s = slides[el.getAttribute("data-slide")];
+          if (s) el.alt = lang === "ru" ? s.altRu : s.altEn;
+        });
         document.querySelectorAll(".lang-btn").forEach(function (btn) {
           btn.setAttribute("aria-pressed", btn.getAttribute("data-lang") === lang ? "true" : "false");
         });
         applySlide(currentSlide);
         try { localStorage.setItem("apex-site-lang", lang); } catch (e) {}
       }
+
+      window.addEventListener("load", function () {
+        document.querySelectorAll(".hero-slide, .tour-slide").forEach(function (el) {
+          if (el.decode) el.decode().catch(function () {});
+        });
+      });
 
       document.querySelectorAll(".tour-tab").forEach(function (btn) {
         btn.addEventListener("click", function () { applySlide(btn.getAttribute("data-slide")); });
