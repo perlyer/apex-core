@@ -5,13 +5,13 @@
 # ApexCore
 
 **Anti-cheat-safe user-mode gaming & FPS optimizer for Windows 10/11 (Zero Ring-0)**  
-Lower input lag, reduce micro-stutters, and boost 1% Low FPS — up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention, in a tiny **3.32 MiB** installer.
+Lower input lag, reduce micro-stutters, and boost 1% Low FPS — up to **15.95× lower P99 scheduler wakeup latency**, **17.8× lower frame jitter**, and **5.66× higher 1% Low FPS** under heavy background contention, in a tiny **3.30 MiB** installer.
 
 [![Rust](https://img.shields.io/badge/Rust-stable-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#core-architecture)
 [![Safety](https://img.shields.io/badge/Kernel%20Drivers-Zero%20Ring--0-10B981?style=flat-square)](#safety--rollback)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-3.32%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-3.30%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [Download](https://github.com/perlyer/apex-core/releases/latest) · [Install](#download--install) · [Benchmarks](#real-hardware-benchmarks) · [FAQ](#faq) · [Website](https://perlyer.github.io/apex-core/) · [Русский](README.ru.md) · [Changelog](CHANGELOG.md)
@@ -34,9 +34,9 @@ Download the latest Windows 10/11 x64 release from [GitHub Releases](https://git
 
 | Package | Size | Notes |
 | :--- | :--- | :--- |
-| **[`ApexCore_0.3.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.32 MiB` | **Recommended** — lightweight NSIS installer with desktop/tray integration |
-| **[`ApexCore_0.3.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.15 MiB` | Standard Windows Installer package |
-| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.65 MiB` | Standalone portable executable (no install required) |
+| **[`ApexCore_0.3.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.30 MiB` | **Recommended** — lightweight NSIS installer with desktop/tray integration |
+| **[`ApexCore_0.3.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.12 MiB` | Standard Windows Installer package |
+| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.52 MiB` | Standalone portable executable (no install required) |
 
 > **Windows SmartScreen:** Open-source binaries are not EV-signed. If SmartScreen prompts on first launch, click **More info → Run anyway**. Every release includes `SHA256SUMS.txt` and per-file `.sha256` checksums so you can verify file integrity before running.
 
@@ -65,7 +65,7 @@ Measured locally across **3 trials (median)** on a real desktop PC running **Win
 | **0.1% Low FPS / Stutter Floor (16-thread load)** | `29.4 FPS` | `117.5 FPS` | **4.00× higher** |
 | **Max Frame Spike (16-thread load)** | `33.97 ms` | `8.51 ms` | **3.99× lower** |
 | **Core Throughput (SMT Sibling Contention vs Pure Physical)** | `741.9 FPS` | `1110.5 FPS` | **+49.7% faster** |
-| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `3.32 MiB` | **Zero background bloat** |
+| **Footprint (Native Rust Host RAM / Installer)** | — | `33.55 MB` / `3.30 MiB` | **Zero background bloat** |
 
 ### Reproduce on Your PC
 
@@ -130,9 +130,9 @@ npm run tauri build
 ```
 
 Outputs:
-- `src-tauri/target/release/ApexCore.exe` (`13.65 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.0_x64-setup.exe` (`3.32 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.3.0_x64_en-US.msi` (`5.15 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`13.52 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.0_x64-setup.exe` (`3.30 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.3.0_x64_en-US.msi` (`5.12 MiB`)
 
 ## License
 
