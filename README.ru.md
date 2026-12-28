@@ -5,7 +5,7 @@
 # ApexCore
 
 **Безопасный user-mode игровой оптимизатор и FPS-бустер для Windows 10/11 (Zero Ring-0)**  
-Снижает input lag и микрофризы, поднимает 1% Low FPS — до **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой в компактном установщике весом всего **3.30 МБ**.
+Снижает input lag и микрофризы, поднимает 1% Low FPS — до **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой в компактном установщике весом всего **3.31 МБ**.
 
 [![Rust](https://img.shields.io/badge/Rust-stable-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
@@ -34,9 +34,9 @@
 
 | Пакет | Размер | Примечание |
 | :--- | :--- | :--- |
-| **[`ApexCore_0.3.1_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.30 MiB` | **Рекомендуется** — компактный NSIS-установщик |
-| **[`ApexCore_0.3.1_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.12 MiB` | Стандартный пакет Windows Installer |
-| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.52 MiB` | Портативная версия без установки |
+| **[`ApexCore_0.3.1_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.31 MiB` | **Рекомендуется** — компактный NSIS-установщик |
+| **[`ApexCore_0.3.1_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.13 MiB` | Стандартный пакет Windows Installer |
+| **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.48 MiB` | Портативная версия без установки |
 
 > **Предупреждение Windows SmartScreen:** Open-source сборки не подписаны коммерческим EV-сертификатом. При первом запуске нажмите **Подробнее → Выполнить в любом случае**. Для проверки целостности в каждом релизе лежат `SHA256SUMS.txt` и отдельные `.sha256` файлы.
 
@@ -65,7 +65,7 @@
 | **0.1% Low FPS / редкие фризы (при нагрузке)** | `29.4 FPS` | `117.5 FPS` | **в 4.00× выше** |
 | **Максимальный спайк кадра (при нагрузке)** | `33.97 мс` | `8.51 мс` | **в 3.99× меньше** |
 | **Изоляция ядер (SMT-сосед vs чистое физическое ядро)** | `741.9 FPS` | `1110.5 FPS` | **+49.7% быстрее** |
-| **Потребление и вес (Rust-хост / Установщик)** | — | `33.55 МБ` / `3.30 MiB` | **Минимум нагрузки на ПК** |
+| **Потребление и вес (Rust-хост / Установщик)** | — | `33.55 МБ` / `3.31 MiB` | **Минимум нагрузки на ПК** |
 
 ### Воспроизвести замер у себя на ПК
 
@@ -130,9 +130,9 @@ npm run tauri build
 ```
 
 Готовые артефакты:
-- `src-tauri/target/release/ApexCore.exe` (`13.52 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.1_x64-setup.exe` (`3.30 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.3.1_x64_en-US.msi` (`5.12 MiB`)
+- `src-tauri/target/release/ApexCore.exe` (`13.48 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.1_x64-setup.exe` (`3.31 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.3.1_x64_en-US.msi` (`5.13 MiB`)
 
 ## Лицензия
 
