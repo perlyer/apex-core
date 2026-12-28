@@ -121,7 +121,7 @@ export default function App() {
 
   const [safety, setSafety] = useState<SafetyStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [appVersion, setAppVersion] = useState("0.3.0");
+  const [appVersion, setAppVersion] = useState("0.3.1");
   const [autostartStatus, setAutostartStatus] = useState<AutostartStatus | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateStage, setUpdateStage] = useState<UpdateProgressEvent | null>(null);

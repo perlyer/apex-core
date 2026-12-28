@@ -34,8 +34,8 @@ Download the latest Windows 10/11 x64 release from [GitHub Releases](https://git
 
 | Package | Size | Notes |
 | :--- | :--- | :--- |
-| **[`ApexCore_0.3.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.30 MiB` | **Recommended** — lightweight NSIS installer with desktop/tray integration |
-| **[`ApexCore_0.3.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.12 MiB` | Standard Windows Installer package |
+| **[`ApexCore_0.3.1_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.30 MiB` | **Recommended** — lightweight NSIS installer with desktop/tray integration |
+| **[`ApexCore_0.3.1_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.12 MiB` | Standard Windows Installer package |
 | **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.52 MiB` | Standalone portable executable (no install required) |
 
 > **Windows SmartScreen:** Open-source binaries are not EV-signed. If SmartScreen prompts on first launch, click **More info → Run anyway**. Every release includes `SHA256SUMS.txt` and per-file `.sha256` checksums so you can verify file integrity before running.
@@ -134,8 +134,8 @@ npm run tauri build
 
 Outputs:
 - `src-tauri/target/release/ApexCore.exe` (`13.52 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.0_x64-setup.exe` (`3.30 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.3.0_x64_en-US.msi` (`5.12 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.1_x64-setup.exe` (`3.30 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.3.1_x64_en-US.msi` (`5.12 MiB`)
 
 ## License
 

@@ -21,7 +21,7 @@ The workflow decodes the PFX into `$env:RUNNER_TEMP`, signs with SHA-256 + DigiC
 
 ## 2. Physical Windows 10/11 Release QA Checklist
 
-Run before tagging `v0.3.0` / `v1.0.0`:
+Run before tagging `v0.3.1` / `v1.0.0`:
 - [ ] **Pure-Native NIC Cycle (`CfgMgr32`):** Verify Realtek 2.5GbE / Intel I225-V / Wi-Fi reconnects cleanly without losing link permanently.
 - [ ] **SMBIOS Type 17 (`GetSystemFirmwareTable(RSMB)`):** Test on DDR4 desktop, DDR5 desktop (XMP on/off), and laptop (LPDDR5/LPDDR5X).
 - [ ] **PCIe Link (`DEVPKEY_PCI_*`):** Verify GPU, NVMe SSD, and NIC link speed/width badges match GPU-Z / CrystalDiskInfo.

@@ -34,8 +34,8 @@
 
 | Пакет | Размер | Примечание |
 | :--- | :--- | :--- |
-| **[`ApexCore_0.3.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.30 MiB` | **Рекомендуется** — компактный NSIS-установщик |
-| **[`ApexCore_0.3.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.12 MiB` | Стандартный пакет Windows Installer |
+| **[`ApexCore_0.3.1_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.30 MiB` | **Рекомендуется** — компактный NSIS-установщик |
+| **[`ApexCore_0.3.1_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.12 MiB` | Стандартный пакет Windows Installer |
 | **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.52 MiB` | Портативная версия без установки |
 
 > **Предупреждение Windows SmartScreen:** Open-source сборки не подписаны коммерческим EV-сертификатом. При первом запуске нажмите **Подробнее → Выполнить в любом случае**. Для проверки целостности в каждом релизе лежат `SHA256SUMS.txt` и отдельные `.sha256` файлы.
@@ -131,8 +131,8 @@ npm run tauri build
 
 Готовые артефакты:
 - `src-tauri/target/release/ApexCore.exe` (`13.52 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.0_x64-setup.exe` (`3.30 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.3.0_x64_en-US.msi` (`5.12 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.1_x64-setup.exe` (`3.30 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.3.1_x64_en-US.msi` (`5.12 MiB`)
 
 ## Лицензия
 

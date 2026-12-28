@@ -1,6 +1,6 @@
 [package]
 name = "apex-core"
-version = "0.3.0"
+version = "0.3.1"
 description = "Anti-cheat-safe Windows 10/11 system optimizer for CPU, GPU, and RAM"
 authors = ["perlyer"]
 repository = "https://github.com/perlyer/apex-core"

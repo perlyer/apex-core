@@ -2,7 +2,7 @@
 
 All notable changes to **ApexCore** are documented in this file.
 
-## [Unreleased]
+## [0.3.1] - 2026-12-28
 
 ### Security & Reliability
 - **Win32 CPU Topology Safety (`cpu_manager.rs`):** Replaced unaligned raw casts over `GetSystemCpuSetInformation` / `GetLogicalProcessorInformationEx` buffers with aligned `Vec<u64>`, strict bounds checks, `offset_of!`, and `read_unaligned`.
