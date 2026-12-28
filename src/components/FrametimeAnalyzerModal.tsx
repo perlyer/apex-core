@@ -1,8 +1,8 @@
-import { useRef, useState, type DragEvent } from "react";
+import { useState, type DragEvent } from "react";
 import { Activity, Sparkles, Trash2, Upload } from "lucide-react";
 import { AnimatedModal } from "./UiMotion";
 import { useLang } from "../lib/i18n";
-import { api, isTauriRuntime } from "../lib/tauri";
+import { api } from "../lib/tauri";
 import {
   DEMO_BASELINE_CSV,
   DEMO_BOOSTED_CSV,
@@ -32,8 +32,6 @@ export function FrametimeAnalyzerModal({ open, onClose }: FrametimeAnalyzerModal
   const [error, setError] = useState<string | null>(null);
   const [pickingSlot, setPickingSlot] = useState<"base" | "boost" | null>(null);
   const [dragSlot, setDragSlot] = useState<"base" | "boost" | null>(null);
-  const baseInputRef = useRef<HTMLInputElement | null>(null);
-  const boostInputRef = useRef<HTMLInputElement | null>(null);
 
   function applyParsedCsv(slot: "base" | "boost", text: string, label: string) {
     const rep = parseFrametimeCsv(text, label);
@@ -55,10 +53,6 @@ export function FrametimeAnalyzerModal({ open, onClose }: FrametimeAnalyzerModal
   async function handlePickSlot(slot: "base" | "boost") {
     if (pickingSlot !== null) return;
     setError(null);
-    if (!isTauriRuntime()) {
-      (slot === "base" ? baseInputRef : boostInputRef).current?.click();
-      return;
-    }
     setPickingSlot(slot);
     try {
       const title =
@@ -80,6 +74,7 @@ export function FrametimeAnalyzerModal({ open, onClose }: FrametimeAnalyzerModal
     e.preventDefault();
     e.stopPropagation();
     setDragSlot(null);
+    if (pickingSlot !== null) return;
     const file = e.dataTransfer?.files?.[0];
     if (file) {
       void handleFile(slot, file);
@@ -164,29 +159,6 @@ export function FrametimeAnalyzerModal({ open, onClose }: FrametimeAnalyzerModal
             </button>
           </div>
         </div>
-
-        <input
-          ref={baseInputRef}
-          type="file"
-          accept=".csv,.txt"
-          className="hidden"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            e.target.value = "";
-            void handleFile("base", file);
-          }}
-        />
-        <input
-          ref={boostInputRef}
-          type="file"
-          accept=".csv,.txt"
-          className="hidden"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            e.target.value = "";
-            void handleFile("boost", file);
-          }}
-        />
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <button

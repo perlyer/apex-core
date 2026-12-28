@@ -211,9 +211,9 @@ export interface InitialAppSnapshot {
   system_audit: SystemAuditReport | null;
   pending_reboot_tweaks: string[];
   session_history: SessionRecord[];
-  config_drift?: DriftedTweakItem[];
-  power_source?: PowerSourceStatus;
-  conflicts?: ConflictAppInfo[];
+  config_drift: DriftedTweakItem[];
+  power_source: PowerSourceStatus;
+  conflicts: ConflictAppInfo[];
 }
 
 export interface LatencyPassMetrics {
@@ -379,7 +379,7 @@ export interface AuditLogEntry {
 
 export type RegistryValueData =
   | { kind: "Dword"; value: number }
-  | { kind: "Qword"; value: number }
+  | { kind: "Qword"; value: number | string }
   | { kind: "Binary"; value: number[] }
   | { kind: "String"; value: string };
 
@@ -390,6 +390,7 @@ export interface RegistryBackupEntry {
   value_name: string;
   existed: boolean;
   original_value: RegistryValueData | null;
+  original_raw_type?: number | null;
   captured_at: string;
   description: string;
 }
@@ -513,6 +514,7 @@ export interface RunningProcessInfo {
   memory_mb: number;
   priority_label: string;
   affinity_mask: number | null;
+  affinity_mask_hex?: string | null;
   matched_rule_id: string | null;
 }
 
@@ -545,7 +547,9 @@ export interface PciDeviceInfo {
   message_limit: number | null;
   device_policy: number | null;
   assignment_mask: number | null;
+  assignment_mask_hex?: string | null;
   active_target_mask: number | null;
+  active_target_mask_hex?: string | null;
   device_priority: number | null;
   resizable_bar_enabled: boolean | null;
   largest_bar_mb: number | null;

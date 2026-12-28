@@ -90,9 +90,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 ApexCore работает **строго в user-mode Windows**:
 
-- **Zero Ring-0:** никаких самописных `.sys`-драйверов ядра, инъекций DLL или патчей памяти — полная совместимость с Vanguard, Easy Anti-Cheat, BattlEye и VAC.
-- **Режим Dry-Run:** симулирует все записи в реестр в аудит-логе без реальных изменений системы.
-- **Safety Vault и откат в 1 клик:** перед первой модификацией любого ключа реестра оригинальное значение сохраняется в `%LOCALAPPDATA%\ApexCore\backups\baseline.json` и JSON-снапшоты. Кнопка «Сбросить всё по умолчанию» возвращает все параметры в исходное состояние.
+- **Zero Ring-0 и предклассификация античитов:** никаких самописных `.sys`-драйверов ядра, инъекций DLL или патчей памяти — защищённые игры (Vanguard, EAC, BattlEye, Ricochet) отсекаются до любой попытки `OpenProcess` на запись.
+- **Строгая изоляция Dry-Run:** при включении Dry-Run активные live-оптимизации откатываются, а дальнейшие операции с реестром, таймером, питанием и Watchdog только симулируются в аудит-логе без изменений системы.
+- **Атомарный Safety Vault и откат в 1 клик:** перед первой модификацией любого ключа реестра оригинальное значение и точный тип (`REG_DWORD`, `REG_QWORD`, `REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`, `REG_BINARY`) атомарно сохраняются в `%LOCALAPPDATA%\ApexCore\backups\baseline.json` и JSON-снапшоты для полного отката в 1 клик.
+- **Защищённая очистка и самообновление:** очистка кэша шейдеров игнорирует симлинки и NTFS-junction, а обновления скачиваются в `%LOCALAPPDATA%\ApexCore\updates\` с повторной проверкой SHA-256 перед запуском установщика.
 
 ---
 
@@ -111,7 +112,7 @@ ApexCore работает **строго в user-mode Windows**:
 
 ## Сборка из исходников
 
-**Требования:** Node.js 20+, Rust (`stable` через `rust-toolchain.toml`), Windows 10/11 x64.
+**Требования:** Node.js 22+, Rust (`stable` через `rust-toolchain.toml`), Windows 10/11 x64.
 
 ```powershell
 npm install
@@ -120,6 +121,8 @@ npm install
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
+npm run typecheck
+node --experimental-strip-types scripts/test_frametime_parser.mjs
 npm run build
 
 # Релизная сборка и установщики NSIS / MSI

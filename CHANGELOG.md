@@ -2,6 +2,31 @@
 
 All notable changes to **ApexCore** are documented in this file.
 
+## [Unreleased]
+
+### Security & Reliability
+- **Win32 CPU Topology Safety (`cpu_manager.rs`):** Replaced unaligned raw casts over `GetSystemCpuSetInformation` / `GetLogicalProcessorInformationEx` buffers with aligned `Vec<u64>`, strict bounds checks, `offset_of!`, and `read_unaligned`.
+- **Pre-Classified Anti-Cheat Guard:** Classifies kernel anti-cheat titles (Vanguard, EAC, BattlEye, Ricochet) before any `OpenProcess(PROCESS_SET_INFORMATION)` write attempt.
+- **Symlink / NTFS Junction Hardening (`diagnostics.rs`):** Guarded elevated shader cache cleanup and executable scanners against symlinks, `FILE_ATTRIBUTE_REPARSE_POINT` junctions, and deep directory recursion (depth limit 8).
+- **Hardened Self-Updater (`settings.rs`, `commands.rs`):** Fixed deterministic checksum asset selection (`<asset>.sha256` -> `SHA256SUMS.txt`), validated download URL/SHA-256 against cached release metadata with path-traversal filtering, moved staging from `%TEMP%` to `%LOCALAPPDATA%\ApexCore\updates\`, added helper-side SHA-256 re-verification before execution, fixed unquoted NSIS `/D=<path>` via `CommandExt::raw_arg`, and derived WinHTTP User-Agent from `CARGO_PKG_VERSION`.
+- **Atomic `SafetyVault` & Registry Type Fidelity:** Added atomic sibling-`.tmp` + rename writes (`write_json_atomic`) across `SafetyVault`, `settings`, `cpu_manager`, `memory_timer`, and `drift_guard`; writes disk backups before in-memory commit; propagates `record_power_baseline` errors; preserves `original_raw_type` for `REG_EXPAND_SZ` / `REG_MULTI_SZ`; hardened elevated Task Scheduler XML creation (`create_new` in `base_dir` + `WAIT_OBJECT_0` check); bounded Win32 registry enumeration loops against non-`ERROR_NO_MORE_ITEMS` error spins.
+- **Authenticode Release Workflow (`.github/workflows/release.yml`):** Fixed `Optional Authenticode Signing` secret guard so signing runs whenever `WINDOWS_SIGN_PFX_B64` is configured.
+
+### Fixed
+- **Backend Concurrency, Dry-Run & IPC:**
+  - Fixed `WatchdogPreset::VCacheCcd` serde tag (`"vcache_ccd"` with `"v_cache_ccd"` alias) to match frontend/documented X3D rules.
+  - Serialized concurrent `apply_gaming_mode_state` calls with `boost_transition_lock`; unified tray & IPC `revert_all_state`, `set_boost_profile_state`, `apply_audit_fix`, NIC, and MMCSS handlers with Drift Guardian tracking and sync events.
+  - Strictly isolated Dry-Run mode from live OS timer holds, `run_latency_benchmark`, power plans, process restoration maps, and `watchdog_rules.json` (releasing live OS state on Dry-Run entry and handling `STATUS_TIMER_RESOLUTION_NOT_SET`).
+  - Closed `game_timer_held` leak when disabling watched-game timer mid-game; enforced Battery Auto-Saver precedence over per-game overrides and live settings toggles.
+  - Added lossless 64-bit hex bitmasks (`assignment_mask_hex`, `active_target_mask_hex`, `affinity_mask_hex`) and string-serialized `REG_QWORD` for >52-thread CPUs.
+  - Added missing `core:window:allow-start-dragging` Tauri capability for Compact Mini-HUD window dragging.
+  - Fixed `GetMessageW` error loop (`> 0`), Intel UHD/Iris Xe iGPU misclassification, unchecked BAR size `+ 1`, built-in preset `streamer_mode`/`auto_boost_enabled` resets, and `scripts/run-benchmarks.ps1` / `scripts/generate-sha256sums.ps1` edge cases.
+- **Frontend UI, Portals, State & Accessibility:**
+  - Portaled clipped dropdowns and popovers (`CpuCoresPage` preset menu, `BackupsLogsPage` Choose App picker, `TopBar` Reboot popover, `TechInfoTooltip`, `CommandPalette`) to `document.body` with measured viewport flip/clamp and scroll/resize repositioning.
+  - Added viewport-clamped scrolling (`max-h-[calc(100dvh-2rem)]`), `role="dialog"`, `aria-modal="true"`, focus trapping/restoration, LIFO Escape stack, and `data-modal-active` exit guard to `AnimatedModal`.
+  - Fixed System Audit modal re-opening / 1s polling spam, client-side `sessionAccRef` drift, `GpuInterruptsPage` per-card Shader Clean `targetIds` forwarding and 64-core IRQ pill horizontal overflow, 1s telemetry poll race/unmount cancellation guards, responsive mobile drawer `Sidebar` & wrapping `TopBar`, `N=0` empty states, `N=max` text truncation, `https://` URL validation, ARIA live regions/labels, `:focus-visible`, and `docs/index.html` (`16/16` copy, `prefers-reduced-motion`, Arrow-key tablist).
+- **Code Cleanup & Deduplication:** Removed 10 unused Tauri getter commands/wrappers, 4 dead `cpu_manager` helpers, unused `PowerPlanStatus` fields, and unused CSS rules/vars; consolidated Win32 COM file dialog STA helpers, Base64 encoder, registry/tray helpers, and transparent browser fallback in `api.saveTextFile` / `api.pickTextFile`.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

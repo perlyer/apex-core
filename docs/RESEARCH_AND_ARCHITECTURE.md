@@ -16,9 +16,9 @@ Many legacy "PC optimizers" rely on placebo registry tweaks or ship vulnerable t
 1. **Zero Custom Kernel Drivers (`.sys`)**: No Ring 0 code injection or unsigned drivers.
 2. **Zero-Placebo Principle**: Every single toggle and action exposes an `(i)` technical breakdown detailing the exact Win32/NTAPI function, DLL, or Windows Registry key & value modified.
 3. **Safety-First Mutation**:
-   - **Auto-Backup Engine**: Before any registry key is touched for the first time, its original state (existence, value type, raw data) is captured into an immutable `baseline.json` plus a timestamped `snapshot_YYYYMMDD_HHMMSS.json`.
-   - **Live Mode with Safety-First Auto-Backup**: Runs in Live mode by default with automatic `SafetyVault` backups before every mutation. **Dry-Run Mode** can be toggled anytime (and is also offered in Onboarding) to simulate mutations and log exact API calls/registry paths without touching the system.
-   - **1-Click Full Revert**: Restores every modified registry key and power-plan baseline (`power_baseline.json`) back to its original Windows state.
+   - **Auto-Backup Engine**: Before any registry key is touched for the first time, its original state (existence, exact `REG_VALUE_TYPE` via `original_raw_type` including `REG_EXPAND_SZ`/`REG_MULTI_SZ`, lossless `REG_QWORD` string serialization, and raw data) is atomically persisted (`write_json_atomic` sibling temp-file + rename, disk-before-memory commit) into an immutable `baseline.json` plus a timestamped `snapshot_YYYYMMDD_HHMMSS.json`.
+   - **Live Mode with Strict Dry-Run Isolation**: Runs in Live mode by default with automatic `SafetyVault` backups before every mutation. **Dry-Run Mode** restores active live OS boosts upon entry and simulates all registry, power-plan, timer, latency-benchmark, and watchdog operations without mutating OS state or on-disk rules.
+   - **1-Click Full Revert**: Restores every modified registry key (with exact original value types) and power-plan baseline (`power_baseline.json`) back to its original Windows state via serialized state helpers shared across IPC and system tray.
 
 ---
 
@@ -37,7 +37,9 @@ Many legacy "PC optimizers" rely on placebo registry tweaks or ship vulnerable t
   * **Per-Thread Telemetry**:
     * `NtQuerySystemInformation(SystemProcessorPerformanceInformation = 8)` (`ntdll.dll`) provides per-logical-processor idle, kernel, user, DPC, and interrupt times for accurate per-core utilization and DPC load calculation.
   * **Process Watchdog & Affinity**:
+    * Pre-classifies kernel anti-cheat titles (Vanguard, EAC, BattlEye, Ricochet) before any `OpenProcess(PROCESS_SET_INFORMATION)` write attempt so protected games are never opened for modification.
     * `SetProcessDefaultCpuSets` (preferred soft Windows 10/11 scheduler hint; falls back to `SetProcessAffinityMask` only if CPU Sets fail and `<=64` logical threads) + `SetPriorityClass` (`HIGH_PRIORITY_CLASS` / `BELOW_NORMAL_PRIORITY_CLASS`) + `SetProcessInformation(ProcessPowerThrottling)` (disables throttling for games; enables Windows 11 **EcoQoS** for background offload).
+    * Exposes lossless 64-bit hex affinity masks (`affinity_mask_hex`, `assignment_mask_hex`, `active_target_mask_hex`) over IPC so CPUs with >52 logical threads never lose precision in JavaScript `number` parsing.
     * Presets:
       * **Pure Physical (No SMT)**: Primary non-SMT thread of every P-core + `High` priority.
       * **3D V-Cache CCD (`vcache_ccd`)**: Targets the largest L3 V-Cache CCD on asymmetric AMD Ryzen X3D CPUs (auto-selected during Boost on X3D chips).
@@ -53,12 +55,12 @@ Many legacy "PC optimizers" rely on placebo registry tweaks or ship vulnerable t
   * **Power Plan Engine (`powrprof.dll`)**: Uses native `PowerGetActiveScheme`, `PowerSetActiveScheme`, `PowerReadACValueIndex`, `PowerWriteACValueIndex`, `PowerReadFriendlyName`, `PowerEnumerate`, and `PowerDuplicateScheme` (zero `powercfg.exe` subprocesses) with S0ix fallback scheme duplication and `power_baseline.json` restoration.
   * **Pure Native NIC Restart (`CfgMgr32`)**: Cycles physical network adapters using `CM_Locate_DevNodeW`, `CM_Disable_DevNode(CM_DISABLE_UI_NOT_OK)`, and `CM_Enable_DevNode` (zero `powershell.exe` runtime invocations).
   * **Network Ping & Jitter Probe (`iphlpapi.dll`)**: Native Win32 `IcmpCreateFile` / `IcmpSendEcho` / `IcmpCloseHandle` probe (12 packets, RFC 3550 jitter, P95 RTT) for before/after NIC verification.
-  * **Zero-PowerShell Elevated Autostart & Native Updater**: Uses `ShellExecuteExW("runas")` + `WaitForSingleObject` for Task Scheduler elevation and a built-in `--apex-update-helper` mode inside `ApexCore.exe` for NSIS/MSI/portable updates (zero `powershell.exe` invocations in `src-tauri/src/`).
-  * **Battery / AC Auto-Adaptation (`GetSystemPowerStatus`)**: Detects laptop battery transitions in real time and automatically clamps Boost timer to `1.0 ms` while restoring the OS power plan when unplugged.
-  * **16-Point Audit & Overlay Conflict Detector**: Extends the PCIe/SMBIOS/Startup audit with detection of known DPC-heavy overlays/RGB agents (Nahimic, Armoury Crate, iCUE, Wallpaper Engine, Overwolf, Medal, NZXT CAM, G HUB, RTSS) and 1-click EcoQoS offload.
+  * **Zero-PowerShell Elevated Autostart & Native Updater**: Uses `ShellExecuteExW("runas")` + `WaitForSingleObject` (`WAIT_OBJECT_0` verified, `create_new` random XML in `base_dir`) for Task Scheduler elevation and a built-in `--apex-update-helper` mode inside `ApexCore.exe` for NSIS/MSI/portable updates (zero `powershell.exe` invocations in `src-tauri/src/`).
+  * **Battery / AC Auto-Adaptation (`GetSystemPowerStatus`)**: Detects laptop battery transitions and live setting toggles in real time, clamping Boost timer to `1.0 ms` (taking precedence over per-game overrides) while restoring the OS power plan when unplugged.
+  * **16-Point Audit, Symlink-Safe Shader Cleaner & Overlay Conflict Detector**: Extends the PCIe/SMBIOS/Startup audit with detection of known DPC-heavy overlays/RGB agents (Nahimic, Armoury Crate, iCUE, Wallpaper Engine, Overwolf, Medal, NZXT CAM, G HUB, RTSS) and 1-click EcoQoS offload; guards elevated shader cache cleanup against symlinks, NTFS junctions (`FILE_ATTRIBUTE_REPARSE_POINT`), and excessive directory depth.
   * **Frame-Time A/B Analyzer**: Pure TypeScript PresentMon / CapFrameX / FrameView / RTSS CSV parser computing Avg, 1% Low, 0.1% Low, P99, and stutter deltas with overlaid dual SVG curves.
   * **PCIe Link, SMBIOS RAM & Startup Audit (16 checks)**: Reads live vs max PCIe link speed/width via `CM_Get_DevNode_PropertyW` (GPU, NVMe, NIC), parses SMBIOS Type 17 memory speed via `GetSystemFirmwareTable(RSMB, 0, ...)`, and audits enabled 64/32-bit startup entries (`Run`/`WOW6432Node` minus disabled `StartupApproved`).
-  * **Auto-Updater (`WinHTTP`)**: Uses native Win32 `WinHTTP` (`winhttp_get`) with HTTPS-only enforcement, `WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`, throttled download progress events, and mandatory FIPS 180-4 SHA-256 checksum verification (zero PowerShell HTTP calls).
+  * **Auto-Updater (`WinHTTP`)**: Uses native Win32 `WinHTTP` (`winhttp_get`, `CARGO_PKG_VERSION` User-Agent) with HTTPS-only enforcement, `WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`, cached-release URL/SHA-256 validation, deterministic checksum selection (`<asset>.sha256` → `SHA256SUMS.txt`), staging in `%LOCALAPPDATA%\ApexCore\updates\` (never `%TEMP%`), and helper-side FIPS 180-4 SHA-256 re-verification before execution (with unquoted NSIS `raw_arg("/D=...")`).
   * **MSI Mode (Message Signaled Interrupts)**:
     * Key: `...\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties`
     * Value: `MSISupported` (`REG_DWORD`: `1` = enabled, `0` = line-based IRQ).
@@ -106,9 +108,9 @@ apex-core/
 ├── docs/
 │   └── RESEARCH_AND_ARCHITECTURE.md
 ├── src/                               # React 19 + TypeScript + Tailwind v4 Frontend
-│   ├── components/                    # Sidebar, TopBar, TechInfoTooltip (Zero-Placebo)
+│   ├── components/                    # Sidebar, TopBar, CompactHud, CommandPalette, OnboardingModal, FrametimeAnalyzerModal, TechInfoTooltip, UiMotion, Toast, BootSplash, BrandMark
 │   ├── pages/                         # Dashboard, CpuCores, GpuInterrupts, RamTimer, BackupsLogs
-│   ├── lib/                           # Tauri invoke bridge
+│   ├── lib/                           # Tauri invoke bridge (tauri.ts), i18n.tsx, frametimeParser.ts
 │   └── types/                         # Shared TypeScript DTO definitions
 └── src-tauri/                         # Rust Backend (Tauri v2)
     └── src/
@@ -119,20 +121,25 @@ apex-core/
         ├── commands.rs                # Typed async Tauri IPC commands
         └── modules/
             ├── safety_vault.rs        # Elevation, Dry-Run, Baseline/Snapshots, Audit Log
+            ├── settings.rs            # Settings, Built-in Presets, Share Codes, Session History, WinHTTP Updater
             ├── drift_guard.rs         # desired_tweaks.json OS/driver drift detection & re-apply
-            ├── net_probe.rs           # Native Win32 iphlpapi.dll ICMP ping & jitter probe
+            ├── diagnostics.rs         # 16-Point Audit, Latency Benchmark, Shader Cache, Game & Conflict Scanners
             ├── cpu_manager.rs         # CPPC2 Topology, Live Per-Core Load, Process Watchdog
             ├── gpu_interrupts.rs      # PCI Enum, PCIe link, MSI Mode, IRQ Affinity, ReBAR, HAGS
+            ├── nic_tuner.rs           # NIC Advanced Flags, Pure CfgMgr32 Reconnect, MMCSS Gaming Profile
+            ├── power_plan.rs          # Native powrprof.dll Power Plans, USB Suspend, PCIe ASPM, Core Parking
+            ├── net_probe.rs           # Native Win32 iphlpapi.dll ICMP ping & jitter probe
             └── memory_timer.rs        # GlobalMemory + PDH, Standby Purge, Timer Resolution
 ```
 
 ### Persistence Layout (`%LOCALAPPDATA%\ApexCore\`)
 
-* `backups/baseline.json` — Immutable first-seen original Windows Registry values for 1-click full revert.
+* `backups/baseline.json` — Immutable, atomically written first-seen original Windows Registry values (preserving raw `REG_*` types) for 1-click full revert.
 * `backups/power_baseline.json` — Original Windows power-plan GUID and AC value indices (USB Suspend, PCIe ASPM, Core Parking).
-* `backups/desired_tweaks.json` — Applied Registry and Power AC tweaks tracked by Config Drift Guardian.
 * `backups/snapshot_YYYYMMDD_HHMMSS.json` — Timestamped pre-mutation snapshots.
 * `backups/audit_log.jsonl` — Append-only structured audit log of every Dry-Run and Live action (rotated above 512 KB to latest 500 entries).
+* `desired_tweaks.json` — Atomically persisted Registry and Power AC tweaks tracked by Config Drift Guardian (`%LOCALAPPDATA%\ApexCore\desired_tweaks.json`).
+* `updates/` — Staged installer downloads verified by FIPS 180-4 SHA-256 before and inside `--apex-update-helper`.
 * `settings.json` — Persisted UI/behavior preferences, global hotkey, exclusions, and `onboarding_completed`.
 * `sessions.json` — Recent completed Live Boost session summaries (up to 20 records).
 * `watchdog_rules.json` — Persisted Process Watchdog rules and presets.

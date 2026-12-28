@@ -239,6 +239,16 @@
         background: linear-gradient(90deg, rgba(17, 21, 32, 0) 0%, rgba(17, 21, 32, 0.92) 100%);
       }
     }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+      .card:hover, .btn:active { transform: none; }
+    }
   </style>
 </head>
 <body>
@@ -321,9 +331,9 @@
         </div>
 
         <div class="tour-tabs" role="tablist" aria-label="Visual tour">
-          <button type="button" class="tour-tab" role="tab" id="tab-overview" aria-selected="true" aria-controls="tour-panel" data-slide="overview" data-i18n="tab_overview">Overview &amp; Boost</button>
-          <button type="button" class="tour-tab" role="tab" id="tab-bench" aria-selected="false" aria-controls="tour-panel" data-slide="bench" data-i18n="tab_bench">Hardware Benchmarks</button>
-          <button type="button" class="tour-tab" role="tab" id="tab-ru" aria-selected="false" aria-controls="tour-panel" data-slide="ru" data-i18n="tab_ru">Russian Interface</button>
+          <button type="button" class="tour-tab" role="tab" id="tab-overview" aria-selected="true" tabindex="0" aria-controls="tour-panel" data-slide="overview" data-i18n="tab_overview">Overview &amp; Boost</button>
+          <button type="button" class="tour-tab" role="tab" id="tab-bench" aria-selected="false" tabindex="-1" aria-controls="tour-panel" data-slide="bench" data-i18n="tab_bench">Hardware Benchmarks</button>
+          <button type="button" class="tour-tab" role="tab" id="tab-ru" aria-selected="false" tabindex="-1" aria-controls="tour-panel" data-slide="ru" data-i18n="tab_ru">Russian Interface</button>
         </div>
 
         <div class="tour-panel" id="tour-panel" role="tabpanel" aria-labelledby="tab-overview">
@@ -334,7 +344,7 @@
           </div>
           <div class="tour-caption">
             <h3 id="tour-cap-title">Overview &amp; Boost</h3>
-            <p id="tour-cap-desc">One-click Boost with Desktop (0.5 ms) / Laptop (1.0 ms) profiles, Autopilot, Silent mode, live CPU/RAM/Timer telemetry, and 9/9 audit status pill.</p>
+            <p id="tour-cap-desc">One-click Boost with Desktop (0.5 ms) / Laptop (1.0 ms) profiles, Autopilot, Silent mode, live CPU/RAM/Timer telemetry, and 16/16 audit status pill.</p>
           </div>
         </div>
       </div>
@@ -563,24 +573,18 @@
     (function () {
       var slides = {
         overview: {
-          altEn: "ApexCore overview and one-click Boost dashboard",
-          altRu: "Обзор и панель Boost в ApexCore",
           titleEn: "Overview & Boost",
           titleRu: "Обзор и Boost",
           descEn: "One-click Boost with Desktop (0.5 ms) / Laptop (1.0 ms) profiles, Autopilot, Silent mode, live CPU/RAM/Timer telemetry, and 16/16 audit status pill.",
           descRu: "Режим Boost в один клик с профилями ПК (0.5 мс) / Ноутбук (1.0 мс), автопилотом, тихим режимом, телеметрией CPU/RAM/таймера и статусом аудита 16/16."
         },
         bench: {
-          altEn: "ApexCore hardware benchmarks comparison chart",
-          altRu: "График аппаратных бенчмарков ApexCore",
           titleEn: "Hardware Benchmarks",
           titleRu: "Аппаратные бенчмарки",
           descEn: "3-trial median comparison measured on Ryzen 7 7700 + RTX 4060 Ti showing P99 latency, frame jitter, 1% Low FPS, and pure physical core gains.",
           descRu: "Медиана по 3 прогонам на Ryzen 7 7700 + RTX 4060 Ti: задержка P99, джиттер кадров, 1% Low FPS и прирост на физических ядрах."
         },
         ru: {
-          altEn: "ApexCore Russian interface preview",
-          altRu: "Интерфейс ApexCore на английском языке",
           titleEn: "Russian Interface",
           titleRu: "Английский интерфейс",
           descEn: "Full instant EN / RU localization built directly into the app (--lang=en / --lang=ru), covering every audit check, tooltip, and Safety Vault log.",
@@ -694,7 +698,9 @@
         document.getElementById("tour-cap-desc").textContent = currentLang === "ru" ? s.descRu : s.descEn;
         document.getElementById("tour-panel").setAttribute("aria-labelledby", "tab-" + id);
         document.querySelectorAll(".tour-tab").forEach(function (btn) {
-          btn.setAttribute("aria-selected", btn.getAttribute("data-slide") === id ? "true" : "false");
+          var isSel = btn.getAttribute("data-slide") === id;
+          btn.setAttribute("aria-selected", isSel ? "true" : "false");
+          btn.setAttribute("tabindex", isSel ? "0" : "-1");
         });
       }
 
@@ -745,8 +751,22 @@
         });
       });
 
-      document.querySelectorAll(".tour-tab").forEach(function (btn) {
+      var tourTabs = Array.prototype.slice.call(document.querySelectorAll(".tour-tab"));
+      tourTabs.forEach(function (btn, idx) {
         btn.addEventListener("click", function () { applySlide(btn.getAttribute("data-slide")); });
+        btn.addEventListener("keydown", function (e) {
+          var nextIdx = -1;
+          if (e.key === "ArrowRight") nextIdx = (idx + 1) % tourTabs.length;
+          else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tourTabs.length) % tourTabs.length;
+          else if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = tourTabs.length - 1;
+          if (nextIdx !== -1) {
+            e.preventDefault();
+            var nextBtn = tourTabs[nextIdx];
+            applySlide(nextBtn.getAttribute("data-slide"));
+            nextBtn.focus();
+          }
+        });
       });
       document.querySelectorAll(".lang-btn").forEach(function (btn) {
         btn.addEventListener("click", function () { applyLang(btn.getAttribute("data-lang")); });

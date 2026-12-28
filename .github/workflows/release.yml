@@ -56,12 +56,15 @@ jobs:
         run: npm run tauri -- build --target x86_64-pc-windows-msvc
 
       - name: Optional Authenticode Signing
-        if: env.WINDOWS_SIGN_PFX_B64 != ''
         shell: pwsh
         env:
           WINDOWS_SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_B64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_B64)) {
+            Write-Host "Skipping Authenticode signing (WINDOWS_SIGN_PFX_B64 secret not configured)."
+            exit 0
+          }
           $pfxPath = Join-Path $env:RUNNER_TEMP "apexcore-codesign.pfx"
           try {
             [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_B64))

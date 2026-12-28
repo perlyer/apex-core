@@ -32,7 +32,7 @@ import {
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
 import { APEX_EASE, APEX_SPRING, AnimatedModal } from "../components/UiMotion";
 import { useLang } from "../lib/i18n";
-import { api, isTauriRuntime } from "../lib/tauri";
+import { api } from "../lib/tauri";
 import type {
   AppSettings,
   BoostStatusReport,
@@ -70,6 +70,10 @@ interface DashboardPageProps {
   openBenchSignal?: number;
   openHistorySignal?: number;
   openRadarSignal?: number;
+  onConsumeAuditSignal?: () => void;
+  onConsumeBenchSignal?: () => void;
+  onConsumeHistorySignal?: () => void;
+  onConsumeRadarSignal?: () => void;
   onDismissLastSession: () => void;
   onToggleGamingMode: () => Promise<void>;
   onSwitchToLiveAndBoost: () => Promise<void>;
@@ -113,6 +117,54 @@ const PIPELINE_STAGES = [
   },
 ];
 
+function OffloadActionButtons({
+  isOffloaded,
+  isBusy,
+  canRestore,
+  onOffload,
+  onRestore,
+  t,
+}: {
+  isOffloaded: boolean;
+  isBusy: boolean;
+  canRestore: boolean;
+  onOffload: () => void;
+  onRestore: () => void;
+  t: (en: string, ru: string) => string;
+}) {
+  if (isOffloaded) {
+    return (
+      <>
+        <span className="px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-200 text-[11px] font-mono">
+          EcoQoS ✓
+        </span>
+        {canRestore && (
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={onRestore}
+            className="rounded border border-white/15 bg-zinc-900 px-2 py-1 text-[10.5px] font-medium text-zinc-300 hover:border-amber-500/40 hover:text-amber-200 disabled:opacity-50"
+          >
+            {isBusy ? "..." : t("Restore", "Сбросить")}
+          </button>
+        )}
+      </>
+    );
+  }
+  return (
+    <button
+      type="button"
+      disabled={isBusy}
+      onClick={onOffload}
+      className="shrink-0 rounded border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
+    >
+      {isBusy
+        ? t("Applying...", "Применение...")
+        : t("Offload / EcoQoS", "На хвост / EcoQoS")}
+    </button>
+  );
+}
+
 export function DashboardPage({
   topology,
   cpuUsage,
@@ -132,6 +184,10 @@ export function DashboardPage({
   openBenchSignal,
   openHistorySignal,
   openRadarSignal,
+  onConsumeAuditSignal,
+  onConsumeBenchSignal,
+  onConsumeHistorySignal,
+  onConsumeRadarSignal,
   onDismissLastSession,
   onToggleGamingMode,
   onSwitchToLiveAndBoost,
@@ -179,30 +235,34 @@ export function DashboardPage({
 
   useEffect(() => {
     if (openAuditSignal && openAuditSignal > 0) {
+      onConsumeAuditSignal?.();
       setAuditOpen(true);
       void onRefreshAudit();
     }
-  }, [openAuditSignal, onRefreshAudit]);
+  }, [openAuditSignal, onConsumeAuditSignal, onRefreshAudit]);
 
   useEffect(() => {
     if (openBenchSignal && openBenchSignal > 0) {
+      onConsumeBenchSignal?.();
       void handleStartBenchmark();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openBenchSignal]);
+  }, [openBenchSignal, onConsumeBenchSignal]);
 
   useEffect(() => {
     if (openHistorySignal && openHistorySignal > 0) {
+      onConsumeHistorySignal?.();
       setHistoryOpen(true);
     }
-  }, [openHistorySignal]);
+  }, [openHistorySignal, onConsumeHistorySignal]);
 
   useEffect(() => {
     if (openRadarSignal && openRadarSignal > 0) {
+      onConsumeRadarSignal?.();
       void openRadar();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openRadarSignal]);
+  }, [openRadarSignal, onConsumeRadarSignal]);
 
   async function refreshRadar(silent = false) {
     if (!silent) {
@@ -319,6 +379,7 @@ export function DashboardPage({
   }, [gamingModeActive, boostReport?.session_stats?.boost_started_at_unix]);
 
   async function handleStartBenchmark() {
+    if (benchRunning) return;
     setBenchOpen(true);
     setBenchRunning(true);
     setBenchError(null);
@@ -472,29 +533,17 @@ export function DashboardPage({
       ].join(",")
     );
     const csv = [header, ...rows].join("\n");
-    if (isTauriRuntime()) {
-      try {
-        await api.saveTextFile(
-          t("Export Session History CSV", "Экспорт истории сессий CSV"),
-          "apexcore-sessions.csv",
-          "CSV File",
-          "csv",
-          csv
-        );
-      } catch {
-        // ignore save dialog errors
-      }
-      return;
+    try {
+      await api.saveTextFile(
+        t("Export Session History CSV", "Экспорт истории сессий CSV"),
+        "apexcore-sessions.csv",
+        "CSV File",
+        "csv",
+        csv
+      );
+    } catch {
+      // ignore save dialog errors
     }
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "apexcore-sessions.csv";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
   }
 
   async function handleReapplyDriftClick() {
@@ -518,7 +567,7 @@ export function DashboardPage({
   }
 
   return (
-    <div className="min-h-full flex flex-col justify-between gap-4 py-1">
+    <div className="min-h-full min-w-0 flex flex-col justify-between gap-4 py-1">
       {/* Config Drift Guardian Banner */}
       <AnimatePresence>
         {configDrift.length > 0 && (
@@ -614,7 +663,7 @@ export function DashboardPage({
       </AnimatePresence>
 
       {/* Main Hero Area — ambient glow clipped in inner layer so content never clips at 960x640 */}
-      <div className="relative flex-1 rounded-2xl border border-white/[0.08] bg-[#0e1015] apex-dot-grid flex flex-col items-center justify-center p-4 lg:p-6">
+      <div className="relative flex-1 min-w-0 rounded-2xl border border-white/[0.08] bg-[#0e1015] apex-dot-grid flex flex-col items-center justify-center p-4 lg:p-6">
         <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl flex items-center justify-center">
           <motion.div
             animate={{
@@ -633,7 +682,7 @@ export function DashboardPage({
           />
         </div>
 
-        <div className="relative z-10 flex flex-col items-center text-center max-w-3xl w-full">
+        <div className="relative z-10 flex flex-col items-center text-center max-w-3xl w-full min-w-0">
           <div className="flex items-center gap-2 mb-3.5">
             <span
               className={`apex-micro-badge px-2.5 py-1 rounded-full border flex items-center gap-1.5 transition-colors duration-300 ${
@@ -774,7 +823,7 @@ export function DashboardPage({
           </div>
 
           {/* Staged Pipeline Feedback Line */}
-          <div className="mt-3.5 h-5 flex items-center justify-center overflow-hidden">
+          <div className="mt-3.5 min-h-5 flex items-center justify-center px-2">
             <AnimatePresence mode="wait" initial={false}>
               {isBusy && optimizingPhase !== null ? (
                 <motion.span
@@ -901,20 +950,20 @@ export function DashboardPage({
                 initial={{ opacity: 0, y: 4 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 4 }}
-                className="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-[11px]"
+                className="mt-2.5 w-full max-w-full min-w-0 flex flex-wrap items-center justify-center gap-2 text-[11px]"
               >
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#101116] px-2.5 py-0.5 font-mono text-zinc-300">
-                  <Clock className="h-3 w-3 text-zinc-400" />
-                  <span>
+                <span className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#101116] px-2.5 py-0.5 font-mono text-zinc-300">
+                  <Clock className="h-3 w-3 text-zinc-400 shrink-0" />
+                  <span className="truncate">
                     {t("Session", "Сессия")} {formatDurationMMSS(sessionElapsedSecs)} ·{" "}
                     {t("Games:", "Игр:")} {sessionStats?.games_boosted_count ?? 0} · Standby:{" "}
                     {sessionStats?.standby_reclaimed_mb ?? 0} {t("MB", "МБ")}
                   </span>
                 </span>
                 {boostReport?.active_game_profile && (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/45 bg-indigo-500/15 px-2.5 py-0.5 font-mono text-indigo-200">
-                    <Zap className="h-3 w-3 text-indigo-400" />
-                    <span>
+                  <span className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-full border border-indigo-500/45 bg-indigo-500/15 px-2.5 py-0.5 font-mono text-indigo-200">
+                    <Zap className="h-3 w-3 text-indigo-400 shrink-0" />
+                    <span className="truncate">
                       {boostReport.active_game_profile.exe_name}
                       {boostReport.active_game_profile.timer_ms_override != null
                         ? ` · ${boostReport.active_game_profile.timer_ms_override.toFixed(3)} ms`
@@ -933,10 +982,10 @@ export function DashboardPage({
                 {boostedGames.map((exe) => (
                   <span
                     key={exe}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-emerald-200"
+                    className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-emerald-200"
                   >
-                    <Gamepad2 className="h-3 w-3 text-emerald-400" />
-                    <span>
+                    <Gamepad2 className="h-3 w-3 text-emerald-400 shrink-0" />
+                    <span className="truncate">
                       {t("Game:", "Игра:")} {exe} ({topology?.has_vcache_ccd ? "X3D" : "Pure Phys"})
                     </span>
                   </span>
@@ -944,22 +993,22 @@ export function DashboardPage({
                 {protectedGames.map((exe) => (
                   <span
                     key={`ac-${exe}`}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/40 bg-violet-500/10 px-2.5 py-0.5 font-mono text-violet-200"
+                    className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-full border border-violet-500/40 bg-violet-500/10 px-2.5 py-0.5 font-mono text-violet-200"
                     title={t(
                       "Anti-Cheat protected: ApexCore optimizes the OS environment without touching the game process",
                       "Защищено античитом: ApexCore оптимизирует окружение ОС, не трогая процесс игры"
                     )}
                   >
-                    <Shield className="h-3 w-3 text-violet-400" />
-                    <span>
+                    <Shield className="h-3 w-3 text-violet-400 shrink-0" />
+                    <span className="truncate">
                       {exe} · {t("Anti-Cheat Safe", "Античит")}
                     </span>
                   </span>
                 ))}
                 {offloadedApps.length > 0 && (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-500/35 bg-blue-500/10 px-2.5 py-0.5 font-mono text-blue-200">
-                    <Sparkles className="h-3 w-3 text-blue-400" />
-                    <span>
+                  <span className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-full border border-blue-500/35 bg-blue-500/10 px-2.5 py-0.5 font-mono text-blue-200">
+                    <Sparkles className="h-3 w-3 text-blue-400 shrink-0" />
+                    <span className="truncate">
                       {t("Offloaded:", "Фон разгружен:")} {offloadedApps.slice(0, 3).join(", ")}
                       {offloadedApps.length > 3 ? ` +${offloadedApps.length - 3}` : ""}
                     </span>
@@ -970,8 +1019,8 @@ export function DashboardPage({
           </AnimatePresence>
 
           {/* Profile Switcher Row (Above Secondary Controls) */}
-          <div className="mt-4 flex items-center justify-center">
-            <div className="inline-flex items-center rounded-full border border-white/10 bg-[#101116] p-0.5 text-[11.5px]">
+          <div className="mt-4 max-w-full flex items-center justify-center">
+            <div className="max-w-full inline-flex flex-wrap items-center justify-center rounded-full border border-white/10 bg-[#101116] p-0.5 text-[11.5px]">
               {(
                 [
                   { id: "esports", label: t("Desktop · 0.5 ms", "ПК · 0.5 мс"), icon: Monitor },
@@ -1220,8 +1269,8 @@ export function DashboardPage({
       </div>
 
       {/* Minimalist Real Hardware Strip + Quick Diagnostics */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11.5px] font-mono text-zinc-500">
-        <span className="truncate max-w-md">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11.5px] font-mono text-zinc-500 min-w-0">
+        <span className="truncate min-w-0 max-w-full md:max-w-md">
           {topology?.brand_name ?? "CPU"} · {primaryGpu?.name ?? "GPU"} ·{" "}
           {memory ? `${Math.round(memory.total_mb / 1024)} GB RAM` : "RAM"}
         </span>
@@ -1349,46 +1398,54 @@ export function DashboardPage({
           </div>
 
           <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-            {(systemAudit?.items ?? []).map((item) => (
-              <div
-                key={item.id}
-                className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3 flex items-center justify-between gap-3"
-              >
-                <div className="flex items-start gap-2.5 min-w-0">
-                  {item.status === "ok" ? (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
-                  ) : item.status === "warn" ? (
-                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
-                  ) : (
-                    <Info className="h-4 w-4 text-blue-400 shrink-0 mt-0.5" />
-                  )}
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-zinc-100">
-                      {isEn ? item.title_en : item.title_ru}
-                    </div>
-                    <div className="text-[11px] text-zinc-400 mt-0.5">
-                      {isEn ? item.detail_en : item.detail_ru}
+            {(systemAudit?.items ?? []).length === 0 ? (
+              <div className="py-8 text-center text-xs text-zinc-500 border border-dashed border-white/[0.08] rounded-lg">
+                {systemAudit === null
+                  ? t("Running system readiness checks...", "Выполняется аудит системы...")
+                  : t("No audit checks available.", "Нет доступных проверок аудита.")}
+              </div>
+            ) : (
+              (systemAudit?.items ?? []).map((item) => (
+                <div
+                  key={item.id}
+                  className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3 flex items-center justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {item.status === "ok" ? (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+                    ) : item.status === "warn" ? (
+                      <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <Info className="h-4 w-4 text-blue-400 shrink-0 mt-0.5" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-zinc-100 break-words">
+                        {isEn ? item.title_en : item.title_ru}
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-0.5 break-words">
+                        {isEn ? item.detail_en : item.detail_ru}
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                {item.fix_action && (
-                  <button
-                    type="button"
-                    disabled={fixingId === item.id}
-                    onClick={() =>
-                      void handleAuditFix(item.id, item.fix_action!, item.fix_target)
-                    }
-                    className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-blue-500/45 bg-blue-500/15 px-2.5 py-1 text-[11px] font-semibold text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
-                  >
-                    <Wrench className="h-3 w-3" />
-                    <span>
-                      {fixingId === item.id ? t("Fixing...", "Примен...") : t("Fix", "Исправить")}
-                    </span>
-                  </button>
-                )}
-              </div>
-            ))}
+                  {item.fix_action && (
+                    <button
+                      type="button"
+                      disabled={fixingAll || fixingId !== null}
+                      onClick={() =>
+                        void handleAuditFix(item.id, item.fix_action!, item.fix_target)
+                      }
+                      className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-blue-500/45 bg-blue-500/15 px-2.5 py-1 text-[11px] font-semibold text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
+                    >
+                      <Wrench className="h-3 w-3" />
+                      <span>
+                        {fixingId === item.id ? t("Fixing...", "Примен...") : t("Fix", "Исправить")}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
           </div>
         </div>
       </AnimatedModal>
@@ -1506,8 +1563,9 @@ export function DashboardPage({
                 </span>
                 <button
                   type="button"
+                  disabled={benchRunning}
                   onClick={() => void handleStartBenchmark()}
-                  className="inline-flex items-center gap-1 rounded border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-xs text-blue-200 hover:bg-blue-500/25"
+                  className="inline-flex items-center gap-1 rounded border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-xs text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
                 >
                   <RefreshCw className="h-3 w-3" />
                   <span>{t("Run Again", "Повторить")}</span>
@@ -1841,6 +1899,7 @@ export function DashboardPage({
                   )}
                 </span>
               </div>
+              <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
               {conflicts.map((c) => {
                 const isOffloaded = Boolean(
                   c.is_offloaded || noisyProcs.some((p) => p.pid === c.pid && p.is_offloaded)
@@ -1858,7 +1917,7 @@ export function DashboardPage({
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="font-semibold text-zinc-100">{c.product_name}</span>
-                      <span className="font-mono text-[10px] text-zinc-400">
+                      <span className="font-mono text-[10px] text-zinc-400 break-all">
                         {c.exe_name} · PID {c.pid}
                       </span>
                       <span
@@ -1879,38 +1938,19 @@ export function DashboardPage({
                     </div>
                   </div>
                   <div className="shrink-0 flex items-center gap-1.5">
-                    {isOffloaded ? (
-                      <>
-                        <span className="px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-200 text-[11px] font-mono">
-                          EcoQoS ✓
-                        </span>
-                        {onRestoreProcess && (
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleRadarRestore(c.pid, c.exe_name)}
-                            className="rounded border border-white/15 bg-zinc-900 px-2 py-1 text-[10.5px] font-medium text-zinc-300 hover:border-amber-500/40 hover:text-amber-200 disabled:opacity-50"
-                          >
-                            {isBusy ? "..." : t("Restore", "Сбросить")}
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleRadarOffload(c.pid, c.exe_name)}
-                        className="shrink-0 rounded border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
-                      >
-                        {isBusy
-                          ? t("Applying...", "Применение...")
-                          : t("Offload / EcoQoS", "На хвост / EcoQoS")}
-                      </button>
-                    )}
+                    <OffloadActionButtons
+                      isOffloaded={isOffloaded}
+                      isBusy={isBusy}
+                      canRestore={Boolean(onRestoreProcess)}
+                      onOffload={() => void handleRadarOffload(c.pid, c.exe_name)}
+                      onRestore={() => void handleRadarRestore(c.pid, c.exe_name)}
+                      t={t}
+                    />
                   </div>
                 </div>
                 );
               })}
+              </div>
             </div>
           )}
 
@@ -1923,7 +1963,7 @@ export function DashboardPage({
               {t("No heavy background apps detected.", "Тяжёлых фоновых процессов не обнаружено.")}
             </div>
           ) : (
-            <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+            <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
               {noisyProcs.map((proc) => {
                 const isBusy = radarBusyPid === proc.pid;
                 return (
@@ -1952,34 +1992,14 @@ export function DashboardPage({
                     >
                       {proc.is_excluded ? t("Protected", "Защищено") : t("Protect", "Защитить")}
                     </button>
-                    {proc.is_offloaded ? (
-                      <>
-                        <span className="px-2 py-1 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-200 text-[11px] font-mono">
-                          EcoQoS ✓
-                        </span>
-                        {onRestoreProcess && (
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleRadarRestore(proc.pid, proc.name)}
-                            className="rounded border border-white/15 bg-zinc-900 px-2 py-1 text-[10.5px] font-medium text-zinc-300 hover:border-amber-500/40 hover:text-amber-200 disabled:opacity-50"
-                          >
-                            {isBusy ? "..." : t("Restore", "Сбросить")}
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleRadarOffload(proc.pid, proc.name)}
-                        className="rounded border border-blue-500/40 bg-blue-500/15 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-50"
-                      >
-                        {isBusy
-                          ? t("Applying...", "Применение...")
-                          : t("Offload / EcoQoS", "На хвост / EcoQoS")}
-                      </button>
-                    )}
+                    <OffloadActionButtons
+                      isOffloaded={proc.is_offloaded}
+                      isBusy={isBusy}
+                      canRestore={Boolean(onRestoreProcess)}
+                      onOffload={() => void handleRadarOffload(proc.pid, proc.name)}
+                      onRestore={() => void handleRadarRestore(proc.pid, proc.name)}
+                      t={t}
+                    />
                   </div>
                 </div>
                 );

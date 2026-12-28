@@ -1,23 +1,28 @@
 use chrono::Local;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use windows::core::{w, PCWSTR};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_SUCCESS, HANDLE, HWND,
+    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, HWND, WAIT_OBJECT_0,
 };
 use windows::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
@@ -32,9 +37,93 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MAX_IN_MEMORY_LOGS: usize = 500;
 const MAX_AUDIT_LOG_BYTES: u64 = 512 * 1024;
+const MAX_REG_ENUM_ITEMS: u32 = 16_384;
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn random_hex_128() -> String {
+    let mut parts = [0u64; 2];
+    for slot in &mut parts {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.write_u64(ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed));
+        if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            h.write_u128(dur.as_nanos());
+        }
+        *slot = h.finish();
+    }
+    format!("{:016x}{:016x}", parts[0], parts[1])
+}
+
+pub fn write_json_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent dir for {}: {e}", path.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("state.json");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to create temp file {}: {e}", tmp_path.display()))?;
+        f.write_all(content)
+            .map_err(|e| format!("Failed to write temp file {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("Failed to sync temp file {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to atomically replace {}: {err}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn encode_base64_custom(bytes: &[u8], url_safe: bool, pad: bool) -> String {
+    const STD_TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL_TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let table = if url_safe { URL_TABLE } else { STD_TABLE };
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(table[((n >> 18) & 63) as usize] as char);
+        out.push(table[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(table[((n >> 6) & 63) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(table[(n & 63) as usize] as char);
+        } else if pad {
+            out.push('=');
+        }
+    }
+    out
 }
 
 pub fn validate_snapshot_filename(filename: &str) -> Result<(), String> {
@@ -115,13 +204,93 @@ impl RegistryHive {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", content = "value")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LosslessU64(u64);
+
+impl Serialize for LosslessU64 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for LosslessU64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct QwordVisitor;
+        impl<'de> serde::de::Visitor<'de> for QwordVisitor {
+            type Value = LosslessU64;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a u64 integer or decimal/hex string")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(LosslessU64(v))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u64::try_from(v)
+                    .map(LosslessU64)
+                    .map_err(|_| E::custom(format!("negative QWORD value: {v}")))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                let trimmed = s.trim();
+                let parsed = if let Some(hex) = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                {
+                    u64::from_str_radix(hex, 16)
+                } else {
+                    trimmed.parse::<u64>()
+                };
+                parsed
+                    .map(LosslessU64)
+                    .map_err(|e| E::custom(format!("invalid QWORD string '{s}': {e}")))
+            }
+        }
+        deserializer.deserialize_any(QwordVisitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryValueData {
     Dword(u32),
     Qword(u64),
     Binary(Vec<u8>),
     String(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value")]
+enum WireRegistryValueData {
+    Dword(u32),
+    Qword(LosslessU64),
+    Binary(Vec<u8>),
+    String(String),
+}
+
+impl Serialize for RegistryValueData {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::Dword(v) => WireRegistryValueData::Dword(*v),
+            Self::Qword(v) => WireRegistryValueData::Qword(LosslessU64(*v)),
+            Self::Binary(b) => WireRegistryValueData::Binary(b.clone()),
+            Self::String(s) => WireRegistryValueData::String(s.clone()),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RegistryValueData {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = WireRegistryValueData::deserialize(deserializer)?;
+        Ok(match wire {
+            WireRegistryValueData::Dword(v) => Self::Dword(v),
+            WireRegistryValueData::Qword(LosslessU64(v)) => Self::Qword(v),
+            WireRegistryValueData::Binary(b) => Self::Binary(b),
+            WireRegistryValueData::String(s) => Self::String(s),
+        })
+    }
 }
 
 impl RegistryValueData {
@@ -157,6 +326,8 @@ pub struct RegistryBackupEntry {
     pub value_name: String,
     pub existed: bool,
     pub original_value: Option<RegistryValueData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_raw_type: Option<u32>,
     pub captured_at: String,
     pub description: String,
 }
@@ -368,12 +539,14 @@ impl SafetyVault {
         if inner.power_baseline.iter().any(|e| e.id == entry.id) {
             return Ok(());
         }
-        let _ = fs::create_dir_all(&inner.backups_dir);
-        inner.power_baseline.push(entry);
-        let json = serde_json::to_string_pretty(&inner.power_baseline)
+        let mut next = inner.power_baseline.clone();
+        next.push(entry);
+        let json = serde_json::to_string_pretty(&next)
             .map_err(|e| format!("Failed to serialize power_baseline.json: {e}"))?;
-        fs::write(&inner.power_baseline_path, json)
-            .map_err(|e| format!("Failed to write power_baseline.json: {e}"))
+        write_json_atomic(&inner.power_baseline_path, json.as_bytes())
+            .map_err(|e| format!("Failed to write power_baseline.json: {e}"))?;
+        inner.power_baseline = next;
+        Ok(())
     }
 
     pub fn get_power_baseline(&self) -> Vec<PowerSettingBackupEntry> {
@@ -382,8 +555,8 @@ impl SafetyVault {
 
     pub fn clear_power_baseline(&self) -> Result<(), String> {
         let mut inner = lock_or_recover(&self.inner);
+        write_json_atomic(&inner.power_baseline_path, b"[]")?;
         inner.power_baseline.clear();
-        let _ = fs::write(&inner.power_baseline_path, "[]");
         Ok(())
     }
 
@@ -463,7 +636,19 @@ impl SafetyVault {
         value_name: &str,
         description: &str,
     ) -> Result<RegistryBackupEntry, String> {
-        let current = read_registry_value_raw(hive, subkey, value_name)?;
+        let current = read_registry_value_with_type(hive, subkey, value_name)?;
+        let (existed, original_value, original_raw_type) = match current {
+            Some((val, raw_type)) => {
+                let preserve_type =
+                    matches!(val, RegistryValueData::Binary(_)) && raw_type != REG_BINARY.0;
+                (
+                    true,
+                    Some(val),
+                    if preserve_type { Some(raw_type) } else { None },
+                )
+            }
+            None => (false, None, None),
+        };
         let entry = RegistryBackupEntry {
             id: format!(
                 "{}\\{}\\{}",
@@ -474,8 +659,9 @@ impl SafetyVault {
             hive,
             subkey: subkey.to_string(),
             value_name: value_name.to_string(),
-            existed: current.is_some(),
-            original_value: current,
+            existed,
+            original_value,
+            original_raw_type,
             captured_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             description: description.to_string(),
         };
@@ -500,18 +686,20 @@ impl SafetyVault {
         let mut inner = lock_or_recover(&self.inner);
         let _ = fs::create_dir_all(&inner.backups_dir);
 
+        let mut next_baseline = inner.baseline.clone();
         let mut baseline_dirty = false;
         for entry in &entries {
-            if !inner.baseline.iter().any(|e| e.id == entry.id) {
-                inner.baseline.push(entry.clone());
+            if !next_baseline.iter().any(|e| e.id == entry.id) {
+                next_baseline.push(entry.clone());
                 baseline_dirty = true;
             }
         }
         if baseline_dirty {
-            let baseline_json = serde_json::to_string_pretty(&inner.baseline)
+            let baseline_json = serde_json::to_string_pretty(&next_baseline)
                 .map_err(|e| format!("Failed to serialize baseline: {e}"))?;
-            fs::write(&inner.baseline_path, baseline_json)
+            write_json_atomic(&inner.baseline_path, baseline_json.as_bytes())
                 .map_err(|e| format!("Failed to write baseline.json: {e}"))?;
+            inner.baseline = next_baseline;
         }
 
         let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
@@ -545,7 +733,7 @@ impl SafetyVault {
 
         let snap_json = serde_json::to_string_pretty(&snapshot)
             .map_err(|e| format!("Failed to serialize snapshot: {e}"))?;
-        fs::write(&snap_path, snap_json)
+        write_json_atomic(&snap_path, snap_json.as_bytes())
             .map_err(|e| format!("Failed to write snapshot file: {e}"))?;
 
         Ok(filename)
@@ -587,20 +775,30 @@ impl SafetyVault {
         let needs_admin = writes.iter().any(|(hive, ..)| *hive == RegistryHive::Hklm);
         if needs_admin && !self.is_admin() {
             let msg = "Administrator privileges required to modify HKLM registry keys. Enable Dry-Run Mode or Relaunch as Administrator.".to_string();
-            self.record_log(
-                module,
-                action,
-                snapshot_description,
-                false,
-                false,
-                msg.clone(),
-            );
+            let log_target = if writes.len() == 1 {
+                format!("{}\\{}\\{}", writes[0].0.as_str(), writes[0].1, writes[0].2)
+            } else {
+                snapshot_description.to_string()
+            };
+            self.record_log(module, action, &log_target, false, false, msg.clone());
             return Err(msg);
         }
 
         let mut backup_entries = Vec::with_capacity(writes.len());
         for (hive, subkey, value_name, _, desc) in writes {
-            let current = read_registry_value_raw(*hive, subkey, value_name)?;
+            let current = read_registry_value_with_type(*hive, subkey, value_name)?;
+            let (existed, original_value, original_raw_type) = match current {
+                Some((val, raw_type)) => {
+                    let preserve_type =
+                        matches!(val, RegistryValueData::Binary(_)) && raw_type != REG_BINARY.0;
+                    (
+                        true,
+                        Some(val),
+                        if preserve_type { Some(raw_type) } else { None },
+                    )
+                }
+                None => (false, None, None),
+            };
             backup_entries.push(RegistryBackupEntry {
                 id: format!(
                     "{}\\{}\\{}",
@@ -611,8 +809,9 @@ impl SafetyVault {
                 hive: *hive,
                 subkey: (*subkey).to_string(),
                 value_name: (*value_name).to_string(),
-                existed: current.is_some(),
-                original_value: current,
+                existed,
+                original_value,
+                original_raw_type,
                 captured_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                 description: (*desc).to_string(),
             });
@@ -655,61 +854,12 @@ impl SafetyVault {
         new_value: RegistryValueData,
         description: &str,
     ) -> Result<bool, String> {
-        let dry_run = self.is_dry_run();
-        let full_path = format!("{}\\{}\\{}", hive.as_str(), subkey, value_name);
-
-        if dry_run {
-            let current_preview = read_registry_value_raw(hive, subkey, value_name)
-                .ok()
-                .flatten()
-                .map(|v| v.display_summary())
-                .unwrap_or_else(|| "<not set>".to_string());
-            self.record_log(
-                module,
-                action,
-                &full_path,
-                true,
-                true,
-                format!(
-                    "[SIMULATED] Would backup current ({}) and set {}",
-                    current_preview,
-                    new_value.display_summary()
-                ),
-            );
-            return Ok(true);
-        }
-
-        if hive == RegistryHive::Hklm && !self.is_admin() {
-            let msg = "Administrator privileges required to modify HKLM registry keys. Enable Dry-Run Mode or Relaunch as Administrator.".to_string();
-            self.record_log(module, action, &full_path, false, false, msg.clone());
-            return Err(msg);
-        }
-
-        let backup = self.capture_registry_before_write(hive, subkey, value_name, description)?;
-        match write_registry_value_raw(hive, subkey, value_name, &new_value) {
-            Ok(()) => {
-                self.record_log(
-                    module,
-                    action,
-                    &full_path,
-                    false,
-                    true,
-                    format!(
-                        "Backed up ({}) and wrote {}",
-                        backup
-                            .original_value
-                            .map(|v| v.display_summary())
-                            .unwrap_or_else(|| "<not set>".to_string()),
-                        new_value.display_summary()
-                    ),
-                );
-                Ok(false)
-            }
-            Err(err) => {
-                self.record_log(module, action, &full_path, false, false, err.clone());
-                Err(err)
-            }
-        }
+        self.write_registry_batch_guarded(
+            module,
+            action,
+            description,
+            &[(hive, subkey, value_name, new_value, description)],
+        )
     }
 
     pub fn delete_registry_guarded(
@@ -853,11 +1003,12 @@ impl SafetyVault {
 
             if entry.existed {
                 if let Some(orig) = &entry.original_value {
-                    match write_registry_value_raw(
+                    match write_registry_value_with_type(
                         entry.hive,
                         &entry.subkey,
                         &entry.value_name,
                         orig,
+                        entry.original_raw_type,
                     ) {
                         Ok(()) => {
                             restored_count += 1;
@@ -928,7 +1079,7 @@ fn rewrite_audit_log_locked(path: &Path, logs: &VecDeque<AuditLogEntry>) {
             content.push('\n');
         }
     }
-    let _ = fs::write(path, content);
+    let _ = write_json_atomic(path, content.as_bytes());
 }
 
 pub fn consume_reveal_flag(base_dir: &Path) -> bool {
@@ -1268,15 +1419,32 @@ fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
     Some(xml_unescape(xml[start..end].trim()))
 }
 
+pub fn is_task_xml_enabled(xml: &str) -> bool {
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<Enabled>") {
+        let after = &rest[pos + "<Enabled>".len()..];
+        let Some(end) = after.find("</Enabled>") else {
+            break;
+        };
+        if after[..end].trim().eq_ignore_ascii_case("false") {
+            return false;
+        }
+        rest = &after[end + "</Enabled>".len()..];
+    }
+    true
+}
+
 pub fn parse_task_xml_info(xml: &str) -> (bool, Option<String>) {
     let elevated = extract_xml_tag_value(xml, "RunLevel")
         .map(|v| v.eq_ignore_ascii_case("HighestAvailable"))
         .unwrap_or(false);
-    let command = extract_xml_tag_value(xml, "Command").filter(|s| !s.is_empty());
+    let command = extract_xml_tag_value(xml, "Command")
+        .map(|s| s.trim().trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty());
     (elevated, command)
 }
 
-fn query_scheduled_task_info() -> Option<(bool, Option<String>)> {
+fn query_scheduled_task_info() -> Option<(bool, bool, Option<String>)> {
     let out = Command::new("schtasks.exe")
         .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -1286,13 +1454,15 @@ fn query_scheduled_task_info() -> Option<(bool, Option<String>)> {
         return None;
     }
     let xml = decode_oem_or_utf8(&out.stdout);
-    Some(parse_task_xml_info(&xml))
+    let enabled = is_task_xml_enabled(&xml);
+    let (elevated, target) = parse_task_xml_info(&xml);
+    Some((enabled, elevated, target))
 }
 
 pub fn get_autostart_status() -> AutostartStatus {
-    if let Some((elevated, target)) = query_scheduled_task_info() {
+    if let Some((enabled, elevated, target)) = query_scheduled_task_info() {
         return AutostartStatus {
-            enabled: true,
+            enabled,
             elevated_task: elevated,
             method: "task_scheduler".to_string(),
             target_path: target,
@@ -1322,18 +1492,22 @@ pub fn get_autostart_status() -> AutostartStatus {
     }
 }
 
-pub fn get_autostart_enabled() -> bool {
-    get_autostart_status().enabled
-}
-
-fn write_utf16_le_bom(path: &Path, content: &str) -> Result<(), String> {
+fn write_utf16_le_bom_new(path: &Path, content: &str) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(2 + content.len() * 2);
     bytes.push(0xFF);
     bytes.push(0xFE);
     for unit in content.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    fs::write(path, bytes).map_err(|e| format!("Failed to write task XML: {e}"))
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("Failed to create task XML {}: {e}", path.display()))?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("Failed to write task XML: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("Failed to sync task XML: {e}"))
 }
 
 pub fn run_elevated_process(exe: &str, params: &str, timeout_ms: u32) -> Result<u32, String> {
@@ -1353,7 +1527,13 @@ pub fn run_elevated_process(exe: &str, params: &str, timeout_ms: u32) -> Result<
         if sei.hProcess.is_invalid() || sei.hProcess.0.is_null() {
             return Err("Elevated process handle was not returned.".to_string());
         }
-        let _ = WaitForSingleObject(sei.hProcess, timeout_ms);
+        let wait_status = WaitForSingleObject(sei.hProcess, timeout_ms);
+        if wait_status != WAIT_OBJECT_0 {
+            let _ = CloseHandle(sei.hProcess);
+            return Err(format!(
+                "Elevated process did not finish within timeout ({timeout_ms} ms)."
+            ));
+        }
         let mut exit_code = 1u32;
         let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
         let _ = CloseHandle(sei.hProcess);
@@ -1457,9 +1637,10 @@ impl SafetyVault {
 
             let xml_content =
                 build_autostart_task_xml(&exe_str, &dir_str, &current_windows_user_id());
-            let xml_path =
-                std::env::temp_dir().join(format!("ApexCore_autostart_{}.xml", std::process::id()));
-            write_utf16_le_bom(&xml_path, &xml_content)?;
+            let xml_dir = self.base_dir();
+            let _ = fs::create_dir_all(&xml_dir);
+            let xml_path = xml_dir.join(format!("autostart_{}.xml", random_hex_128()));
+            write_utf16_le_bom_new(&xml_path, &xml_content)?;
             let create_res = run_schtasks_create(&xml_path, self.is_admin());
             let _ = fs::remove_file(&xml_path);
             if let Err(err) = create_res {
@@ -1562,11 +1743,144 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn read_registry_value_raw(
+pub fn enumerate_registry_subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>, String> {
+    let wide = to_wide_null(subkey);
+    unsafe {
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey);
+        if status != ERROR_SUCCESS {
+            return Err(format!("RegOpenKeyExW failed for {}", subkey));
+        }
+
+        let mut out = Vec::new();
+        let mut index = 0u32;
+        while index < MAX_REG_ENUM_ITEMS {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let enum_status = RegEnumKeyExW(
+                hkey,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                None,
+            );
+            if enum_status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if enum_status == ERROR_SUCCESS {
+                out.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
+            } else if enum_status != ERROR_MORE_DATA {
+                break;
+            }
+            index += 1;
+        }
+        let _ = RegCloseKey(hkey);
+        Ok(out)
+    }
+}
+
+pub fn enumerate_registry_values(
+    root: HKEY,
+    subkey: &str,
+    max_data_len: usize,
+) -> Vec<(String, u32, Vec<u8>)> {
+    let wide = to_wide_null(subkey);
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut data_buf = vec![0u8; max_data_len];
+        let mut index = 0u32;
+        while index < MAX_REG_ENUM_ITEMS {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let mut val_type = 0u32;
+            let mut data_len = data_buf.len() as u32;
+            let status = if max_data_len > 0 {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    Some(&mut val_type),
+                    Some(data_buf.as_mut_ptr()),
+                    Some(&mut data_len),
+                )
+            } else {
+                RegEnumValueW(
+                    hkey,
+                    index,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    Some(&mut val_type),
+                    None,
+                    None,
+                )
+            };
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_SUCCESS {
+                let name = String::from_utf16_lossy(&name_buf[..name_len as usize])
+                    .trim()
+                    .to_string();
+                if !name.is_empty() {
+                    let slice_len = if max_data_len > 0 {
+                        (data_len as usize).min(data_buf.len())
+                    } else {
+                        0
+                    };
+                    out.push((name, val_type, data_buf[..slice_len].to_vec()));
+                }
+            } else if status != ERROR_MORE_DATA {
+                break;
+            }
+            index += 1;
+        }
+        let _ = RegCloseKey(hkey);
+        out
+    }
+}
+
+pub fn registry_key_exists(root: HKEY, subkey: &str) -> bool {
+    let wide = to_wide_null(subkey);
+    unsafe {
+        let mut hkey = HKEY::default();
+        let ok =
+            RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) == ERROR_SUCCESS;
+        if ok {
+            let _ = RegCloseKey(hkey);
+        }
+        ok
+    }
+}
+
+pub fn read_reg_string(hive: RegistryHive, subkey: &str, value_name: &str) -> Option<String> {
+    match read_registry_value_raw(hive, subkey, value_name) {
+        Ok(Some(RegistryValueData::String(s))) => Some(s),
+        _ => None,
+    }
+}
+
+pub fn read_reg_u32(hive: RegistryHive, subkey: &str, value_name: &str) -> Option<u32> {
+    match read_registry_value_raw(hive, subkey, value_name) {
+        Ok(Some(RegistryValueData::Dword(v))) => Some(v),
+        _ => None,
+    }
+}
+
+fn read_registry_value_with_type(
     hive: RegistryHive,
     subkey: &str,
     value_name: &str,
-) -> Result<Option<RegistryValueData>, String> {
+) -> Result<Option<(RegistryValueData, u32)>, String> {
     let subkey_w = to_wide_null(subkey);
     let value_w = to_wide_null(value_name);
 
@@ -1664,15 +1978,24 @@ pub fn read_registry_value_raw(
             _ => RegistryValueData::Binary(buf),
         };
 
-        Ok(Some(parsed))
+        Ok(Some((parsed, val_type.0)))
     }
 }
 
-pub fn write_registry_value_raw(
+pub fn read_registry_value_raw(
+    hive: RegistryHive,
+    subkey: &str,
+    value_name: &str,
+) -> Result<Option<RegistryValueData>, String> {
+    Ok(read_registry_value_with_type(hive, subkey, value_name)?.map(|(val, _)| val))
+}
+
+fn write_registry_value_with_type(
     hive: RegistryHive,
     subkey: &str,
     value_name: &str,
     data: &RegistryValueData,
+    raw_type_override: Option<u32>,
 ) -> Result<(), String> {
     let subkey_w = to_wide_null(subkey);
     let value_w = to_wide_null(value_name);
@@ -1702,7 +2025,10 @@ pub fn write_registry_value_raw(
         let (reg_type, bytes): (REG_VALUE_TYPE, Vec<u8>) = match data {
             RegistryValueData::Dword(v) => (REG_DWORD, v.to_le_bytes().to_vec()),
             RegistryValueData::Qword(v) => (REG_QWORD, v.to_le_bytes().to_vec()),
-            RegistryValueData::Binary(b) => (REG_BINARY, b.clone()),
+            RegistryValueData::Binary(b) => (
+                raw_type_override.map(REG_VALUE_TYPE).unwrap_or(REG_BINARY),
+                b.clone(),
+            ),
             RegistryValueData::String(s) => {
                 let wide = to_wide_null(s);
                 let mut raw = Vec::with_capacity(wide.len() * 2);
@@ -1727,6 +2053,15 @@ pub fn write_registry_value_raw(
         }
         Ok(())
     }
+}
+
+pub fn write_registry_value_raw(
+    hive: RegistryHive,
+    subkey: &str,
+    value_name: &str,
+    data: &RegistryValueData,
+) -> Result<(), String> {
+    write_registry_value_with_type(hive, subkey, value_name, data, None)
 }
 
 pub fn delete_registry_value_raw(
@@ -1798,6 +2133,7 @@ mod tests {
             value_name: "MSISupported".into(),
             existed: true,
             original_value: Some(RegistryValueData::Dword(0)),
+            original_raw_type: None,
             captured_at: "2026-12-06 12:00:00".into(),
             description: "Original".into(),
         };
@@ -1813,6 +2149,7 @@ mod tests {
             value_name: "MSISupported".into(),
             existed: true,
             original_value: Some(RegistryValueData::Dword(1)),
+            original_raw_type: None,
             captured_at: "2026-12-06 12:05:00".into(),
             description: "Modified".into(),
         };
@@ -1912,5 +2249,27 @@ mod tests {
         let (elevated, cmd) = parse_task_xml_info(&xml);
         assert!(elevated);
         assert_eq!(cmd.as_deref(), Some(r"G:\Apps & Tools\ApexCore.exe"));
+        assert!(is_task_xml_enabled(&xml));
+
+        let disabled_xml = xml.replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        assert!(!is_task_xml_enabled(&disabled_xml));
+        let quoted_xml = xml.replace(
+            "<Command>G:\\Apps &amp; Tools\\ApexCore.exe</Command>",
+            "<Command>&quot;G:\\Apps &amp; Tools\\ApexCore.exe&quot;</Command>",
+        );
+        let (_, quoted_cmd) = parse_task_xml_info(&quoted_xml);
+        assert_eq!(quoted_cmd.as_deref(), Some(r"G:\Apps & Tools\ApexCore.exe"));
+    }
+
+    #[test]
+    fn qword_serializes_losslessly_and_deserializes_numbers_or_strings() {
+        let val = RegistryValueData::Qword(u64::MAX);
+        let json = serde_json::to_string(&val).unwrap();
+        assert_eq!(json, r#"{"kind":"Qword","value":"18446744073709551615"}"#);
+        let from_str: RegistryValueData = serde_json::from_str(&json).unwrap();
+        assert_eq!(from_str, val);
+        let from_num: RegistryValueData =
+            serde_json::from_str(r#"{"kind":"Qword","value":42}"#).unwrap();
+        assert_eq!(from_num, RegistryValueData::Qword(42));
     }
 }

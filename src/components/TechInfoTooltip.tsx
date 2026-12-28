@@ -2,7 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { Info, ShieldCheck, X } from "lucide-react";
-import { APEX_EASE } from "./UiMotion";
+import { APEX_EASE, registerOverlayEscape } from "./UiMotion";
+import { useLang } from "../lib/i18n";
 
 export interface TechInfoSpec {
   title: string;
@@ -11,31 +12,47 @@ export interface TechInfoSpec {
   safetyNote: string;
 }
 
-const POPOVER_WIDTH = 320;
+const POPOVER_MAX_WIDTH = 320;
 const EDGE_MARGIN = 12;
 
 export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
+  const { t } = useLang();
   const [open, setOpen] = useState(false);
-  const [coords, setCoords] = useState<{ top: number; left: number; openAbove: boolean }>({
+  const [coords, setCoords] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+    openAbove: boolean;
+  }>({
     top: 0,
     left: 0,
+    width: POPOVER_MAX_WIDTH,
+    maxHeight: 420,
     openAbove: false,
   });
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
 
+  const closeAndRestoreFocus = useCallback(() => {
+    setOpen(false);
+    btnRef.current?.focus();
+  }, []);
+
   const reposition = useCallback(() => {
     const btn = btnRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const popH = popRef.current?.offsetHeight ?? 200;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const width = Math.min(POPOVER_MAX_WIDTH, Math.max(220, vw - EDGE_MARGIN * 2));
+    const maxHeight = Math.max(160, vh - EDGE_MARGIN * 2);
+    const popH = Math.min(popRef.current?.offsetHeight ?? 200, maxHeight);
 
     // Keep clear of the left sidebar (224px) whenever viewport permits.
-    const minLeft = vw >= 820 ? Math.min(236, vw - POPOVER_WIDTH - EDGE_MARGIN) : EDGE_MARGIN;
-    const maxLeft = Math.max(EDGE_MARGIN, vw - POPOVER_WIDTH - EDGE_MARGIN);
-    const desiredLeft = rect.right - POPOVER_WIDTH;
+    const minLeft = vw >= 820 ? Math.min(236, vw - width - EDGE_MARGIN) : EDGE_MARGIN;
+    const maxLeft = Math.max(EDGE_MARGIN, vw - width - EDGE_MARGIN);
+    const desiredLeft = rect.right - width;
     const left = Math.max(minLeft, Math.min(desiredLeft, maxLeft));
 
     const spaceBelow = vh - rect.bottom - EDGE_MARGIN;
@@ -44,7 +61,7 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
     const rawTop = openAbove ? rect.top - popH - 8 : rect.bottom + 8;
     const top = Math.max(EDGE_MARGIN, Math.min(rawTop, Math.max(EDGE_MARGIN, vh - popH - EDGE_MARGIN)));
 
-    setCoords({ top, left, openAbove });
+    setCoords({ top, left, width, maxHeight, openAbove });
   }, []);
 
   useLayoutEffect(() => {
@@ -56,28 +73,36 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
 
   useEffect(() => {
     if (!open) return;
+    const unregisterEsc = registerOverlayEscape(closeAndRestoreFocus);
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (btnRef.current?.contains(target)) return;
       if (popRef.current?.contains(target)) return;
       setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+    const onScroll = (e: Event) => {
+      if (popRef.current && e.target instanceof Node && popRef.current.contains(e.target)) {
+        return;
+      }
+      setOpen(false);
     };
-    const onScrollOrResize = () => setOpen(false);
+    const onResize = () => reposition();
 
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("resize", onScrollOrResize);
-    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
+      unregisterEsc();
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("resize", onScrollOrResize);
-      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
     };
-  }, [open]);
+  }, [open, closeAndRestoreFocus, reposition]);
+
+  const specTriggerLabel = t(
+    "Zero-Placebo Technical Specification",
+    "Техническая спецификация Zero-Placebo"
+  );
 
   return (
     <div className="relative inline-flex items-center">
@@ -90,15 +115,17 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        title="Zero-Placebo Technical Specification"
+        title={specTriggerLabel}
+        aria-label={specTriggerLabel}
         aria-expanded={open}
+        aria-haspopup="dialog"
         className={`inline-flex h-5 w-5 items-center justify-center rounded-full border bg-zinc-900 ${
           open
             ? "border-blue-500/70 text-blue-300 shadow-[0_0_10px_rgba(59,130,246,0.25)]"
             : "border-zinc-700/80 text-zinc-400 hover:border-blue-500/60 hover:text-blue-300"
         }`}
       >
-        <Info className="h-3 w-3" />
+        <Info className="h-3 w-3" aria-hidden="true" />
       </motion.button>
 
       {typeof document !== "undefined" &&
@@ -107,6 +134,8 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
             {open && (
               <motion.div
                 ref={popRef}
+                role="dialog"
+                aria-label={spec.title}
                 initial={{ opacity: 0, y: coords.openAbove ? 6 : -6, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: coords.openAbove ? 4 : -4, scale: 0.96 }}
@@ -116,24 +145,25 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
                   position: "fixed",
                   top: coords.top,
                   left: coords.left,
-                  width: POPOVER_WIDTH,
+                  width: coords.width,
+                  maxHeight: coords.maxHeight,
                 }}
-                className="z-[90] rounded-xl border border-zinc-700 bg-[#15151b] p-3.5 text-left shadow-2xl shadow-black/80"
+                className="z-[90] overflow-y-auto overscroll-contain rounded-xl border border-zinc-700 bg-[#15151b] p-3.5 text-left shadow-2xl shadow-black/80"
               >
                 <div className="flex items-start justify-between gap-2 border-b border-white/[0.08] pb-2">
                   <div>
                     <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-400">
-                      Zero-Placebo Spec
+                      {t("Zero-Placebo Spec", "Спецификация Zero-Placebo")}
                     </div>
                     <div className="text-xs font-semibold text-zinc-100 mt-0.5">{spec.title}</div>
                   </div>
                   <button
                     type="button"
-                    aria-label="Close"
-                    onClick={() => setOpen(false)}
+                    aria-label={t("Close", "Закрыть")}
+                    onClick={closeAndRestoreFocus}
                     className="text-zinc-500 hover:text-zinc-200 rounded p-0.5 hover:bg-white/10"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                 </div>
 
@@ -143,7 +173,7 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
                     {spec.apiOrKey}
                   </div>
                   <div className="flex items-start gap-1.5 text-emerald-400/90">
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
                     <span>{spec.safetyNote}</span>
                   </div>
                 </div>

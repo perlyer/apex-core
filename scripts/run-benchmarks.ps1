@@ -88,7 +88,101 @@ public static class ApexCoreBenchmarkRunner {
         return acc;
     }
 
-    private static int _stopContention = 0;
+    private static double ComputeStdDev(double[] values, out double mean) {
+        double sum = 0;
+        for (int i = 0; i < values.Length; i++) sum += values[i];
+        mean = sum / values.Length;
+
+        double sqDiff = 0;
+        for (int i = 0; i < values.Length; i++) {
+            double diff = values[i] - mean;
+            sqDiff += diff * diff;
+        }
+        return Math.Sqrt(sqDiff / values.Length);
+    }
+
+    private sealed class ContentionLoadScope : IDisposable {
+        private readonly Process _proc;
+        private readonly ProcessPriorityClass _prevProcPrio;
+        private readonly ThreadPriority _prevThreadPrio;
+        private readonly List<Thread> _workers;
+        private readonly CountdownEvent _ready;
+        private UIntPtr _prevAff = UIntPtr.Zero;
+        private int _stop = 0;
+        private bool _timerSet = false;
+        private bool _disposed = false;
+
+        public ContentionLoadScope(
+            bool optimized,
+            int burnerThreads,
+            ulong renderMask,
+            ulong offloadMask,
+            int settleMs
+        ) {
+            _proc = Process.GetCurrentProcess();
+            _prevProcPrio = _proc.PriorityClass;
+            _prevThreadPrio = Thread.CurrentThread.Priority;
+            UIntPtr allMask = new UIntPtr(unchecked((ulong)_proc.ProcessorAffinity.ToInt64()));
+            _workers = new List<Thread>(burnerThreads);
+            _ready = new CountdownEvent(burnerThreads);
+
+            try {
+                if (optimized) {
+                    _proc.PriorityClass = ProcessPriorityClass.High;
+                    SetHalfMsTimer(true);
+                    _timerSet = true;
+                }
+
+                for (int w = 0; w < burnerThreads; w++) {
+                    Thread t = new Thread(delegate() {
+                        if (optimized) {
+                            SetThreadAffinityMask(GetCurrentThread(), new UIntPtr(offloadMask));
+                            Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+                        }
+                        _ready.Signal();
+                        double dummy = 1.0;
+                        while (Volatile.Read(ref _stop) == 0) {
+                            dummy = BurnWork(120000);
+                        }
+                        GC.KeepAlive(dummy);
+                    });
+                    t.IsBackground = true;
+                    t.Start();
+                    _workers.Add(t);
+                }
+                _ready.Wait();
+                Thread.Sleep(settleMs);
+
+                if (optimized) {
+                    _prevAff = SetThreadAffinityMask(GetCurrentThread(), new UIntPtr(renderMask));
+                    Thread.CurrentThread.Priority = ThreadPriority.Highest;
+                } else {
+                    _prevAff = SetThreadAffinityMask(GetCurrentThread(), allMask);
+                }
+            } catch {
+                Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose() {
+            if (_disposed) return;
+            _disposed = true;
+            Thread.CurrentThread.Priority = _prevThreadPrio;
+            if (_prevAff != UIntPtr.Zero) {
+                SetThreadAffinityMask(GetCurrentThread(), _prevAff);
+            }
+            Volatile.Write(ref _stop, 1);
+            for (int i = 0; i < _workers.Count; i++) {
+                _workers[i].Join(1000);
+            }
+            _ready.Dispose();
+            if (_timerSet) {
+                SetHalfMsTimer(false);
+            }
+            try { _proc.PriorityClass = _prevProcPrio; } catch { }
+        }
+    }
 
     public static FramePacingMetrics MeasureContentionPacing(
         bool optimized,
@@ -97,58 +191,17 @@ public static class ApexCoreBenchmarkRunner {
         ulong renderMask,
         ulong offloadMask
     ) {
-        Volatile.Write(ref _stopContention, 0);
-        Process proc = Process.GetCurrentProcess();
-        ProcessPriorityClass prevProcPrio = proc.PriorityClass;
-        UIntPtr allMask = new UIntPtr(0xFFFFFFFFUL);
+        double[] frameTimes = new double[frames];
+        Stopwatch totalSw;
 
-        List<Thread> workers = new List<Thread>(burnerThreads);
-        CountdownEvent ready = new CountdownEvent(burnerThreads);
-
-        try {
-            if (optimized) {
-                proc.PriorityClass = ProcessPriorityClass.High;
-                SetHalfMsTimer(true);
-            }
-
-            for (int w = 0; w < burnerThreads; w++) {
-                Thread t = new Thread(delegate() {
-                    if (optimized) {
-                        SetThreadAffinityMask(GetCurrentThread(), new UIntPtr(offloadMask));
-                        Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
-                    }
-                    ready.Signal();
-                    double dummy = 1.0;
-                    while (Volatile.Read(ref _stopContention) == 0) {
-                        dummy = BurnWork(120000);
-                    }
-                    GC.KeepAlive(dummy);
-                });
-                t.IsBackground = true;
-                t.Start();
-                workers.Add(t);
-            }
-            ready.Wait();
-            Thread.Sleep(60);
-
-            double[] frameTimes = new double[frames];
-            UIntPtr prevAff = UIntPtr.Zero;
-            ThreadPriority prevThreadPrio = Thread.CurrentThread.Priority;
-
-            if (optimized) {
-                prevAff = SetThreadAffinityMask(GetCurrentThread(), new UIntPtr(renderMask));
-                Thread.CurrentThread.Priority = ThreadPriority.Highest;
-            } else {
-                prevAff = SetThreadAffinityMask(GetCurrentThread(), allMask);
-            }
-
+        using (new ContentionLoadScope(optimized, burnerThreads, renderMask, offloadMask, 60)) {
             // Warmup 25 iterations
             for (int i = 0; i < 25; i++) {
                 double d = BurnWork(220000);
                 GC.KeepAlive(d);
             }
 
-            Stopwatch totalSw = Stopwatch.StartNew();
+            totalSw = Stopwatch.StartNew();
             Stopwatch frameSw = new Stopwatch();
             double blackhole = 0;
             for (int f = 0; f < frames; f++) {
@@ -160,54 +213,34 @@ public static class ApexCoreBenchmarkRunner {
             }
             totalSw.Stop();
             GC.KeepAlive(blackhole);
-
-            Thread.CurrentThread.Priority = prevThreadPrio;
-            if (prevAff != UIntPtr.Zero) {
-                SetThreadAffinityMask(GetCurrentThread(), prevAff);
-            }
-
-            double[] sorted = new double[frames];
-            Array.Copy(frameTimes, sorted, frames);
-            Array.Sort(sorted); // ascending ms; slowest frames are at the end
-
-            double sum = 0;
-            for (int i = 0; i < frames; i++) sum += frameTimes[i];
-            double mean = sum / frames;
-
-            double sqDiff = 0;
-            for (int i = 0; i < frames; i++) {
-                double diff = frameTimes[i] - mean;
-                sqDiff += diff * diff;
-            }
-            double stdDev = Math.Sqrt(sqDiff / frames);
-
-            int onePctCount = Math.Max(1, (int)Math.Ceiling(frames * 0.01));
-            double onePctSum = 0;
-            for (int i = frames - onePctCount; i < frames; i++) onePctSum += sorted[i];
-            double onePctAvgMs = onePctSum / onePctCount;
-
-            int pointOneCount = Math.Max(1, (int)Math.Ceiling(frames * 0.001));
-            double pointOneSum = 0;
-            for (int i = frames - pointOneCount; i < frames; i++) pointOneSum += sorted[i];
-            double pointOneAvgMs = pointOneSum / pointOneCount;
-
-            FramePacingMetrics m;
-            m.Frames = frames;
-            m.AvgFrameMs = mean;
-            m.AvgFps = frames / (totalSw.Elapsed.TotalSeconds);
-            m.OnePctLowFps = 1000.0 / Math.Max(0.01, onePctAvgMs);
-            m.PointOnePctLowFps = 1000.0 / Math.Max(0.01, pointOneAvgMs);
-            m.MaxSpikeMs = sorted[frames - 1];
-            m.JitterStdDevMs = stdDev;
-            return m;
-        } finally {
-            Volatile.Write(ref _stopContention, 1);
-            for (int i = 0; i < workers.Count; i++) {
-                workers[i].Join(1000);
-            }
-            SetHalfMsTimer(false);
-            try { proc.PriorityClass = prevProcPrio; } catch { }
         }
+
+        double[] sorted = new double[frames];
+        Array.Copy(frameTimes, sorted, frames);
+        Array.Sort(sorted); // ascending ms; slowest frames are at the end
+
+        double mean;
+        double stdDev = ComputeStdDev(frameTimes, out mean);
+
+        int onePctCount = Math.Max(1, (int)Math.Ceiling(frames * 0.01));
+        double onePctSum = 0;
+        for (int i = frames - onePctCount; i < frames; i++) onePctSum += sorted[i];
+        double onePctAvgMs = onePctSum / onePctCount;
+
+        int pointOneCount = Math.Max(1, (int)Math.Ceiling(frames * 0.001));
+        double pointOneSum = 0;
+        for (int i = frames - pointOneCount; i < frames; i++) pointOneSum += sorted[i];
+        double pointOneAvgMs = pointOneSum / pointOneCount;
+
+        FramePacingMetrics m;
+        m.Frames = frames;
+        m.AvgFrameMs = mean;
+        m.AvgFps = frames / (totalSw.Elapsed.TotalSeconds);
+        m.OnePctLowFps = 1000.0 / Math.Max(0.01, onePctAvgMs);
+        m.PointOnePctLowFps = 1000.0 / Math.Max(0.01, pointOneAvgMs);
+        m.MaxSpikeMs = sorted[frames - 1];
+        m.JitterStdDevMs = stdDev;
+        return m;
     }
 
     private static int _stopSibling = 0;
@@ -228,7 +261,7 @@ public static class ApexCoreBenchmarkRunner {
             GC.KeepAlive(dummy);
         });
 
-        UIntPtr targetMask = purePhysical ? new UIntPtr(renderMask) : new UIntPtr(renderMask);
+        UIntPtr targetMask = new UIntPtr(renderMask);
         UIntPtr prev = UIntPtr.Zero;
         try {
             if (!purePhysical) {
@@ -266,51 +299,12 @@ public static class ApexCoreBenchmarkRunner {
         ulong renderMask,
         ulong offloadMask
     ) {
-        Volatile.Write(ref _stopContention, 0);
-        Process proc = Process.GetCurrentProcess();
-        ProcessPriorityClass prevProcPrio = proc.PriorityClass;
-        UIntPtr allMask = new UIntPtr(0xFFFFFFFFUL);
-        UIntPtr prevAff = UIntPtr.Zero;
-        ThreadPriority prevThreadPrio = Thread.CurrentThread.Priority;
-        List<Thread> workers = new List<Thread>(burnerThreads);
-        CountdownEvent ready = new CountdownEvent(burnerThreads);
+        double[] vals = new double[samples];
+        TimerSnapshot snap;
 
-        try {
-            if (optimized) {
-                proc.PriorityClass = ProcessPriorityClass.High;
-                SetHalfMsTimer(true);
-            }
+        using (new ContentionLoadScope(optimized, burnerThreads, renderMask, offloadMask, 50)) {
+            snap = QueryTimer();
 
-            for (int w = 0; w < burnerThreads; w++) {
-                Thread t = new Thread(delegate() {
-                    if (optimized) {
-                        SetThreadAffinityMask(GetCurrentThread(), new UIntPtr(offloadMask));
-                        Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
-                    }
-                    ready.Signal();
-                    double dummy = 1.0;
-                    while (Volatile.Read(ref _stopContention) == 0) {
-                        dummy = BurnWork(120000);
-                    }
-                    GC.KeepAlive(dummy);
-                });
-                t.IsBackground = true;
-                t.Start();
-                workers.Add(t);
-            }
-            ready.Wait();
-            Thread.Sleep(50);
-
-            if (optimized) {
-                prevAff = SetThreadAffinityMask(GetCurrentThread(), new UIntPtr(renderMask));
-                Thread.CurrentThread.Priority = ThreadPriority.Highest;
-            } else {
-                prevAff = SetThreadAffinityMask(GetCurrentThread(), allMask);
-            }
-
-            TimerSnapshot snap = QueryTimer();
-
-            double[] vals = new double[samples];
             Stopwatch sw = new Stopwatch();
             for (int i = 0; i < samples; i++) {
                 sw.Restart();
@@ -318,42 +312,22 @@ public static class ApexCoreBenchmarkRunner {
                 sw.Stop();
                 vals[i] = sw.Elapsed.TotalMilliseconds;
             }
-
-            Thread.CurrentThread.Priority = prevThreadPrio;
-            if (prevAff != UIntPtr.Zero) {
-                SetThreadAffinityMask(GetCurrentThread(), prevAff);
-            }
-
-            double[] sorted = new double[samples];
-            Array.Copy(vals, sorted, samples);
-            Array.Sort(sorted);
-
-            double sum = 0;
-            for (int i = 0; i < samples; i++) sum += vals[i];
-            double mean = sum / samples;
-
-            double sq = 0;
-            for (int i = 0; i < samples; i++) {
-                double d = vals[i] - mean;
-                sq += d * d;
-            }
-
-            int p99Idx = Math.Min(samples - 1, (int)Math.Floor(samples * 0.99));
-
-            WakeupMetrics wm;
-            wm.QueryTimerMs = snap.CurrentMs;
-            wm.AvgWakeupMs = mean;
-            wm.P99WakeupMs = sorted[p99Idx];
-            wm.StdDevMs = Math.Sqrt(sq / samples);
-            return wm;
-        } finally {
-            Volatile.Write(ref _stopContention, 1);
-            for (int i = 0; i < workers.Count; i++) {
-                workers[i].Join(1000);
-            }
-            SetHalfMsTimer(false);
-            try { proc.PriorityClass = prevProcPrio; } catch { }
         }
+
+        double[] sorted = new double[samples];
+        Array.Copy(vals, sorted, samples);
+        Array.Sort(sorted);
+
+        double mean;
+        double stdDev = ComputeStdDev(vals, out mean);
+        int p99Idx = Math.Min(samples - 1, (int)Math.Floor(samples * 0.99));
+
+        WakeupMetrics wm;
+        wm.QueryTimerMs = snap.CurrentMs;
+        wm.AvgWakeupMs = mean;
+        wm.P99WakeupMs = sorted[p99Idx];
+        wm.StdDevMs = stdDev;
+        return wm;
     }
 }
 "@
@@ -383,17 +357,26 @@ $logicalCount = [int]$cpuInfo.NumberOfLogicalProcessors
 $timerSpec = [ApexCoreBenchmarkRunner]::QueryTimer()
 
 # Choose golden physical non-Core-0 mask (Core #1 or #2 = logical 2 or 4)
-# Offload mask targets upper logical half (last 4 logical threads if >= 8)
-$renderBit = if ($logicalCount -ge 6) { 4 } else { 2 }
-$renderMask = [uint64](1 -shl $renderBit)
-$siblingMask = [uint64](1 -shl ($renderBit + 1))
+# Offload mask targets upper logical half without overlapping renderMask
+$renderBit = if ($logicalCount -ge 6) { 4 } elseif ($logicalCount -ge 4) { 2 } else { 0 }
+$renderMask = [uint64]([uint64]1 -shl $renderBit)
+$siblingBit = if ($logicalCount -gt ($renderBit + 1)) { $renderBit + 1 } else { $renderBit }
+$siblingMask = [uint64]([uint64]1 -shl $siblingBit)
 
-$offloadStart = [Math]::Max(2, [int]($logicalCount / 2))
+$offloadStart = [Math]::Max(1, [int]($logicalCount / 2))
 [uint64]$offloadMask = 0
 for ($i = $offloadStart; $i -lt [Math]::Min($logicalCount, 64); $i++) {
-    $offloadMask = $offloadMask -bor ([uint64]1 -shl $i)
+    if ($i -ne $renderBit) {
+        $offloadMask = $offloadMask -bor ([uint64]1 -shl $i)
+    }
 }
-if ($offloadMask -eq 0) { $offloadMask = [uint64]2 }
+if (($offloadMask -band $renderMask) -ne 0) {
+    $offloadMask = [uint64]($offloadMask -bxor $renderMask)
+}
+if ($offloadMask -eq 0) {
+    $fallbackBit = if ($renderBit -gt 0) { 0 } elseif ($logicalCount -ge 2) { 1 } else { 0 }
+    $offloadMask = [uint64]([uint64]1 -shl $fallbackBit)
+}
 
 Write-Host ""
 Write-Host "=== ApexCore Reproducible Hardware Benchmark ($Trials Trials, Median) ===" -ForegroundColor Cyan

@@ -1,9 +1,10 @@
 use crate::modules::safety_vault::{
-    read_registry_value_raw, to_wide_null, RegistryHive, RegistryValueData, SafetyVault,
+    enumerate_registry_subkeys, read_reg_string, read_reg_u32, read_registry_value_raw,
+    registry_key_exists, to_wide_null, RegistryHive, RegistryValueData, SafetyVault,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Free_Log_Conf_Handle, CM_Free_Res_Des_Handle, CM_Get_DevNode_PropertyW,
     CM_Get_First_Log_Conf, CM_Get_Next_Res_Des, CM_Get_Res_Des_Data, CM_Get_Res_Des_Data_Size,
@@ -14,6 +15,7 @@ use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName,
     DEVPROPKEY, DEVPROPTYPE, DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT32,
 };
+use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
 // WDK pciprop.h: {3AB22E31-8264-4B4E-9AF5-A8D2D8E33E62}
 const PCI_DEVPROP_GUID: windows::core::GUID =
@@ -33,11 +35,6 @@ const DEVPKEY_PCI_MAX_LINK_SPEED: DEVPROPKEY = DEVPROPKEY {
 const DEVPKEY_PCI_MAX_LINK_WIDTH: DEVPROPKEY = DEVPROPKEY {
     fmtid: PCI_DEVPROP_GUID,
     pid: 12,
-};
-use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_READ,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,7 +64,9 @@ pub struct PciDeviceInfo {
     pub message_limit: Option<u32>,
     pub device_policy: Option<u32>,
     pub assignment_mask: Option<u64>,
+    pub assignment_mask_hex: Option<String>,
     pub active_target_mask: Option<u64>,
+    pub active_target_mask_hex: Option<String>,
     pub device_priority: Option<u32>,
     pub resizable_bar_enabled: Option<bool>,
     pub largest_bar_mb: Option<u64>,
@@ -99,20 +98,20 @@ pub struct RegistryActionOutcome {
 }
 
 const PCI_ENUM_ROOT: &str = "SYSTEM\\CurrentControlSet\\Enum\\PCI";
-const HAGS_SUBKEY: &str = "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers";
-const DWM_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\DWM";
-const GAME_BAR_SUBKEY: &str = "Software\\Microsoft\\GameBar";
-const GAME_CONFIG_STORE_SUBKEY: &str = "System\\GameConfigStore";
+pub const HAGS_SUBKEY: &str = "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers";
+pub const DWM_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\DWM";
+pub const GAME_BAR_SUBKEY: &str = "Software\\Microsoft\\GameBar";
+pub const GAME_CONFIG_STORE_SUBKEY: &str = "System\\GameConfigStore";
 const GAME_DVR_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR";
 const DIRECTX_PREFS_SUBKEY: &str = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
 
 pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
-    let device_keys = enumerate_subkeys(HKEY_LOCAL_MACHINE, PCI_ENUM_ROOT)?;
+    let device_keys = enumerate_registry_subkeys(HKEY_LOCAL_MACHINE, PCI_ENUM_ROOT)?;
     let mut devices = Vec::new();
 
     for dev_key in device_keys {
         let dev_subkey = format!("{}\\{}", PCI_ENUM_ROOT, dev_key);
-        let Ok(instances) = enumerate_subkeys(HKEY_LOCAL_MACHINE, &dev_subkey) else {
+        let Ok(instances) = enumerate_registry_subkeys(HKEY_LOCAL_MACHINE, &dev_subkey) else {
             continue;
         };
 
@@ -123,11 +122,11 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
             let im_subkey = format!("{}\\Device Parameters\\Interrupt Management", inst_subkey);
             let has_im = registry_key_exists(HKEY_LOCAL_MACHINE, &im_subkey);
 
-            let class_guid = read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "ClassGUID")
+            let class_guid = read_reg_string(RegistryHive::Hklm, &inst_subkey, "ClassGUID")
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             let service =
-                read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "Service").unwrap_or_default();
+                read_reg_string(RegistryHive::Hklm, &inst_subkey, "Service").unwrap_or_default();
 
             let category = classify_pci_device(&class_guid, &service);
             if !has_im && category != PciDeviceCategory::Gpu {
@@ -149,33 +148,33 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
                 .or_else(|| {
                     read_devnode_property_string(devinst, &DEVPKEY_Device_BusReportedDeviceDesc)
                 })
-                .or_else(|| read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "FriendlyName"))
-                .or_else(|| read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "DeviceDesc"))
+                .or_else(|| read_reg_string(RegistryHive::Hklm, &inst_subkey, "FriendlyName"))
+                .or_else(|| read_reg_string(RegistryHive::Hklm, &inst_subkey, "DeviceDesc"))
                 .unwrap_or_else(|| dev_key.clone());
             let name = clean_inf_display_name(&raw_desc);
 
-            let raw_mfg = read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "Mfg")
+            let raw_mfg = read_reg_string(RegistryHive::Hklm, &inst_subkey, "Mfg")
                 .map(|m| clean_inf_display_name(&m))
                 .unwrap_or_else(|| vendor_name_from_id(&vendor_id).to_string());
 
-            let location = read_reg_string(HKEY_LOCAL_MACHINE, &inst_subkey, "LocationInformation")
+            let location = read_reg_string(RegistryHive::Hklm, &inst_subkey, "LocationInformation")
                 .map(|l| clean_inf_display_name(&l))
                 .filter(|l| !l.contains("%1") && !l.contains("%2") && !l.contains("%3"))
                 .unwrap_or_default();
 
             let msi_subkey = format!("{}\\MessageSignaledInterruptProperties", im_subkey);
             let msi_supported =
-                read_reg_u32(HKEY_LOCAL_MACHINE, &msi_subkey, "MSISupported").map(|v| v != 0);
-            let message_limit = read_reg_u32(HKEY_LOCAL_MACHINE, &msi_subkey, "MessageNumberLimit");
+                read_reg_u32(RegistryHive::Hklm, &msi_subkey, "MSISupported").map(|v| v != 0);
+            let message_limit = read_reg_u32(RegistryHive::Hklm, &msi_subkey, "MessageNumberLimit");
 
             let aff_subkey = format!("{}\\Affinity Policy", im_subkey);
-            let device_policy = read_reg_u32(HKEY_LOCAL_MACHINE, &aff_subkey, "DevicePolicy");
-            let device_priority = read_reg_u32(HKEY_LOCAL_MACHINE, &aff_subkey, "DevicePriority");
+            let device_policy = read_reg_u32(RegistryHive::Hklm, &aff_subkey, "DevicePolicy");
+            let device_priority = read_reg_u32(RegistryHive::Hklm, &aff_subkey, "DevicePriority");
             let assignment_mask =
-                read_reg_mask(HKEY_LOCAL_MACHINE, &aff_subkey, "AssignmentSetOverride");
+                read_reg_mask(RegistryHive::Hklm, &aff_subkey, "AssignmentSetOverride");
 
             let temp_subkey = format!("{}\\Affinity Policy - Temporal", im_subkey);
-            let active_target_mask = read_reg_mask(HKEY_LOCAL_MACHINE, &temp_subkey, "TargetSet");
+            let active_target_mask = read_reg_mask(RegistryHive::Hklm, &temp_subkey, "TargetSet");
 
             let name_lower = name.to_ascii_lowercase();
             let is_amd_igpu = name_lower.contains("radeon(tm) graphics")
@@ -189,7 +188,7 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
             let is_discrete_gpu = category == PciDeviceCategory::Gpu
                 && (vendor_id.eq_ignore_ascii_case("10DE")
                     || service.eq_ignore_ascii_case("nvlddmkm")
-                    || service.eq_ignore_ascii_case("igdkmdn")
+                    || (service.eq_ignore_ascii_case("igdkmdn") && !is_intel_igpu)
                     || name_lower.contains("intel(r) arc")
                     || (!is_amd_igpu && !is_intel_igpu));
 
@@ -227,7 +226,9 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
                 msi_supported,
                 message_limit,
                 device_policy,
+                assignment_mask_hex: assignment_mask.map(|m| format!("0x{:X}", m)),
                 assignment_mask,
+                active_target_mask_hex: active_target_mask.map(|m| format!("0x{:X}", m)),
                 active_target_mask,
                 device_priority,
                 resizable_bar_enabled,
@@ -293,13 +294,13 @@ pub fn read_gaming_features(devices: &[PciDeviceInfo]) -> GamingFeaturesStatus {
             (true, "Windows 11 default (Flip Model active)".into())
         };
 
-    let mpo_disabled = read_reg_u32(HKEY_LOCAL_MACHINE, DWM_SUBKEY, "OverlayTestMode") == Some(5);
+    let mpo_disabled = read_reg_u32(RegistryHive::Hklm, DWM_SUBKEY, "OverlayTestMode") == Some(5);
     let dvr_store = read_reg_u32(
-        HKEY_CURRENT_USER,
+        RegistryHive::Hkcu,
         GAME_CONFIG_STORE_SUBKEY,
         "GameDVR_Enabled",
     );
-    let app_capture = read_reg_u32(HKEY_CURRENT_USER, GAME_DVR_SUBKEY, "AppCaptureEnabled");
+    let app_capture = read_reg_u32(RegistryHive::Hkcu, GAME_DVR_SUBKEY, "AppCaptureEnabled");
     let game_dvr_enabled = dvr_store == Some(1) || app_capture == Some(1);
 
     let primary_gpu = devices.iter().find(|d| d.is_discrete_gpu).or_else(|| {
@@ -766,7 +767,7 @@ pub fn detect_resizable_bar(pnp_instance_id: &str) -> (Option<bool>, Option<u64>
                                 std::ptr::read_unaligned(buf.as_ptr() as *const MEM_LARGE_RESOURCE);
                             let h = mem.MEM_LARGE_Header;
                             if h.MLD_Alloc_End >= h.MLD_Alloc_Base {
-                                let len = h.MLD_Alloc_End - h.MLD_Alloc_Base + 1;
+                                let len = (h.MLD_Alloc_End - h.MLD_Alloc_Base).saturating_add(1);
                                 largest_bytes = largest_bytes.max(len);
                             }
                         } else if res_type == ResType_Mem
@@ -775,7 +776,7 @@ pub fn detect_resizable_bar(pnp_instance_id: &str) -> (Option<bool>, Option<u64>
                             let mem = std::ptr::read_unaligned(buf.as_ptr() as *const MEM_RESOURCE);
                             let h = mem.MEM_Header;
                             if h.MD_Alloc_End >= h.MD_Alloc_Base {
-                                let len = h.MD_Alloc_End - h.MD_Alloc_Base + 1;
+                                let len = (h.MD_Alloc_End - h.MD_Alloc_Base).saturating_add(1);
                                 largest_bytes = largest_bytes.max(len);
                             }
                         }
@@ -895,86 +896,7 @@ fn clean_inf_display_name(raw: &str) -> String {
         .to_string()
 }
 
-fn enumerate_subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>, String> {
-    let wide = to_wide_null(subkey);
-    unsafe {
-        let mut hkey = HKEY::default();
-        let status = RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey);
-        if status != ERROR_SUCCESS {
-            return Err(format!("RegOpenKeyExW failed for {}", subkey));
-        }
-
-        let mut out = Vec::new();
-        let mut index = 0u32;
-        loop {
-            let mut name_buf = [0u16; 256];
-            let mut name_len = name_buf.len() as u32;
-            let enum_status = RegEnumKeyExW(
-                hkey,
-                index,
-                PWSTR(name_buf.as_mut_ptr()),
-                &mut name_len,
-                None,
-                PWSTR::null(),
-                None,
-                None,
-            );
-            if enum_status == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            if enum_status == ERROR_SUCCESS {
-                out.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
-            }
-            index += 1;
-        }
-        let _ = RegCloseKey(hkey);
-        Ok(out)
-    }
-}
-
-fn registry_key_exists(root: HKEY, subkey: &str) -> bool {
-    let wide = to_wide_null(subkey);
-    unsafe {
-        let mut hkey = HKEY::default();
-        let ok =
-            RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) == ERROR_SUCCESS;
-        if ok {
-            let _ = RegCloseKey(hkey);
-        }
-        ok
-    }
-}
-
-fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
-    let hive = if root == HKEY_LOCAL_MACHINE {
-        RegistryHive::Hklm
-    } else {
-        RegistryHive::Hkcu
-    };
-    match read_registry_value_raw(hive, subkey, value_name) {
-        Ok(Some(RegistryValueData::String(s))) => Some(s),
-        _ => None,
-    }
-}
-
-fn read_reg_u32(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
-    let hive = if root == HKEY_LOCAL_MACHINE {
-        RegistryHive::Hklm
-    } else {
-        RegistryHive::Hkcu
-    };
-    match read_registry_value_raw(hive, subkey, value_name) {
-        Ok(Some(RegistryValueData::Dword(v))) => Some(v),
-        _ => None,
-    }
-}
-
-fn read_reg_mask(root: HKEY, subkey: &str, value_name: &str) -> Option<u64> {
-    let hive = if root == HKEY_LOCAL_MACHINE {
-        RegistryHive::Hklm
-    } else {
-        RegistryHive::Hkcu
-    };
+fn read_reg_mask(hive: RegistryHive, subkey: &str, value_name: &str) -> Option<u64> {
     match read_registry_value_raw(hive, subkey, value_name) {
         Ok(Some(RegistryValueData::Dword(v))) => Some(v as u64),
         Ok(Some(RegistryValueData::Binary(bytes))) => {

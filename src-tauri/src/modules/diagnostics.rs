@@ -2,10 +2,13 @@ use crate::modules::cpu_manager::{
     is_known_background_exe, is_known_game_exe, RunningProcessInfo, WatchdogRule,
 };
 use crate::modules::gpu_interrupts::{GamingFeaturesStatus, PciDeviceCategory, PciDeviceInfo};
-use crate::modules::memory_timer::TimerResolutionInfo;
+use crate::modules::memory_timer::{
+    nt_query_timer_resolution, nt_set_timer_resolution, TimerResolutionInfo,
+};
 use crate::modules::nic_tuner::MmcssStatus;
 use crate::modules::power_plan::BusPowerStatus;
 use crate::modules::safety_vault::{
+    encode_base64_custom, enumerate_registry_subkeys, enumerate_registry_values,
     read_registry_value_raw, to_wide_null, RegistryHive, RegistryValueData, SafetyVault,
 };
 use image::{ImageFormat, RgbaImage};
@@ -17,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, MAX_PATH};
+use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, EnumDisplaySettingsExW, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS,
@@ -26,10 +29,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_READ,
-};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -37,13 +37,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
-#[link(name = "ntdll")]
-extern "system" {
-    fn NtQueryTimerResolution(min_res: *mut u32, max_res: *mut u32, current_res: *mut u32) -> i32;
-    fn NtSetTimerResolution(desired_res: u32, set_res: u8, current_res: *mut u32) -> i32;
-}
-
 const POWER_SAVER_GUID: &str = "a1841308-3541-4fab-bc81-f71556f20b4a";
+const MAX_FS_WALK_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LatencyPassMetrics {
@@ -105,12 +100,11 @@ struct ScopedTimerHold {
 
 impl ScopedTimerHold {
     fn acquire(target_100ns: u32, restore_100ns: Option<u32>) -> Self {
-        let mut cur = 0u32;
-        let status = unsafe { NtSetTimerResolution(target_100ns, 1, &mut cur) };
+        let active = nt_set_timer_resolution(target_100ns, true).is_ok();
         Self {
             target_100ns,
             restore_100ns,
-            active: status >= 0,
+            active,
         }
     }
 }
@@ -118,26 +112,21 @@ impl ScopedTimerHold {
 impl Drop for ScopedTimerHold {
     fn drop(&mut self) {
         if self.active {
-            let mut cur = 0u32;
-            unsafe {
-                let _ = NtSetTimerResolution(self.target_100ns, 0, &mut cur);
-                if let Some(prev) = self.restore_100ns {
-                    let _ = NtSetTimerResolution(prev, 1, &mut cur);
-                }
+            let _ = nt_set_timer_resolution(self.target_100ns, false);
+            if let Some(prev) = self.restore_100ns {
+                let _ = nt_set_timer_resolution(prev, true);
             }
         }
     }
 }
 
 fn query_timer_bounds_ms() -> (f64, f64) {
-    let mut min_100ns = 156_250u32;
-    let mut max_100ns = 5_000u32;
-    let mut cur_100ns = 156_250u32;
-    let status = unsafe { NtQueryTimerResolution(&mut min_100ns, &mut max_100ns, &mut cur_100ns) };
-    if status < 0 {
-        return (15.625, 15.625);
+    match nt_query_timer_resolution() {
+        Ok((min_100ns, _max_100ns, cur_100ns)) => {
+            ((min_100ns as f64) / 10_000.0, (cur_100ns as f64) / 10_000.0)
+        }
+        Err(_) => (15.625, 15.625),
     }
-    ((min_100ns as f64) / 10_000.0, (cur_100ns as f64) / 10_000.0)
 }
 
 pub fn compute_pass_metrics(samples_ms: &[f64], timer_ms: f64) -> LatencyPassMetrics {
@@ -211,27 +200,29 @@ fn measure_sleep_1ms_pass(max_samples: usize, max_duration: Duration) -> Latency
 pub fn run_latency_benchmark(
     boost_currently_active: bool,
     restore_hold_100ns: Option<u32>,
+    allow_live_timer: bool,
 ) -> Result<LatencyBenchmarkReport, String> {
     let total_start = Instant::now();
     let (hardware_default_ms, _) = query_timer_bounds_ms();
 
     let current_pass = measure_sleep_1ms_pass(100, Duration::from_millis(1100));
 
-    let (boosted_pass, p99_speedup_x) = if !boost_currently_active && current_pass.timer_ms > 0.75 {
-        let hold = ScopedTimerHold::acquire(5_000, restore_hold_100ns);
-        std::thread::sleep(Duration::from_millis(15));
-        let boosted = measure_sleep_1ms_pass(120, Duration::from_millis(600));
-        drop(hold);
-        let ratio = if boosted.p99_ms > 0.05 {
-            (current_pass.p99_ms / boosted.p99_ms).max(0.1)
+    let (boosted_pass, p99_speedup_x) =
+        if allow_live_timer && !boost_currently_active && current_pass.timer_ms > 0.75 {
+            let hold = ScopedTimerHold::acquire(5_000, restore_hold_100ns);
+            std::thread::sleep(Duration::from_millis(15));
+            let boosted = measure_sleep_1ms_pass(120, Duration::from_millis(600));
+            drop(hold);
+            let ratio = if boosted.p99_ms > 0.05 {
+                (current_pass.p99_ms / boosted.p99_ms).max(0.1)
+            } else {
+                1.0
+            };
+            (Some(boosted), Some(ratio))
         } else {
-            1.0
+            let ratio = (hardware_default_ms / current_pass.p99_ms.max(0.05)).max(1.0);
+            (None, Some(ratio))
         };
-        (Some(boosted), Some(ratio))
-    } else {
-        let ratio = (hardware_default_ms / current_pass.p99_ms.max(0.05)).max(1.0);
-        (None, Some(ratio))
-    };
 
     Ok(LatencyBenchmarkReport {
         boost_was_active: boost_currently_active,
@@ -1083,91 +1074,6 @@ fn read_smbios_memory_summary() -> Option<SmbiosMemorySummary> {
     }
 }
 
-fn enum_reg_value_names_with_bytes(root: HKEY, subkey: &str) -> Vec<(String, Vec<u8>)> {
-    let wide = to_wide_null(subkey);
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut index = 0u32;
-        loop {
-            let mut name_buf = [0u16; 256];
-            let mut name_len = name_buf.len() as u32;
-            let mut data_buf = [0u8; 64];
-            let mut data_len = data_buf.len() as u32;
-            let status = RegEnumValueW(
-                hkey,
-                index,
-                PWSTR(name_buf.as_mut_ptr()),
-                &mut name_len,
-                None,
-                None,
-                Some(data_buf.as_mut_ptr()),
-                Some(&mut data_len),
-            );
-            if status == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            if status == ERROR_SUCCESS {
-                let name = String::from_utf16_lossy(&name_buf[..name_len as usize])
-                    .trim()
-                    .to_string();
-                if !name.is_empty() {
-                    out.push((
-                        name,
-                        data_buf[..(data_len as usize).min(data_buf.len())].to_vec(),
-                    ));
-                }
-            }
-            index += 1;
-        }
-        let _ = RegCloseKey(hkey);
-        out
-    }
-}
-
-fn enum_reg_value_names(root: HKEY, subkey: &str) -> Vec<String> {
-    let wide = to_wide_null(subkey);
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut index = 0u32;
-        loop {
-            let mut name_buf = [0u16; 256];
-            let mut name_len = name_buf.len() as u32;
-            let status = RegEnumValueW(
-                hkey,
-                index,
-                PWSTR(name_buf.as_mut_ptr()),
-                &mut name_len,
-                None,
-                None,
-                None,
-                None,
-            );
-            if status == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            if status == ERROR_SUCCESS {
-                let name = String::from_utf16_lossy(&name_buf[..name_len as usize])
-                    .trim()
-                    .to_string();
-                if !name.is_empty() {
-                    out.push(name);
-                }
-            }
-            index += 1;
-        }
-        let _ = RegCloseKey(hkey);
-        out
-    }
-}
-
 fn count_active_startup_apps() -> usize {
     const RUN_KEYS: [&str; 2] = [
         "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
@@ -1181,7 +1087,7 @@ fn count_active_startup_apps() -> usize {
     let mut disabled = HashSet::new();
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         for approved_key in APPROVED_KEYS {
-            for (name, bytes) in enum_reg_value_names_with_bytes(root, approved_key) {
+            for (name, _, bytes) in enumerate_registry_values(root, approved_key, 64) {
                 if bytes.first().is_some_and(|&b| (b & 1) == 1) {
                     disabled.insert(name.to_ascii_lowercase());
                 }
@@ -1192,7 +1098,7 @@ fn count_active_startup_apps() -> usize {
     let mut active = HashSet::new();
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         for run_key in RUN_KEYS {
-            for name in enum_reg_value_names(root, run_key) {
+            for (name, _, _) in enumerate_registry_values(root, run_key, 0) {
                 let lower = name.to_ascii_lowercase();
                 if !disabled.contains(&lower) {
                     active.insert(lower);
@@ -1349,7 +1255,28 @@ fn shader_cache_targets() -> Vec<(&'static str, &'static str, &'static str, Path
     out
 }
 
-fn dir_size_and_count(dir: &Path) -> (u64, usize) {
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_size_and_count(dir: &Path, depth: usize) -> (u64, usize) {
+    if depth > MAX_FS_WALK_DEPTH || is_symlink_or_reparse(dir) {
+        return (0, 0);
+    }
     let mut bytes = 0u64;
     let mut files = 0usize;
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1357,11 +1284,17 @@ fn dir_size_and_count(dir: &Path) -> (u64, usize) {
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            let (b, c) = dir_size_and_count(&p);
+        if is_symlink_or_reparse(&p) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.is_dir() {
+            let (b, c) = dir_size_and_count(&p, depth + 1);
             bytes = bytes.saturating_add(b);
             files += c;
-        } else if let Ok(meta) = entry.metadata() {
+        } else if meta.is_file() {
             bytes = bytes.saturating_add(meta.len());
             files += 1;
         }
@@ -1375,10 +1308,10 @@ pub fn inspect_shader_caches() -> ShaderCacheSummary {
     let mut total_files = 0usize;
 
     for (id, vendor, label, path) in shader_cache_targets() {
-        if !path.exists() {
+        if !path.exists() || is_symlink_or_reparse(&path) {
             continue;
         }
-        let (bytes, count) = dir_size_and_count(&path);
+        let (bytes, count) = dir_size_and_count(&path, 0);
         total_bytes = total_bytes.saturating_add(bytes);
         total_files += count;
         entries.push(ShaderCacheEntry {
@@ -1398,17 +1331,38 @@ pub fn inspect_shader_caches() -> ShaderCacheSummary {
     }
 }
 
-fn clean_files_recursive(dir: &Path, freed: &mut u64, deleted: &mut usize, skipped: &mut usize) {
+fn clean_files_recursive(
+    dir: &Path,
+    depth: usize,
+    freed: &mut u64,
+    deleted: &mut usize,
+    skipped: &mut usize,
+) {
+    if depth > MAX_FS_WALK_DEPTH || is_symlink_or_reparse(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            clean_files_recursive(&p, freed, deleted, skipped);
+        if is_symlink_or_reparse(&p) {
+            *skipped += 1;
             continue;
         }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            *skipped += 1;
+            continue;
+        };
+        if meta.is_dir() {
+            clean_files_recursive(&p, depth + 1, freed, deleted, skipped);
+            continue;
+        }
+        if !meta.is_file() {
+            *skipped += 1;
+            continue;
+        }
+        let size = meta.len();
         match fs::remove_file(&p) {
             Ok(()) => {
                 *freed = freed.saturating_add(size);
@@ -1472,8 +1426,8 @@ pub fn clean_shader_caches(
         if filter_ids.as_ref().is_some_and(|w| !w.contains(id)) {
             continue;
         }
-        if path.exists() {
-            clean_files_recursive(&path, &mut freed_bytes, &mut deleted, &mut skipped);
+        if path.exists() && !is_symlink_or_reparse(&path) {
+            clean_files_recursive(&path, 0, &mut freed_bytes, &mut deleted, &mut skipped);
         }
     }
     let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
@@ -1592,12 +1546,21 @@ fn collect_exe_candidates(
     max_depth: usize,
     out: &mut Vec<(bool, u64, String, PathBuf)>,
 ) {
+    if is_symlink_or_reparse(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        if is_symlink_or_reparse(&path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
             if depth < max_depth {
                 collect_exe_candidates(&path, depth + 1, max_depth, out);
             }
@@ -1616,7 +1579,7 @@ fn collect_exe_candidates(
         if is_non_game_helper_exe(&lower) {
             continue;
         }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let size = meta.len();
         if size < 128 * 1024 {
             continue;
         }
@@ -1625,27 +1588,7 @@ fn collect_exe_candidates(
 }
 
 pub fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 63) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    encode_base64_custom(bytes, false, true)
 }
 
 fn icon_cache() -> &'static Mutex<HashMap<PathBuf, Option<String>>> {
@@ -1673,12 +1616,7 @@ pub fn extract_exe_icon_data_url(exe_path: &Path) -> Option<String> {
 }
 
 fn extract_exe_icon_data_url_uncached(exe_path: &Path) -> Option<String> {
-    let mut wide: Vec<u16> = exe_path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .collect();
-    wide.push(0);
+    let wide = to_wide_null(&exe_path.to_string_lossy());
 
     unsafe {
         let mut hicon = HICON::default();
@@ -2064,7 +2002,9 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
     }
 
     // 3b. GOG Galaxy (registry)
-    if let Ok(gog_root) = enumerate_registry_subkeys_hklm("SOFTWARE\\WOW6432Node\\GOG.com\\Games") {
+    if let Ok(gog_root) =
+        enumerate_registry_subkeys(HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\GOG.com\\Games")
+    {
         for gid in gog_root {
             let sub = format!("SOFTWARE\\WOW6432Node\\GOG.com\\Games\\{gid}");
             let name = read_registry_value_raw(RegistryHive::Hklm, &sub, "gameName")
@@ -2176,52 +2116,6 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
             })
     });
     results
-}
-
-fn enumerate_registry_subkeys_hklm(subkey: &str) -> Result<Vec<String>, String> {
-    use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-    };
-    let wide = crate::modules::safety_vault::to_wide_null(subkey);
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(wide.as_ptr()),
-            0,
-            KEY_READ,
-            &mut hkey,
-        ) != ERROR_SUCCESS
-        {
-            return Err("RegOpenKeyExW failed".to_string());
-        }
-        let mut out = Vec::new();
-        let mut index = 0u32;
-        loop {
-            let mut buf = [0u16; 256];
-            let mut len = buf.len() as u32;
-            let status = RegEnumKeyExW(
-                hkey,
-                index,
-                PWSTR(buf.as_mut_ptr()),
-                &mut len,
-                None,
-                PWSTR::null(),
-                None,
-                None,
-            );
-            if status == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            if status == ERROR_SUCCESS {
-                out.push(String::from_utf16_lossy(&buf[..len as usize]));
-            }
-            index += 1;
-        }
-        let _ = RegCloseKey(hkey);
-        Ok(out)
-    }
 }
 
 #[cfg(test)]
@@ -2372,6 +2266,7 @@ mod tests {
             memory_mb: 120.0,
             priority_label: "Normal".to_string(),
             affinity_mask: None,
+            affinity_mask_hex: None,
             matched_rule_id: None,
         };
         let procs = vec![

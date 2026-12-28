@@ -1,10 +1,6 @@
 @import "tailwindcss";
 
 @theme {
-  --color-apex-bg: #090a0d;
-  --color-apex-surface: #101116;
-  --color-apex-elevated: #161820;
-  --color-apex-accent: #3b82f6;
   --font-sans: "Montserrat Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono Variable", "Cascadia Code", "Consolas", monospace;
 }
@@ -12,14 +8,6 @@
 :root {
   color-scheme: dark;
   --bg: #090a0d;
-  --surface: #101116;
-  --surface-elevated: #161820;
-  --line: rgba(255, 255, 255, 0.09);
-  --line-strong: rgba(255, 255, 255, 0.16);
-  --accent: #3b82f6;
-  --status-green: #10b981;
-  --status-amber: #f59e0b;
-  --status-red: #ef4444;
   background-color: var(--bg);
   color: #f4f4f6;
   font-family: "Montserrat Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -107,13 +95,12 @@ button:not(:disabled) {
     opacity 150ms ease;
 }
 
-.apex-press:not(:disabled):active {
-  transform: scale(0.975);
-}
-
 button:focus-visible,
+a:focus-visible,
 input:focus-visible,
-select:focus-visible {
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
   outline: 2px solid rgba(59, 130, 246, 0.55);
   outline-offset: 2px;
 }

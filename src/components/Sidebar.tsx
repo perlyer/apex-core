@@ -1,7 +1,8 @@
-import { motion } from "framer-motion";
-import { Activity, ArrowUpRight, Cpu, HardDrive, Home, Settings, ShieldCheck } from "lucide-react";
+import { useEffect } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import { Activity, ArrowUpRight, Cpu, HardDrive, Home, Settings, ShieldCheck, X } from "lucide-react";
 import { BrandMark, GitHubIcon } from "./BrandMark";
-import { APEX_SPRING } from "./UiMotion";
+import { APEX_EASE, APEX_SPRING, registerOverlayEscape } from "./UiMotion";
 import { useLang, type AppLang } from "../lib/i18n";
 import type { NavTab } from "../types/apex";
 
@@ -11,6 +12,8 @@ interface SidebarProps {
   gamingModeActive: boolean;
   dryRun: boolean;
   appVersion?: string;
+  mobileOpen?: boolean;
+  onCloseMobile?: () => void;
   onChangeLanguage: (lang: AppLang) => void;
   onOpenGithub: () => void;
 }
@@ -34,28 +37,47 @@ export function Sidebar({
   gamingModeActive,
   dryRun,
   appVersion,
+  mobileOpen = false,
+  onCloseMobile,
   onChangeLanguage,
   onOpenGithub,
 }: SidebarProps) {
   const { lang, t } = useLang();
 
-  return (
-    <aside className="w-56 shrink-0 border-r border-white/[0.08] bg-[#0b0c10] flex flex-col justify-between select-none">
+  useEffect(() => {
+    if (!mobileOpen || !onCloseMobile) return;
+    return registerOverlayEscape(onCloseMobile);
+  }, [mobileOpen, onCloseMobile]);
+
+  const renderContent = (isDrawer: boolean) => (
+    <>
       <div>
-        <div className="px-4 py-4 border-b border-white/[0.08] flex items-center gap-3">
-          <BrandMark size={34} boostActive={gamingModeActive} />
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <span className="apex-hero-title text-[15px] text-zinc-100">ApexCore</span>
-              <span className="apex-micro-badge px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400">
-                {appVersion ?? "0.3.0"}
-              </span>
+        <div className="px-4 py-4 border-b border-white/[0.08] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-3 min-w-0">
+            <BrandMark size={34} boostActive={gamingModeActive} />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="apex-hero-title text-[15px] text-zinc-100">ApexCore</span>
+                <span className="apex-micro-badge px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400">
+                  {appVersion ?? "0.3.0"}
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-500 truncate">User-Mode Optimizer</p>
             </div>
-            <p className="text-[11px] text-zinc-500 truncate">User-Mode Optimizer</p>
           </div>
+          {isDrawer && onCloseMobile && (
+            <button
+              type="button"
+              onClick={onCloseMobile}
+              aria-label={t("Close navigation menu", "Закрыть меню навигации")}
+              className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 shrink-0"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
         </div>
 
-        <nav className="p-2.5 space-y-1">
+        <nav className="p-2.5 space-y-1" aria-label={t("Primary navigation", "Основная навигация")}>
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -66,24 +88,34 @@ export function Sidebar({
                 whileHover={{ x: 2 }}
                 whileTap={{ scale: 0.98 }}
                 transition={{ duration: 0.14 }}
-                onClick={() => onSelect(item.id)}
+                onClick={() => {
+                  onSelect(item.id);
+                  if (isDrawer) onCloseMobile?.();
+                }}
+                aria-current={active ? "page" : undefined}
                 className={`relative w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left transition-colors ${
                   active ? "text-zinc-100" : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
                 }`}
               >
-                {active && (
+                {active && !isDrawer && (
                   <motion.div
                     layoutId="sidebar-active-pill"
                     transition={APEX_SPRING}
                     className="absolute inset-0 rounded-lg bg-[#151824] border border-blue-500/40 shadow-[0_0_16px_rgba(59,130,246,0.12)]"
                   />
                 )}
-                {active && (
+                {active && isDrawer && (
+                  <div className="absolute inset-0 rounded-lg bg-[#151824] border border-blue-500/40 shadow-[0_0_16px_rgba(59,130,246,0.12)]" />
+                )}
+                {active && !isDrawer && (
                   <motion.div
                     layoutId="sidebar-active-bar"
                     transition={APEX_SPRING}
                     className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-blue-400"
                   />
+                )}
+                {active && isDrawer && (
+                  <div className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-blue-400" />
                 )}
                 <Icon
                   className={`relative z-10 h-4 w-4 shrink-0 transition-colors ${
@@ -101,7 +133,7 @@ export function Sidebar({
 
       <div className="p-3 border-t border-white/[0.08] space-y-2.5">
         <div className="rounded-lg border border-white/[0.08] bg-[#101116] px-3 py-2.5 flex items-center gap-2.5">
-          <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
+          <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
           <div className="min-w-0 leading-tight">
             <div className="text-[11px] font-medium text-zinc-200 leading-tight">Zero Ring-0</div>
             <div className="text-[10px] text-zinc-500 leading-tight mt-0.5">
@@ -145,6 +177,7 @@ export function Sidebar({
                 <button
                   key={code}
                   type="button"
+                  aria-pressed={selected}
                   onClick={() => onChangeLanguage(code)}
                   className={`px-2 py-0.5 rounded transition-colors ${
                     selected
@@ -174,9 +207,46 @@ export function Sidebar({
             <GitHubIcon className="h-3.5 w-3.5 text-zinc-200 shrink-0" />
             <span className="truncate font-medium">perlyer/apex-core</span>
           </span>
-          <ArrowUpRight className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+          <ArrowUpRight className="h-3.5 w-3.5 text-zinc-500 shrink-0" aria-hidden="true" />
         </motion.button>
       </div>
-    </aside>
+    </>
+  );
+
+  return (
+    <>
+      {/* Desktop persistent sidebar (md and wider) */}
+      <aside className="hidden md:flex w-56 shrink-0 border-r border-white/[0.08] bg-[#0b0c10] flex-col justify-between select-none">
+        {renderContent(false)}
+      </aside>
+
+      {/* Narrow viewport slide-over navigation drawer (<md) */}
+      <AnimatePresence>
+        {mobileOpen && (
+          <>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16, ease: APEX_EASE }}
+              onClick={onCloseMobile}
+              className="fixed inset-0 z-[70] bg-black/65 backdrop-blur-xs md:hidden"
+            />
+            <motion.aside
+              role="dialog"
+              aria-modal="true"
+              aria-label={t("Navigation menu", "Меню навигации")}
+              initial={{ x: -248 }}
+              animate={{ x: 0 }}
+              exit={{ x: -248 }}
+              transition={{ duration: 0.2, ease: APEX_EASE }}
+              className="fixed inset-y-0 left-0 z-[75] w-60 max-w-[82vw] border-r border-white/[0.1] bg-[#0b0c10] flex flex-col justify-between select-none overflow-y-auto overscroll-contain shadow-2xl md:hidden"
+            >
+              {renderContent(true)}
+            </motion.aside>
+          </>
+        )}
+      </AnimatePresence>
+    </>
   );
 }

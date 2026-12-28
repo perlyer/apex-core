@@ -24,12 +24,12 @@ const SETTING_PCIE_ASPM: GUID = GUID::from_u128(0xee12f906_d277_404b_b6da_e5fa1a
 const SUB_PROCESSOR: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
 const SETTING_CPMINCORES: GUID = GUID::from_u128(0x0cc5b647_c1df_4637_891a_dec35c318583);
 
-const SUB_USB_STR: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
-const SETTING_USB_SUSPEND_STR: &str = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
-const SUB_PCIE_STR: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
-const SETTING_PCIE_ASPM_STR: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
-const SUB_PROCESSOR_STR: &str = "54533251-82be-4824-96c1-47b60b740d00";
-const SETTING_CPMINCORES_STR: &str = "0cc5b647-c1df-4637-891a-dec35c318583";
+pub const SUB_USB_STR: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
+pub const SETTING_USB_SUSPEND_STR: &str = "48e6b7a6-50f5-4782-a5d4-53bb8f07e226";
+pub const SUB_PCIE_STR: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
+pub const SETTING_PCIE_ASPM_STR: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
+pub const SUB_PROCESSOR_STR: &str = "54533251-82be-4824-96c1-47b60b740d00";
+pub const SETTING_CPMINCORES_STR: &str = "0cc5b647-c1df-4637-891a-dec35c318583";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct PowerSourceStatus {
@@ -71,12 +71,9 @@ pub struct BusPowerStatus {
     pub core_parking_optimal: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PowerPlanStatus {
-    pub current_guid: String,
-    pub current_name: String,
     pub boost_applied: bool,
-    pub previous_guid: Option<String>,
     pub detail: String,
 }
 
@@ -189,14 +186,7 @@ impl PowerPlanState {
         let dry_run = safety.is_dry_run();
         let Some(current_guid) = get_active_scheme_guid() else {
             return PowerPlanStatus {
-                current_guid: String::new(),
-                current_name: if is_en {
-                    "Unknown".to_string()
-                } else {
-                    "Не определена".to_string()
-                },
                 boost_applied: false,
-                previous_guid: None,
                 detail: if is_en {
                     "Failed to query PowerGetActiveScheme".to_string()
                 } else {
@@ -215,10 +205,7 @@ impl PowerPlanState {
         {
             *lock_or_recover(&self.boost_applied) = true;
             return PowerPlanStatus {
-                current_guid: current_guid_str,
-                current_name: current_name.clone(),
                 boost_applied: true,
-                previous_guid: lock_or_recover(&self.previous_guid).clone(),
                 detail: if is_en {
                     format!("Active plan: {}", current_name)
                 } else {
@@ -236,10 +223,7 @@ impl PowerPlanState {
 
         let Some((target_guid, target_label)) = target_opt else {
             return PowerPlanStatus {
-                current_guid: current_guid_str,
-                current_name: current_name.clone(),
                 boost_applied: false,
-                previous_guid: None,
                 detail: if is_en {
                     format!("OS plan active ({})", current_name)
                 } else {
@@ -259,10 +243,7 @@ impl PowerPlanState {
                 format!("[SIMULATED] {} -> {}", current_name, target_label),
             );
             return PowerPlanStatus {
-                current_guid: target_guid_str,
-                current_name: target_label.clone(),
                 boost_applied: false,
-                previous_guid: Some(current_guid_str),
                 detail: if is_en {
                     format!("Simulated: {}", target_label)
                 } else {
@@ -271,15 +252,14 @@ impl PowerPlanState {
             };
         }
 
-        if !permanent {
-            let mut prev = lock_or_recover(&self.previous_guid);
-            if prev.is_none() {
-                *prev = Some(current_guid_str.clone());
-            }
-        }
-
         let err = unsafe { PowerSetActiveScheme(None, Some(&target_guid)) };
         if err == ERROR_SUCCESS {
+            if !permanent {
+                let mut prev = lock_or_recover(&self.previous_guid);
+                if prev.is_none() {
+                    *prev = Some(current_guid_str.clone());
+                }
+            }
             *lock_or_recover(&self.boost_applied) = true;
             safety.record_log(
                 "power",
@@ -294,10 +274,7 @@ impl PowerPlanState {
                 format!("{} -> {}", current_name, target_label),
             );
             PowerPlanStatus {
-                current_guid: target_guid_str,
-                current_name: target_label.clone(),
                 boost_applied: true,
-                previous_guid: Some(current_guid_str),
                 detail: if is_en {
                     format!("Active: {}", target_label)
                 } else {
@@ -306,10 +283,7 @@ impl PowerPlanState {
             }
         } else {
             PowerPlanStatus {
-                current_guid: current_guid_str,
-                current_name: current_name.clone(),
                 boost_applied: false,
-                previous_guid: None,
                 detail: if is_en {
                     format!("Kept OS plan ({})", current_name)
                 } else {
@@ -328,22 +302,22 @@ impl PowerPlanState {
     }
 
     pub fn restore_previous(&self, safety: &SafetyVault, is_en: bool) -> PowerPlanStatus {
+        // `previous_guid` is only populated after a real Live switch, so always restore
+        // the OS scheme even if Dry-Run was toggled on afterward.
         let prev = lock_or_recover(&self.previous_guid).take();
         *lock_or_recover(&self.boost_applied) = false;
 
         if let Some(prev_guid_str) = prev {
-            if !safety.is_dry_run() {
-                if let Some(prev_guid) = parse_guid(&prev_guid_str) {
-                    let _ = unsafe { PowerSetActiveScheme(None, Some(&prev_guid)) };
-                    safety.record_log(
-                        "power",
-                        "Restored Original Power Plan",
-                        &format!("PowerSetActiveScheme({})", prev_guid_str),
-                        false,
-                        true,
-                        "Restored original OS power plan".to_string(),
-                    );
-                }
+            if let Some(prev_guid) = parse_guid(&prev_guid_str) {
+                let _ = unsafe { PowerSetActiveScheme(None, Some(&prev_guid)) };
+                safety.record_log(
+                    "power",
+                    "Restored Original Power Plan",
+                    &format!("PowerSetActiveScheme({})", prev_guid_str),
+                    false,
+                    true,
+                    "Restored original OS power plan".to_string(),
+                );
             }
         }
 
@@ -357,15 +331,8 @@ impl PowerPlanState {
                 },
             )
         });
-        let cur_guid = self
-            .query_active_scheme()
-            .map(|(g, _)| g)
-            .unwrap_or_default();
         PowerPlanStatus {
-            current_guid: cur_guid,
-            current_name: cur_name.clone(),
             boost_applied: false,
-            previous_guid: None,
             detail: if is_en {
                 format!("Restored: {}", cur_name)
             } else {
@@ -650,7 +617,7 @@ fn apply_power_ac_value(
             captured_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             description: module_label.to_string(),
         };
-        let _ = safety.record_power_baseline(entry);
+        safety.record_power_baseline(entry)?;
     }
 
     let write_err =

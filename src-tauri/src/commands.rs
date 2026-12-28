@@ -16,46 +16,48 @@ use crate::modules::gpu_interrupts::{
     set_msi_mode, toggle_game_dvr as toggle_game_dvr_impl,
     toggle_game_mode as toggle_game_mode_impl, toggle_hags as toggle_hags_impl,
     toggle_mpo_disabled as toggle_mpo_disabled_impl, GamingFeaturesStatus, PciDeviceInfo,
-    RegistryActionOutcome,
+    RegistryActionOutcome, DWM_SUBKEY, GAME_BAR_SUBKEY, GAME_CONFIG_STORE_SUBKEY, HAGS_SUBKEY,
 };
 use crate::modules::memory_timer::{
     AutoPurgeConfig, MemorySnapshot, PurgeMode, PurgeResult, TimerResolutionInfo,
+    KERNEL_SESSION_SUBKEY,
 };
 use crate::modules::net_probe::{run_network_probe as run_network_probe_impl, NetProbeReport};
 use crate::modules::nic_tuner::{
-    apply_mmcss_gaming_profile, optimize_nic_adapter as optimize_nic_adapter_impl,
-    read_mmcss_status, restart_network_adapter as restart_network_adapter_impl,
+    apply_mmcss_gaming_profile, optimize_nic_adapter_with_applied, read_mmcss_status,
+    restart_network_adapter as restart_network_adapter_impl,
     scan_network_adapters as scan_network_adapters_impl,
     set_nic_parameter as set_nic_parameter_impl, MmcssStatus, NetworkAdapterInfo,
     MMCSS_GAMES_SUBKEY, MMCSS_PROFILE_SUBKEY,
 };
 use crate::modules::power_plan::{
-    query_bus_power_status, query_power_source_status, restore_power_baseline,
+    query_bus_power_status, query_power_source_status,
     set_core_parking_disabled as set_core_parking_disabled_impl,
     set_pcie_aspm as set_pcie_aspm_impl,
-    set_usb_selective_suspend as set_usb_selective_suspend_impl, BusPowerStatus, PowerSourceStatus,
+    set_usb_selective_suspend as set_usb_selective_suspend_impl, BusPowerStatus,
+    SETTING_CPMINCORES_STR, SETTING_PCIE_ASPM_STR, SETTING_USB_SUSPEND_STR, SUB_PCIE_STR,
+    SUB_PROCESSOR_STR, SUB_USB_STR,
 };
 use crate::modules::safety_vault::{
-    get_autostart_enabled, get_autostart_status as get_autostart_status_impl, lock_or_recover,
-    open_external_url, relaunch_as_admin, AuditLogEntry, AutostartStatus, BackupSnapshot,
-    RegistryHive, RegistryValueData, RevertReport, SafetyStatus,
+    get_autostart_status as get_autostart_status_impl, lock_or_recover, open_external_url,
+    relaunch_as_admin, AuditLogEntry, AutostartStatus, BackupSnapshot, RegistryHive,
+    RegistryValueData, RevertReport, SafetyStatus,
 };
 use crate::modules::settings::{
     apply_builtin_preset_to_state, check_github_updates, decode_share_code, detect_install_kind,
-    download_and_install_update as download_and_install_update_impl, encode_share_code,
-    list_builtin_presets as list_builtin_presets_impl, parse_and_validate_profile_json,
-    parse_hotkey_combo, resolve_is_english, ApexCoreProfileBundle, AppSettings, BuiltinPresetInfo,
-    ProfileImportResult, SessionRecord, UpdateCheckResult, UpdateInstallResult,
+    encode_share_code, list_builtin_presets as list_builtin_presets_impl,
+    parse_and_validate_profile_json, parse_hotkey_combo, resolve_is_english, ApexCoreProfileBundle,
+    AppSettings, BuiltinPresetInfo, ProfileImportResult, UpdateCheckResult, UpdateInstallResult,
     UpdateProgressEvent, GITHUB_REPO_URL, PROFILE_SCHEMA_VERSION,
 };
 use crate::state::{
     apply_gaming_mode_state, clear_pending_reboot, current_session_stats, emit_drift_status,
-    localize_step_label, maybe_track_reboot, release_runtime_guards, remove_pending_reboot_prefix,
-    schedule_process_exit, state_is_english, AppState, BoostStatusReport, InitialAppSnapshot,
+    execute_update_install, localize_step_label, maybe_track_reboot, release_runtime_guards,
+    remove_pending_reboot_prefix, revert_all_state, schedule_process_exit, state_is_english,
+    AppState, BoostStatusReport, InitialAppSnapshot,
 };
 use crate::tray::{reveal_main_window, sync_tray_visuals};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, State};
 
 // --- Consolidated Startup Snapshot ---
@@ -158,32 +160,29 @@ pub(crate) fn get_safety_status(state: State<'_, AppState>) -> SafetyStatus {
 pub(crate) async fn set_dry_run(enabled: bool, app: AppHandle) -> Result<SafetyStatus, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let is_en = state_is_english(&state);
+        if enabled {
+            // Release any active Live OS runtime mutations cleanly BEFORE enabling Dry-Run
+            // so real timer holds, high-perf power plan, and process edits never leak.
+            state.memory.release_timer_on_exit();
+            state.cpu.restore_all_modified_processes(&state.safety);
+            let _ = state.power.restore_previous(&state.safety, is_en);
+        } else {
+            state.memory.clear_simulated_hold();
+            state.cpu.clear_dry_run_tracking();
+        }
         let status = state.safety.set_dry_run(enabled);
         let active = *lock_or_recover(&state.gaming_mode_active);
-        let is_en = state_is_english(&state);
         if active {
             apply_gaming_mode_state(&app, &state, true);
         } else {
-            let report = BoostStatusReport {
-                active: false,
-                dry_run: enabled,
-                is_elevated: status.is_elevated,
-                applied_count: 0,
-                total_count: 4,
-                summary: if is_en {
-                    "Ready to engage Boost".to_string()
-                } else {
-                    "Ожидание активации Boost".to_string()
-                },
-                steps: Vec::new(),
-                boosted_games: Vec::new(),
-                offloaded_apps: Vec::new(),
-                protected_games: Vec::new(),
-                active_profile: state.settings.get().boost_profile,
-                active_game_profile: None,
-                on_battery_saver: false,
-                session_stats: current_session_stats(&state),
-            };
+            let report = BoostStatusReport::idle(
+                enabled,
+                status.is_elevated,
+                state.settings.get().boost_profile,
+                is_en,
+                current_session_stats(&state),
+            );
             *lock_or_recover(&state.last_boost_report) = report.clone();
             sync_tray_visuals(&app, &report, is_en);
             let _ = app.emit("boost-status-changed", &report);
@@ -224,24 +223,7 @@ pub(crate) fn list_backup_snapshots(state: State<'_, AppState>) -> Vec<BackupSna
 pub(crate) async fn revert_all_to_defaults(app: AppHandle) -> Result<RevertReport, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        if *lock_or_recover(&state.gaming_mode_active) {
-            apply_gaming_mode_state(&app, &state, false);
-        }
-        if !state.safety.is_dry_run() {
-            state.memory.release_timer_on_exit();
-        }
-        let mut rep = state.safety.revert_all_to_defaults()?;
-        let (pwr_restored, pwr_failed, pwr_msgs) = restore_power_baseline(&state.safety);
-        rep.processed_entries += pwr_restored + pwr_failed;
-        rep.restored_count += pwr_restored;
-        rep.failed_count += pwr_failed;
-        rep.messages.extend(pwr_msgs);
-        if !rep.dry_run && rep.failed_count == 0 {
-            state.drift.clear_all();
-            clear_pending_reboot(&app, &state);
-            let _ = app.emit("config-drift-changed", Vec::<DriftedTweakItem>::new());
-        }
-        Ok(rep)
+        revert_all_state(&app, &state)
     })
     .await
     .map_err(|e| format!("revert_all_to_defaults task failed: {e}"))?
@@ -320,11 +302,6 @@ pub(crate) fn dismiss_config_drift(id: Option<String>, app: AppHandle, state: St
 }
 
 #[tauri::command]
-pub(crate) fn get_session_history(state: State<'_, AppState>) -> Vec<SessionRecord> {
-    state.session_history.list()
-}
-
-#[tauri::command]
 pub(crate) fn clear_session_history(state: State<'_, AppState>) {
     state.session_history.clear();
 }
@@ -365,23 +342,6 @@ pub(crate) fn open_github_repo(url: Option<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub(crate) fn get_app_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
-}
-
-#[tauri::command]
-pub(crate) fn get_autostart() -> bool {
-    get_autostart_enabled()
-}
-
-#[tauri::command]
-pub(crate) async fn get_autostart_status() -> Result<AutostartStatus, String> {
-    tokio::task::spawn_blocking(get_autostart_status_impl)
-        .await
-        .map_err(|e| format!("get_autostart_status task failed: {e}"))
-}
-
-#[tauri::command]
 pub(crate) async fn set_autostart(
     enabled: bool,
     app: AppHandle,
@@ -392,11 +352,6 @@ pub(crate) async fn set_autostart(
     })
     .await
     .map_err(|e| format!("set_autostart task failed: {e}"))?
-}
-
-#[tauri::command]
-pub(crate) fn get_cached_update_status(state: State<'_, AppState>) -> Option<UpdateCheckResult> {
-    lock_or_recover(&state.latest_update).clone()
 }
 
 pub async fn run_and_cache_update_check(
@@ -493,84 +448,16 @@ pub(crate) async fn download_and_install_update(
     expected_sha256: Option<String>,
     silent_relaunch: Option<bool>,
     app: AppHandle,
-    state: State<'_, AppState>,
 ) -> Result<UpdateInstallResult, String> {
-    let is_en = state_is_english(&state);
-    if state
-        .update_in_progress
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err(if is_en {
-            "Update installation is already running.".to_string()
-        } else {
-            "Установка обновления уже выполняется.".to_string()
-        });
-    }
-
-    let safety = Arc::clone(&state.safety);
-    let app_cb = app.clone();
-    let latest_ver = lock_or_recover(&state.latest_update)
-        .as_ref()
-        .and_then(|u| u.latest_version.clone());
-    let relaunch_min = silent_relaunch.unwrap_or(false);
-
-    let worker = tokio::task::spawn_blocking(move || {
-        download_and_install_update_impl(
-            &download_url,
-            &asset_name,
-            expected_sha256.as_deref(),
-            true,
-            relaunch_min,
-            &safety,
-            is_en,
-            |stage, msg, pct, downloaded, total| {
-                let _ = app_cb.emit(
-                    "update-status",
-                    UpdateProgressEvent {
-                        stage: stage.to_string(),
-                        message: msg.to_string(),
-                        latest_version: latest_ver.clone(),
-                        progress_pct: pct,
-                        downloaded_bytes: downloaded,
-                        total_bytes: total,
-                    },
-                );
-            },
-        )
-    })
-    .await;
-
-    match worker {
-        Ok(Ok(res)) => {
-            if !res.dry_run && res.launched {
-                release_runtime_guards(&state);
-                schedule_process_exit(app);
-            } else {
-                state.update_in_progress.store(false, Ordering::SeqCst);
-            }
-            Ok(res)
-        }
-        Ok(Err(err)) => {
-            state.update_in_progress.store(false, Ordering::SeqCst);
-            let _ = app.emit(
-                "update-status",
-                UpdateProgressEvent {
-                    stage: "error".to_string(),
-                    message: err.clone(),
-                    latest_version: None,
-                    progress_pct: None,
-                    downloaded_bytes: None,
-                    total_bytes: None,
-                },
-            );
-            Err(err)
-        }
-        Err(e) => {
-            state.update_in_progress.store(false, Ordering::SeqCst);
-            Err(format!("Update worker panicked: {e}"))
-        }
-    }
+    execute_update_install(
+        app,
+        download_url,
+        asset_name,
+        expected_sha256,
+        silent_relaunch.unwrap_or(false),
+        true,
+    )
+    .await
 }
 
 fn build_profile_bundle(state: &AppState) -> ApexCoreProfileBundle {
@@ -804,15 +691,6 @@ pub(crate) async fn apply_builtin_preset(
 }
 
 #[tauri::command]
-pub(crate) fn get_app_settings(state: State<'_, AppState>) -> AppSettings {
-    let mut cfg = state.settings.get();
-    if let Some(ref lang) = state.lang_override {
-        cfg.language = lang.clone();
-    }
-    cfg
-}
-
-#[tauri::command]
 pub(crate) async fn update_app_settings(
     mut settings: AppSettings,
     app: AppHandle,
@@ -866,7 +744,8 @@ pub(crate) async fn update_app_settings(
             || saved.smart_background_offload != prev.smart_background_offload
             || saved.power_plan_boost != prev.power_plan_boost
             || saved.offload_exclusions != prev.offload_exclusions
-            || saved.streamer_mode != prev.streamer_mode;
+            || saved.streamer_mode != prev.streamer_mode
+            || saved.auto_battery_saver != prev.auto_battery_saver;
 
         if active && boost_behavior_changed {
             apply_gaming_mode_state(&app, &state, true);
@@ -913,11 +792,6 @@ pub(crate) async fn update_app_settings(
 }
 
 // --- CPU & Watchdog ---
-
-#[tauri::command]
-pub(crate) fn get_cpu_topology(state: State<'_, AppState>) -> CpuTopology {
-    state.cpu.get_topology()
-}
 
 #[tauri::command]
 pub(crate) async fn refresh_cpu_topology(app: AppHandle) -> Result<CpuTopology, String> {
@@ -1036,6 +910,352 @@ pub(crate) async fn get_gaming_features() -> Result<GamingFeaturesStatus, String
     .map_err(|e| format!("get_gaming_features task failed: {e}"))?
 }
 
+fn apply_device_msi_mode_helper(
+    app: &AppHandle,
+    state: &AppState,
+    device_reg_path: &str,
+    enable: bool,
+    reboot_label: &str,
+) -> Result<RegistryActionOutcome, String> {
+    let out = set_msi_mode(device_reg_path, enable, &state.safety)?;
+    if !out.dry_run {
+        let subkey = format!(
+            "{}\\Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties",
+            device_reg_path
+        );
+        state.drift.record_registry(
+            &format!("msi:{device_reg_path}"),
+            "gpu",
+            "GPU/PCIe MSI Mode",
+            "MSI Mode устройства PCIe",
+            RegistryHive::Hklm,
+            &subkey,
+            "MSISupported",
+            RegistryValueData::Dword(if enable { 1 } else { 0 }),
+            true,
+        );
+        emit_drift_status(app, state);
+    }
+    maybe_track_reboot(app, state, &out, reboot_label);
+    Ok(out)
+}
+
+fn apply_device_irq_affinity_helper(
+    app: &AppHandle,
+    state: &AppState,
+    device_reg_path: &str,
+    logical_cores: &[u32],
+    reset_default: bool,
+    reboot_label: &str,
+) -> Result<RegistryActionOutcome, String> {
+    let out = set_interrupt_affinity(device_reg_path, logical_cores, reset_default, &state.safety)?;
+    if !out.dry_run {
+        let pol_id = format!("irq_policy:{device_reg_path}");
+        let mask_id = format!("irq_mask:{device_reg_path}");
+        if reset_default {
+            state.drift.dismiss(Some(&pol_id));
+            state.drift.dismiss(Some(&mask_id));
+        } else if !logical_cores.is_empty() {
+            let mut mask = 0u64;
+            for &c in logical_cores {
+                if c < 64 {
+                    mask |= 1u64 << c;
+                }
+            }
+            let subkey = format!(
+                "{}\\Device Parameters\\Interrupt Management\\Affinity Policy",
+                device_reg_path
+            );
+            state.drift.record_registry(
+                &pol_id,
+                "gpu",
+                "PCIe IRQ DevicePolicy",
+                "Политика IRQ PCIe",
+                RegistryHive::Hklm,
+                &subkey,
+                "DevicePolicy",
+                RegistryValueData::Dword(4),
+                true,
+            );
+            state.drift.record_registry(
+                &mask_id,
+                "gpu",
+                "PCIe IRQ AssignmentSetOverride",
+                "Маска IRQ PCIe",
+                RegistryHive::Hklm,
+                &subkey,
+                "AssignmentSetOverride",
+                RegistryValueData::Binary(mask.to_le_bytes().to_vec()),
+                true,
+            );
+        }
+        emit_drift_status(app, state);
+    }
+    maybe_track_reboot(app, state, &out, reboot_label);
+    Ok(out)
+}
+
+fn apply_hags_helper(
+    app: &AppHandle,
+    state: &AppState,
+    enable: bool,
+) -> Result<RegistryActionOutcome, String> {
+    let out = toggle_hags_impl(enable, &state.safety)?;
+    if !out.dry_run {
+        state.drift.record_registry(
+            "hags",
+            "gpu",
+            "HAGS (GPU Scheduling)",
+            "HAGS (Планирование GPU)",
+            RegistryHive::Hklm,
+            HAGS_SUBKEY,
+            "HwSchMode",
+            RegistryValueData::Dword(if enable { 2 } else { 1 }),
+            true,
+        );
+        emit_drift_status(app, state);
+    }
+    maybe_track_reboot(
+        app,
+        state,
+        &out,
+        if enable { "HAGS (ON)" } else { "HAGS (OFF)" },
+    );
+    Ok(out)
+}
+
+fn apply_game_mode_helper(
+    app: &AppHandle,
+    state: &AppState,
+    enable: bool,
+) -> Result<RegistryActionOutcome, String> {
+    let out = toggle_game_mode_impl(enable, &state.safety)?;
+    if !out.dry_run {
+        state.drift.record_registry(
+            "game_mode",
+            "gpu",
+            "Windows Game Mode",
+            "Игровой режим Windows",
+            RegistryHive::Hkcu,
+            GAME_BAR_SUBKEY,
+            "AutoGameModeEnabled",
+            RegistryValueData::Dword(if enable { 1 } else { 0 }),
+            false,
+        );
+        emit_drift_status(app, state);
+    }
+    Ok(out)
+}
+
+fn apply_game_dvr_helper(
+    app: &AppHandle,
+    state: &AppState,
+    enable_dvr: bool,
+) -> Result<RegistryActionOutcome, String> {
+    let out = toggle_game_dvr_impl(enable_dvr, &state.safety)?;
+    if !out.dry_run {
+        state.drift.record_registry(
+            "game_dvr",
+            "gpu",
+            "GameDVR Background Capture",
+            "Фоновая запись GameDVR",
+            RegistryHive::Hkcu,
+            GAME_CONFIG_STORE_SUBKEY,
+            "GameDVR_Enabled",
+            RegistryValueData::Dword(if enable_dvr { 1 } else { 0 }),
+            false,
+        );
+        emit_drift_status(app, state);
+    }
+    Ok(out)
+}
+
+fn apply_core_parking_helper(
+    app: &AppHandle,
+    state: &AppState,
+    disable_parking: bool,
+) -> Result<RegistryActionOutcome, String> {
+    let out = set_core_parking_disabled_impl(disable_parking, &state.safety)?;
+    if !out.dry_run {
+        state.drift.record_power_ac(
+            "core_parking",
+            "power",
+            "CPU Core Parking (AC)",
+            "Парковка ядер CPU (сеть)",
+            SUB_PROCESSOR_STR,
+            SETTING_CPMINCORES_STR,
+            if disable_parking { 100 } else { 10 },
+        );
+        emit_drift_status(app, state);
+    }
+    Ok(out)
+}
+
+fn apply_usb_suspend_helper(
+    app: &AppHandle,
+    state: &AppState,
+    disable: bool,
+) -> Result<RegistryActionOutcome, String> {
+    let out = set_usb_selective_suspend_impl(disable, &state.safety)?;
+    if !out.dry_run {
+        state.drift.record_power_ac(
+            "usb_suspend",
+            "power",
+            "USB Selective Suspend (AC)",
+            "Отключение USB (сеть)",
+            SUB_USB_STR,
+            SETTING_USB_SUSPEND_STR,
+            if disable { 0 } else { 1 },
+        );
+        emit_drift_status(app, state);
+    }
+    Ok(out)
+}
+
+fn apply_pcie_aspm_helper(
+    app: &AppHandle,
+    state: &AppState,
+    disable_aspm: bool,
+) -> Result<RegistryActionOutcome, String> {
+    let out = set_pcie_aspm_impl(disable_aspm, &state.safety)?;
+    if !out.dry_run {
+        state.drift.record_power_ac(
+            "pcie_aspm",
+            "power",
+            "PCIe ASPM Link Power (AC)",
+            "PCIe ASPM (сеть)",
+            SUB_PCIE_STR,
+            SETTING_PCIE_ASPM_STR,
+            if disable_aspm { 0 } else { 1 },
+        );
+        emit_drift_status(app, state);
+    }
+    Ok(out)
+}
+
+fn apply_mmcss_helper(
+    app: &AppHandle,
+    state: &AppState,
+    enable_gaming: bool,
+) -> Result<RegistryActionOutcome, String> {
+    let out = apply_mmcss_gaming_profile(enable_gaming, &state.safety)?;
+    if !out.dry_run && enable_gaming {
+        state.drift.record_registry(
+            "mmcss_net_throttle",
+            "mmcss",
+            "MMCSS NetworkThrottlingIndex",
+            "MMCSS NetworkThrottlingIndex",
+            RegistryHive::Hklm,
+            MMCSS_PROFILE_SUBKEY,
+            "NetworkThrottlingIndex",
+            RegistryValueData::Dword(0xFFFF_FFFF),
+            true,
+        );
+        state.drift.record_registry(
+            "mmcss_sys_resp",
+            "mmcss",
+            "MMCSS SystemResponsiveness",
+            "MMCSS SystemResponsiveness",
+            RegistryHive::Hklm,
+            MMCSS_PROFILE_SUBKEY,
+            "SystemResponsiveness",
+            RegistryValueData::Dword(10),
+            true,
+        );
+        state.drift.record_registry(
+            "mmcss_gpu_prio",
+            "mmcss",
+            "MMCSS Games GPU Priority",
+            "Приоритет GPU MMCSS",
+            RegistryHive::Hklm,
+            MMCSS_GAMES_SUBKEY,
+            "GPU Priority",
+            RegistryValueData::Dword(8),
+            true,
+        );
+        state.drift.record_registry(
+            "mmcss_game_prio",
+            "mmcss",
+            "MMCSS Games Priority",
+            "Приоритет игр MMCSS",
+            RegistryHive::Hklm,
+            MMCSS_GAMES_SUBKEY,
+            "Priority",
+            RegistryValueData::Dword(6),
+            true,
+        );
+        state.drift.record_registry(
+            "mmcss_sched_cat",
+            "mmcss",
+            "MMCSS Games Scheduling Category",
+            "Категория планировщика MMCSS",
+            RegistryHive::Hklm,
+            MMCSS_GAMES_SUBKEY,
+            "Scheduling Category",
+            RegistryValueData::String("High".to_string()),
+            true,
+        );
+        emit_drift_status(app, state);
+    } else if !out.dry_run {
+        for id in [
+            "mmcss_net_throttle",
+            "mmcss_sys_resp",
+            "mmcss_gpu_prio",
+            "mmcss_game_prio",
+            "mmcss_sched_cat",
+        ] {
+            state.drift.dismiss(Some(id));
+        }
+        emit_drift_status(app, state);
+    }
+    maybe_track_reboot(app, state, &out, "MMCSS Gaming Profile");
+    Ok(out)
+}
+
+fn apply_global_timer_helper(
+    app: &AppHandle,
+    state: &AppState,
+    enable: bool,
+    is_en: bool,
+) -> Result<RegistryActionOutcome, String> {
+    let dry_run = state.safety.is_dry_run();
+    state
+        .memory
+        .toggle_global_timer_requests(enable, &state.safety)?;
+    if !dry_run {
+        state.drift.record_registry(
+            "global_timer",
+            "timer",
+            "GlobalTimerResolutionRequests",
+            "GlobalTimerResolutionRequests",
+            RegistryHive::Hklm,
+            KERNEL_SESSION_SUBKEY,
+            "GlobalTimerResolutionRequests",
+            RegistryValueData::Dword(if enable { 1 } else { 0 }),
+            true,
+        );
+        emit_drift_status(app, state);
+    }
+    let val = if enable { 1 } else { 0 };
+    let out = RegistryActionOutcome {
+        dry_run,
+        reboot_required: true,
+        message: if dry_run {
+            if is_en {
+                format!("[Dry-Run] Simulated GlobalTimerResolutionRequests={val}")
+            } else {
+                format!("[Dry-Run] Симуляция GlobalTimerResolutionRequests={val}")
+            }
+        } else if is_en {
+            format!("Set GlobalTimerResolutionRequests={val} (reboot required)")
+        } else {
+            format!("Установлен GlobalTimerResolutionRequests={val} (нужна перезагрузка)")
+        },
+    };
+    maybe_track_reboot(app, state, &out, "GlobalTimerResolutionRequests");
+    Ok(out)
+}
+
 #[tauri::command]
 pub(crate) async fn set_device_msi_mode(
     device_reg_path: String,
@@ -1044,36 +1264,17 @@ pub(crate) async fn set_device_msi_mode(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = set_msi_mode(&device_reg_path, enable, &state.safety)?;
-        if !out.dry_run {
-            let subkey = format!(
-                "{}\\Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties",
-                device_reg_path
-            );
-            state.drift.record_registry(
-                &format!("msi:{device_reg_path}"),
-                "gpu",
-                "GPU/PCIe MSI Mode",
-                "MSI Mode устройства PCIe",
-                RegistryHive::Hklm,
-                &subkey,
-                "MSISupported",
-                RegistryValueData::Dword(if enable { 1 } else { 0 }),
-                true,
-            );
-            emit_drift_status(&app, &state);
-        }
-        maybe_track_reboot(
+        apply_device_msi_mode_helper(
             &app,
             &state,
-            &out,
+            &device_reg_path,
+            enable,
             if enable {
                 "MSI Mode (ON)"
             } else {
                 "MSI Mode (OFF)"
             },
-        );
-        Ok(out)
+        )
     })
     .await
     .map_err(|e| format!("set_device_msi_mode task failed: {e}"))?
@@ -1088,56 +1289,14 @@ pub(crate) async fn set_device_interrupt_affinity(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = set_interrupt_affinity(
+        apply_device_irq_affinity_helper(
+            &app,
+            &state,
             &device_reg_path,
             &logical_cores,
             reset_default,
-            &state.safety,
-        )?;
-        if !out.dry_run {
-            let pol_id = format!("irq_policy:{device_reg_path}");
-            let mask_id = format!("irq_mask:{device_reg_path}");
-            if reset_default {
-                state.drift.dismiss(Some(&pol_id));
-                state.drift.dismiss(Some(&mask_id));
-            } else if !logical_cores.is_empty() {
-                let mut mask = 0u64;
-                for &c in &logical_cores {
-                    if c < 64 {
-                        mask |= 1u64 << c;
-                    }
-                }
-                let subkey = format!(
-                    "{}\\Device Parameters\\Interrupt Management\\Affinity Policy",
-                    device_reg_path
-                );
-                state.drift.record_registry(
-                    &pol_id,
-                    "gpu",
-                    "PCIe IRQ DevicePolicy",
-                    "Политика IRQ PCIe",
-                    RegistryHive::Hklm,
-                    &subkey,
-                    "DevicePolicy",
-                    RegistryValueData::Dword(4),
-                    true,
-                );
-                state.drift.record_registry(
-                    &mask_id,
-                    "gpu",
-                    "PCIe IRQ AssignmentSetOverride",
-                    "Маска IRQ PCIe",
-                    RegistryHive::Hklm,
-                    &subkey,
-                    "AssignmentSetOverride",
-                    RegistryValueData::Binary(mask.to_le_bytes().to_vec()),
-                    true,
-                );
-            }
-            emit_drift_status(&app, &state);
-        }
-        maybe_track_reboot(&app, &state, &out, "IRQ Affinity Policy");
-        Ok(out)
+            "IRQ Affinity Policy",
+        )
     })
     .await
     .map_err(|e| format!("set_device_interrupt_affinity task failed: {e}"))?
@@ -1150,28 +1309,7 @@ pub(crate) async fn toggle_hags(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = toggle_hags_impl(enable, &state.safety)?;
-        if !out.dry_run {
-            state.drift.record_registry(
-                "hags",
-                "gpu",
-                "HAGS (GPU Scheduling)",
-                "HAGS (Планирование GPU)",
-                RegistryHive::Hklm,
-                "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
-                "HwSchMode",
-                RegistryValueData::Dword(if enable { 2 } else { 1 }),
-                true,
-            );
-            emit_drift_status(&app, &state);
-        }
-        maybe_track_reboot(
-            &app,
-            &state,
-            &out,
-            if enable { "HAGS (ON)" } else { "HAGS (OFF)" },
-        );
-        Ok(out)
+        apply_hags_helper(&app, &state, enable)
     })
     .await
     .map_err(|e| format!("toggle_hags task failed: {e}"))?
@@ -1184,22 +1322,7 @@ pub(crate) async fn toggle_game_mode(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = toggle_game_mode_impl(enable, &state.safety)?;
-        if !out.dry_run {
-            state.drift.record_registry(
-                "game_mode",
-                "gpu",
-                "Windows Game Mode",
-                "Игровой режим Windows",
-                RegistryHive::Hkcu,
-                "Software\\Microsoft\\GameBar",
-                "AutoGameModeEnabled",
-                RegistryValueData::Dword(if enable { 1 } else { 0 }),
-                false,
-            );
-            emit_drift_status(&app, &state);
-        }
-        Ok(out)
+        apply_game_mode_helper(&app, &state, enable)
     })
     .await
     .map_err(|e| format!("toggle_game_mode task failed: {e}"))?
@@ -1220,7 +1343,7 @@ pub(crate) async fn toggle_mpo_disabled(
                 "Windows MPO Disabled",
                 "Отключение MPO (DWM)",
                 RegistryHive::Hklm,
-                "SOFTWARE\\Microsoft\\Windows\\DWM",
+                DWM_SUBKEY,
                 "OverlayTestMode",
                 RegistryValueData::Dword(5),
                 true,
@@ -1253,22 +1376,7 @@ pub(crate) async fn toggle_game_dvr(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = toggle_game_dvr_impl(enable_dvr, &state.safety)?;
-        if !out.dry_run {
-            state.drift.record_registry(
-                "game_dvr",
-                "gpu",
-                "GameDVR Background Capture",
-                "Фоновая запись GameDVR",
-                RegistryHive::Hkcu,
-                "System\\GameConfigStore",
-                "GameDVR_Enabled",
-                RegistryValueData::Dword(if enable_dvr { 1 } else { 0 }),
-                false,
-            );
-            emit_drift_status(&app, &state);
-        }
-        Ok(out)
+        apply_game_dvr_helper(&app, &state, enable_dvr)
     })
     .await
     .map_err(|e| format!("toggle_game_dvr task failed: {e}"))?
@@ -1281,20 +1389,7 @@ pub(crate) async fn set_core_parking_disabled(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = set_core_parking_disabled_impl(disable_parking, &state.safety)?;
-        if !out.dry_run {
-            state.drift.record_power_ac(
-                "core_parking",
-                "power",
-                "CPU Core Parking (AC)",
-                "Парковка ядер CPU (сеть)",
-                "54533251-82be-4824-96c1-47b60b740d00",
-                "0cc5b647-c1df-4637-891a-dec35c318583",
-                if disable_parking { 100 } else { 10 },
-            );
-            emit_drift_status(&app, &state);
-        }
-        Ok(out)
+        apply_core_parking_helper(&app, &state, disable_parking)
     })
     .await
     .map_err(|e| format!("set_core_parking_disabled task failed: {e}"))?
@@ -1345,7 +1440,24 @@ pub(crate) async fn optimize_nic_adapter(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = optimize_nic_adapter_impl(&registry_subkey, &state.safety)?;
+        let (out, applied_pairs) =
+            optimize_nic_adapter_with_applied(&registry_subkey, &state.safety)?;
+        if !out.dry_run && !applied_pairs.is_empty() {
+            for (param_name, value) in applied_pairs {
+                state.drift.record_registry(
+                    &format!("nic:{registry_subkey}\\{param_name}"),
+                    "network",
+                    &format!("NIC {param_name}"),
+                    &format!("NIC {param_name}"),
+                    RegistryHive::Hklm,
+                    &registry_subkey,
+                    &param_name,
+                    RegistryValueData::String(value),
+                    true,
+                );
+            }
+            emit_drift_status(&app, &state);
+        }
         maybe_track_reboot(&app, &state, &out, "NIC Tuning");
         Ok(out)
     })
@@ -1389,38 +1501,7 @@ pub(crate) async fn apply_mmcss_profile(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = apply_mmcss_gaming_profile(enable_gaming, &state.safety)?;
-        if !out.dry_run && enable_gaming {
-            state.drift.record_registry(
-                "mmcss_net_throttle",
-                "mmcss",
-                "MMCSS NetworkThrottlingIndex",
-                "MMCSS NetworkThrottlingIndex",
-                RegistryHive::Hklm,
-                MMCSS_PROFILE_SUBKEY,
-                "NetworkThrottlingIndex",
-                RegistryValueData::Dword(0xFFFF_FFFF),
-                true,
-            );
-            state.drift.record_registry(
-                "mmcss_game_prio",
-                "mmcss",
-                "MMCSS Games Priority",
-                "Приоритет игр MMCSS",
-                RegistryHive::Hklm,
-                MMCSS_GAMES_SUBKEY,
-                "Priority",
-                RegistryValueData::Dword(6),
-                true,
-            );
-            emit_drift_status(&app, &state);
-        } else if !out.dry_run {
-            state.drift.dismiss(Some("mmcss_net_throttle"));
-            state.drift.dismiss(Some("mmcss_game_prio"));
-            emit_drift_status(&app, &state);
-        }
-        maybe_track_reboot(&app, &state, &out, "MMCSS Gaming Profile");
-        Ok(out)
+        apply_mmcss_helper(&app, &state, enable_gaming)
     })
     .await
     .map_err(|e| format!("apply_mmcss_profile task failed: {e}"))?
@@ -1440,20 +1521,7 @@ pub(crate) async fn set_usb_selective_suspend(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = set_usb_selective_suspend_impl(disable, &state.safety)?;
-        if !out.dry_run {
-            state.drift.record_power_ac(
-                "usb_suspend",
-                "power",
-                "USB Selective Suspend (AC)",
-                "Отключение USB (сеть)",
-                "2a737441-1930-4402-8d77-b2bebba308a3",
-                "48e6b7a6-50f5-4782-a5d4-53bb8f07e226",
-                if disable { 0 } else { 1 },
-            );
-            emit_drift_status(&app, &state);
-        }
-        Ok(out)
+        apply_usb_suspend_helper(&app, &state, disable)
     })
     .await
     .map_err(|e| format!("set_usb_selective_suspend task failed: {e}"))?
@@ -1466,20 +1534,7 @@ pub(crate) async fn set_pcie_aspm(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let out = set_pcie_aspm_impl(disable_aspm, &state.safety)?;
-        if !out.dry_run {
-            state.drift.record_power_ac(
-                "pcie_aspm",
-                "power",
-                "PCIe ASPM Link Power (AC)",
-                "PCIe ASPM (сеть)",
-                "501a4d13-42af-4429-9fd1-a8218c268e20",
-                "ee12f906-d277-404b-b6da-e5fa1a576df5",
-                if disable_aspm { 0 } else { 1 },
-            );
-            emit_drift_status(&app, &state);
-        }
-        Ok(out)
+        apply_pcie_aspm_helper(&app, &state, disable_aspm)
     })
     .await
     .map_err(|e| format!("set_pcie_aspm task failed: {e}"))?
@@ -1524,11 +1579,6 @@ pub(crate) async fn purge_memory(mode: PurgeMode, app: AppHandle) -> Result<Purg
 }
 
 #[tauri::command]
-pub(crate) fn get_auto_purge_config(state: State<'_, AppState>) -> AutoPurgeConfig {
-    state.memory.get_auto_purge_config()
-}
-
-#[tauri::command]
 pub(crate) fn set_auto_purge_config(
     config: AutoPurgeConfig,
     state: State<'_, AppState>,
@@ -1570,52 +1620,14 @@ pub(crate) async fn toggle_global_timer_requests(
 ) -> Result<RegistryActionOutcome, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let dry_run = state.safety.is_dry_run();
-        state
-            .memory
-            .toggle_global_timer_requests(enable, &state.safety)?;
-        if !dry_run {
-            state.drift.record_registry(
-                "global_timer",
-                "timer",
-                "GlobalTimerResolutionRequests",
-                "GlobalTimerResolutionRequests",
-                RegistryHive::Hklm,
-                "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel",
-                "GlobalTimerResolutionRequests",
-                RegistryValueData::Dword(if enable { 1 } else { 0 }),
-                true,
-            );
-            emit_drift_status(&app, &state);
-        }
-        let out = RegistryActionOutcome {
-            dry_run,
-            reboot_required: true,
-            message: if dry_run {
-                format!(
-                    "[Dry-Run] Simulated GlobalTimerResolutionRequests={}",
-                    if enable { 1 } else { 0 }
-                )
-            } else {
-                format!(
-                    "Set GlobalTimerResolutionRequests={} (reboot required)",
-                    if enable { 1 } else { 0 }
-                )
-            },
-        };
-        maybe_track_reboot(&app, &state, &out, "GlobalTimerResolutionRequests");
-        Ok(out)
+        let is_en = state_is_english(&state);
+        apply_global_timer_helper(&app, &state, enable, is_en)
     })
     .await
     .map_err(|e| format!("toggle_global_timer_requests task failed: {e}"))?
 }
 
 // --- Boost, Audit, Benchmark & Game Scanner ---
-
-#[tauri::command]
-pub(crate) fn get_gaming_mode(state: State<'_, AppState>) -> bool {
-    *lock_or_recover(&state.gaming_mode_active)
-}
 
 #[tauri::command]
 pub(crate) fn get_boost_status(state: State<'_, AppState>) -> BoostStatusReport {
@@ -1677,11 +1689,6 @@ pub(crate) async fn get_conflict_apps(app: AppHandle) -> Result<Vec<ConflictAppI
 }
 
 #[tauri::command]
-pub(crate) fn get_power_source_status() -> PowerSourceStatus {
-    query_power_source_status()
-}
-
-#[tauri::command]
 pub(crate) async fn apply_audit_fix(
     action: String,
     target: Option<String>,
@@ -1694,27 +1701,7 @@ pub(crate) async fn apply_audit_fix(
             "enable_gpu_msi" => {
                 let reg_path =
                     target.ok_or_else(|| "Missing GPU device registry path".to_string())?;
-                let out = set_msi_mode(&reg_path, true, &state.safety)?;
-                if !out.dry_run {
-                    let subkey = format!(
-                        "{}\\Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties",
-                        reg_path
-                    );
-                    state.drift.record_registry(
-                        &format!("msi:{reg_path}"),
-                        "gpu",
-                        "GPU/PCIe MSI Mode",
-                        "MSI Mode устройства PCIe",
-                        RegistryHive::Hklm,
-                        &subkey,
-                        "MSISupported",
-                        RegistryValueData::Dword(1),
-                        true,
-                    );
-                    emit_drift_status(&app, &state);
-                }
-                maybe_track_reboot(&app, &state, &out, "GPU MSI Mode");
-                Ok(out)
+                apply_device_msi_mode_helper(&app, &state, &reg_path, true, "GPU MSI Mode")
             }
             "move_gpu_irq" => {
                 let reg_path =
@@ -1732,46 +1719,16 @@ pub(crate) async fn apply_audit_fix(
                     .and_then(|c| c.threads.first())
                     .map(|t| t.logical_index)
                     .unwrap_or(2);
-                let out = set_interrupt_affinity(&reg_path, &[logical_idx], false, &state.safety)?;
-                maybe_track_reboot(&app, &state, &out, "GPU IRQ Affinity");
-                Ok(out)
+                apply_device_irq_affinity_helper(
+                    &app,
+                    &state,
+                    &reg_path,
+                    &[logical_idx],
+                    false,
+                    "GPU IRQ Affinity",
+                )
             }
-            "enable_global_timer" => {
-                let dry_run = state.safety.is_dry_run();
-                state
-                    .memory
-                    .toggle_global_timer_requests(true, &state.safety)?;
-                if !dry_run {
-                    state.drift.record_registry(
-                        "global_timer",
-                        "timer",
-                        "GlobalTimerResolutionRequests",
-                        "GlobalTimerResolutionRequests",
-                        RegistryHive::Hklm,
-                        "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel",
-                        "GlobalTimerResolutionRequests",
-                        RegistryValueData::Dword(1),
-                        true,
-                    );
-                }
-                let out = RegistryActionOutcome {
-                    dry_run,
-                    reboot_required: true,
-                    message: if dry_run {
-                        if is_en {
-                            "[Dry-Run] Simulated GlobalTimerResolutionRequests=1".to_string()
-                        } else {
-                            "[Dry-Run] Симуляция GlobalTimerResolutionRequests=1".to_string()
-                        }
-                    } else if is_en {
-                        "Enabled GlobalTimerResolutionRequests=1 (reboot required)".to_string()
-                    } else {
-                        "Включён GlobalTimerResolutionRequests=1 (нужна перезагрузка)".to_string()
-                    },
-                };
-                maybe_track_reboot(&app, &state, &out, "GlobalTimerResolutionRequests");
-                Ok(out)
-            }
+            "enable_global_timer" => apply_global_timer_helper(&app, &state, true, is_en),
             "boost_power_plan" => {
                 let dry_run = state.safety.is_dry_run();
                 let status = state.power.engage_boost_permanent(&state.safety, is_en);
@@ -1781,128 +1738,14 @@ pub(crate) async fn apply_audit_fix(
                     message: status.detail,
                 })
             }
-            "enable_hags" => {
-                let out = toggle_hags_impl(true, &state.safety)?;
-                if !out.dry_run {
-                    state.drift.record_registry(
-                        "hags",
-                        "gpu",
-                        "HAGS (GPU Scheduling)",
-                        "HAGS (Планирование GPU)",
-                        RegistryHive::Hklm,
-                        "SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
-                        "HwSchMode",
-                        RegistryValueData::Dword(2),
-                        true,
-                    );
-                }
-                maybe_track_reboot(&app, &state, &out, "HAGS (ON)");
-                Ok(out)
-            }
-            "enable_game_mode" => {
-                let out = toggle_game_mode_impl(true, &state.safety)?;
-                if !out.dry_run {
-                    state.drift.record_registry(
-                        "game_mode",
-                        "gpu",
-                        "Windows Game Mode",
-                        "Игровой режим Windows",
-                        RegistryHive::Hkcu,
-                        "Software\\Microsoft\\GameBar",
-                        "AutoGameModeEnabled",
-                        RegistryValueData::Dword(1),
-                        false,
-                    );
-                    emit_drift_status(&app, &state);
-                }
-                Ok(out)
-            }
-            "disable_game_dvr" => {
-                let out = toggle_game_dvr_impl(false, &state.safety)?;
-                if !out.dry_run {
-                    state.drift.record_registry(
-                        "game_dvr",
-                        "gpu",
-                        "GameDVR Background Capture",
-                        "Фоновая запись GameDVR",
-                        RegistryHive::Hkcu,
-                        "System\\GameConfigStore",
-                        "GameDVR_Enabled",
-                        RegistryValueData::Dword(0),
-                        false,
-                    );
-                    emit_drift_status(&app, &state);
-                }
-                Ok(out)
-            }
-            "optimize_mmcss" => {
-                let out = apply_mmcss_gaming_profile(true, &state.safety)?;
-                if !out.dry_run {
-                    state.drift.record_registry(
-                        "mmcss_net_throttle",
-                        "mmcss",
-                        "MMCSS NetworkThrottlingIndex",
-                        "MMCSS NetworkThrottlingIndex",
-                        RegistryHive::Hklm,
-                        MMCSS_PROFILE_SUBKEY,
-                        "NetworkThrottlingIndex",
-                        RegistryValueData::Dword(0xFFFF_FFFF),
-                        true,
-                    );
-                    state.drift.record_registry(
-                        "mmcss_game_prio",
-                        "mmcss",
-                        "MMCSS Games Priority",
-                        "Приоритет игр MMCSS",
-                        RegistryHive::Hklm,
-                        MMCSS_GAMES_SUBKEY,
-                        "Priority",
-                        RegistryValueData::Dword(6),
-                        true,
-                    );
-                    emit_drift_status(&app, &state);
-                }
-                maybe_track_reboot(&app, &state, &out, "MMCSS Gaming Profile");
-                Ok(out)
-            }
+            "enable_hags" => apply_hags_helper(&app, &state, true),
+            "enable_game_mode" => apply_game_mode_helper(&app, &state, true),
+            "disable_game_dvr" => apply_game_dvr_helper(&app, &state, false),
+            "optimize_mmcss" => apply_mmcss_helper(&app, &state, true),
             "optimize_bus_power" => {
-                let c = set_core_parking_disabled_impl(true, &state.safety)?;
-                let u = set_usb_selective_suspend_impl(true, &state.safety)?;
-                let p = set_pcie_aspm_impl(true, &state.safety)?;
-                if !c.dry_run {
-                    state.drift.record_power_ac(
-                        "core_parking",
-                        "power",
-                        "CPU Core Parking (AC)",
-                        "Парковка ядер CPU (сеть)",
-                        "54533251-82be-4824-96c1-47b60b740d00",
-                        "0cc5b647-c1df-4637-891a-dec35c318583",
-                        100,
-                    );
-                }
-                if !u.dry_run {
-                    state.drift.record_power_ac(
-                        "usb_suspend",
-                        "power",
-                        "USB Selective Suspend (AC)",
-                        "Отключение USB (сеть)",
-                        "2a737441-1930-4402-8d77-b2bebba308a3",
-                        "48e6b7a6-50f5-4782-a5d4-53bb8f07e226",
-                        0,
-                    );
-                }
-                if !p.dry_run {
-                    state.drift.record_power_ac(
-                        "pcie_aspm",
-                        "power",
-                        "PCIe ASPM Link Power (AC)",
-                        "PCIe ASPM (сеть)",
-                        "501a4d13-42af-4429-9fd1-a8218c268e20",
-                        "ee12f906-d277-404b-b6da-e5fa1a576df5",
-                        0,
-                    );
-                }
-                emit_drift_status(&app, &state);
+                let c = apply_core_parking_helper(&app, &state, true)?;
+                let u = apply_usb_suspend_helper(&app, &state, true)?;
+                let p = apply_pcie_aspm_helper(&app, &state, true)?;
                 Ok(RegistryActionOutcome {
                     dry_run: c.dry_run || u.dry_run || p.dry_run,
                     reboot_required: false,
@@ -1921,10 +1764,17 @@ pub(crate) async fn run_latency_benchmark(
     state: State<'_, AppState>,
 ) -> Result<LatencyBenchmarkReport, String> {
     let active = *lock_or_recover(&state.gaming_mode_active);
-    let restore_hold = state.memory.current_hold_100ns();
-    tokio::task::spawn_blocking(move || run_latency_benchmark_impl(active, restore_hold))
-        .await
-        .map_err(|e| format!("Latency benchmark task failed: {e}"))?
+    let allow_live_timer = !state.safety.is_dry_run();
+    let restore_hold = if allow_live_timer {
+        state.memory.current_hold_100ns()
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        run_latency_benchmark_impl(active, restore_hold, allow_live_timer)
+    })
+    .await
+    .map_err(|e| format!("Latency benchmark task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1949,6 +1799,71 @@ pub struct PickedTextFile {
 const MAX_PICKED_TEXT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[cfg(windows)]
+struct ComStaGuard(bool);
+
+#[cfg(windows)]
+impl ComStaGuard {
+    fn init() -> Result<Self, String> {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        // RPC_E_CHANGED_MODE (0x80010106) means COM is already initialized with another model.
+        if hr.is_err() && hr != windows::core::HRESULT(0x80010106u32 as i32) {
+            return Err(format!("CoInitializeEx failed: {:?}", hr));
+        }
+        Ok(Self(hr.is_ok()))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn shell_item_to_path(
+    item: &windows::Win32::UI::Shell::IShellItem,
+) -> Result<String, String> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::SIGDN_FILESYSPATH;
+    let pwstr = item
+        .GetDisplayName(SIGDN_FILESYSPATH)
+        .map_err(|e| format!("Failed to resolve file path: {e}"))?;
+    let path = pwstr
+        .to_string()
+        .map_err(|e| format!("Invalid UTF-16 file path: {e}"));
+    CoTaskMemFree(Some(pwstr.0 as *const _));
+    path
+}
+
+#[cfg(windows)]
+async fn run_sta_file_dialog<F>(
+    app: &AppHandle,
+    task_label: &'static str,
+    f: F,
+) -> Result<Option<String>, String>
+where
+    F: FnOnce(Option<isize>) -> Result<Option<String>, String> + Send + 'static,
+{
+    let owner_hwnd = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize);
+    tokio::task::spawn_blocking(move || {
+        std::thread::spawn(move || f(owner_hwnd))
+            .join()
+            .map_err(|_| format!("{task_label} dialog thread panicked"))?
+    })
+    .await
+    .map_err(|e| format!("{task_label} task failed: {e}"))?
+}
+
+#[cfg(windows)]
 fn win32_pick_file_path(
     owner_hwnd: Option<isize>,
     title: String,
@@ -1957,32 +1872,14 @@ fn win32_pick_file_path(
 ) -> Result<Option<String>, String> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
         FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-        FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+        FOS_PATHMUSTEXIST,
     };
 
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    let _com_guard = ComGuard(hr.is_ok());
-    // RPC_E_CHANGED_MODE (0x80010106) means COM is already initialized with another model;
-    // still fail loudly only on other errors.
-    if hr.is_err() && hr != windows::core::HRESULT(0x80010106u32 as i32) {
-        return Err(format!("CoInitializeEx failed: {:?}", hr));
-    }
+    let _com_guard = ComStaGuard::init()?;
 
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
@@ -2046,14 +1943,7 @@ fn win32_pick_file_path(
         let item = dialog
             .GetResult()
             .map_err(|e| format!("Failed to read selected file: {e}"))?;
-        let pwstr = item
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .map_err(|e| format!("Failed to resolve file path: {e}"))?;
-        let path = pwstr
-            .to_string()
-            .map_err(|e| format!("Invalid UTF-16 file path: {e}"));
-        CoTaskMemFree(Some(pwstr.0 as *const _));
-        Ok(Some(path?))
+        Ok(Some(shell_item_to_path(&item)?))
     }
 }
 
@@ -2067,30 +1957,14 @@ fn win32_save_file_path(
 ) -> Result<Option<String>, String> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
         FileSaveDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT,
-        FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+        FOS_PATHMUSTEXIST,
     };
 
-    struct ComGuard(bool);
-    impl Drop for ComGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    let _com_guard = ComGuard(hr.is_ok());
-    if hr.is_err() && hr != windows::core::HRESULT(0x80010106u32 as i32) {
-        return Err(format!("CoInitializeEx failed: {:?}", hr));
-    }
+    let _com_guard = ComStaGuard::init()?;
 
     unsafe {
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
@@ -2152,14 +2026,7 @@ fn win32_save_file_path(
         let item = dialog
             .GetResult()
             .map_err(|e| format!("Failed to read destination path: {e}"))?;
-        let pwstr = item
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .map_err(|e| format!("Failed to resolve save path: {e}"))?;
-        let path = pwstr
-            .to_string()
-            .map_err(|e| format!("Invalid UTF-16 save path: {e}"));
-        CoTaskMemFree(Some(pwstr.0 as *const _));
-        Ok(Some(path?))
+        Ok(Some(shell_item_to_path(&item)?))
     }
 }
 
@@ -2172,47 +2039,40 @@ pub(crate) async fn pick_text_file(
 ) -> Result<Option<PickedTextFile>, String> {
     #[cfg(windows)]
     {
-        let owner_hwnd = app
-            .get_webview_window("main")
-            .and_then(|w| w.hwnd().ok())
-            .map(|h| h.0 as isize);
-
-        let selected = tokio::task::spawn_blocking(move || {
-            std::thread::spawn(move || {
-                win32_pick_file_path(owner_hwnd, title, filter_name, extensions)
-            })
-            .join()
-            .map_err(|_| "File dialog thread panicked".to_string())?
+        let selected = run_sta_file_dialog(&app, "pick_text_file", move |owner_hwnd| {
+            win32_pick_file_path(owner_hwnd, title, filter_name, extensions)
         })
-        .await
-        .map_err(|e| format!("pick_text_file task failed: {e}"))??;
+        .await?;
 
         let Some(path) = selected else {
             return Ok(None);
         };
 
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| format!("Failed to inspect selected file: {e}"))?;
-        if meta.len() > MAX_PICKED_TEXT_FILE_BYTES {
-            return Err(format!(
-                "Selected file is too large ({:.1} MiB; max 32 MiB).",
-                meta.len() as f64 / (1024.0 * 1024.0)
-            ));
-        }
-
-        let bytes =
-            std::fs::read(&path).map_err(|e| format!("Failed to read selected file: {e}"))?;
-        let name = std::path::Path::new(&path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file")
-            .to_string();
-        let content = String::from_utf8_lossy(&bytes).into_owned();
-        Ok(Some(PickedTextFile {
-            name,
-            path,
-            content,
-        }))
+        tokio::task::spawn_blocking(move || {
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| format!("Failed to inspect selected file: {e}"))?;
+            if meta.len() > MAX_PICKED_TEXT_FILE_BYTES {
+                return Err(format!(
+                    "Selected file is too large ({:.1} MiB; max 32 MiB).",
+                    meta.len() as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("Failed to read selected file: {e}"))?;
+            let name = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let content = String::from_utf8_lossy(&bytes).into_owned();
+            Ok(Some(PickedTextFile {
+                name,
+                path,
+                content,
+            }))
+        })
+        .await
+        .map_err(|e| format!("pick_text_file read task failed: {e}"))?
     }
     #[cfg(not(windows))]
     {
@@ -2232,27 +2092,21 @@ pub(crate) async fn save_text_file(
 ) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
-        let owner_hwnd = app
-            .get_webview_window("main")
-            .and_then(|w| w.hwnd().ok())
-            .map(|h| h.0 as isize);
-
-        let selected = tokio::task::spawn_blocking(move || {
-            std::thread::spawn(move || {
-                win32_save_file_path(owner_hwnd, title, default_name, filter_name, extension)
-            })
-            .join()
-            .map_err(|_| "Save dialog thread panicked".to_string())?
+        let selected = run_sta_file_dialog(&app, "save_text_file", move |owner_hwnd| {
+            win32_save_file_path(owner_hwnd, title, default_name, filter_name, extension)
         })
-        .await
-        .map_err(|e| format!("save_text_file task failed: {e}"))??;
+        .await?;
 
         let Some(path) = selected else {
             return Ok(None);
         };
-        std::fs::write(&path, content.as_bytes())
-            .map_err(|e| format!("Failed to save file: {e}"))?;
-        Ok(Some(path))
+        tokio::task::spawn_blocking(move || {
+            std::fs::write(&path, content.as_bytes())
+                .map_err(|e| format!("Failed to save file: {e}"))?;
+            Ok(Some(path))
+        })
+        .await
+        .map_err(|e| format!("save_text_file write task failed: {e}"))?
     }
     #[cfg(not(windows))]
     {

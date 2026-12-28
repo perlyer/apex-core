@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
@@ -22,7 +23,7 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
-import { APEX_EASE } from "./UiMotion";
+import { APEX_EASE, registerOverlayEscape, useDialogFocus } from "./UiMotion";
 import { useLang } from "../lib/i18n";
 import type { NavTab } from "../types/apex";
 
@@ -142,7 +143,10 @@ export function CommandPalette({
   const { isEn, t } = useLang();
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const actions = useMemo<PaletteAction[]>(() => {
     const list: PaletteAction[] = [
@@ -243,27 +247,33 @@ export function CommandPalette({
 
   useEffect(() => {
     if (!open) return;
+    return registerOverlayEscape(() => onCloseRef.current());
+  }, [open]);
+
+  useDialogFocus(open, dialogRef);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "ArrowDown") {
         e.preventDefault();
-        onClose();
-      } else if (e.key === "ArrowDown") {
-        e.preventDefault();
+        if (filtered.length === 0) return;
         setActiveIdx((i) => Math.min(filtered.length - 1, i + 1));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
+        if (filtered.length === 0) return;
         setActiveIdx((i) => Math.max(0, i - 1));
       } else if (e.key === "Enter" && filtered[activeIdx]) {
         e.preventDefault();
         filtered[activeIdx].run();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [activeIdx, filtered, onClose, open]);
+  }, [activeIdx, filtered, open]);
 
-  return (
+  const paletteTree = (
     <AnimatePresence>
       {open && (
         <motion.div
@@ -272,21 +282,27 @@ export function CommandPalette({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.14 }}
           onClick={onClose}
-          className="fixed inset-0 z-[95] bg-black/70 backdrop-blur-sm flex items-start justify-center pt-[12vh] px-4"
+          className="fixed inset-0 z-[95] bg-black/70 backdrop-blur-sm flex items-start justify-center pt-[10vh] px-4 overscroll-contain"
         >
           <motion.div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("Command Palette", "Палитра команд")}
+            tabIndex={-1}
             initial={{ opacity: 0, y: -12, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -8, scale: 0.97 }}
             transition={{ duration: 0.16, ease: APEX_EASE }}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg rounded-2xl border border-zinc-700/90 bg-[#101116] shadow-2xl overflow-hidden"
+            className="w-full max-w-lg max-h-[calc(100dvh-2rem)] flex flex-col rounded-2xl border border-zinc-700/90 bg-[#101116] shadow-2xl overflow-hidden focus:outline-none"
           >
-            <div className="flex items-center gap-2.5 border-b border-white/[0.08] px-4 py-3">
-              <Search className="h-4 w-4 text-zinc-400 shrink-0" />
+            <div className="flex items-center gap-2.5 border-b border-white/[0.08] px-4 py-3 shrink-0">
+              <Search className="h-4 w-4 text-zinc-400 shrink-0" aria-hidden="true" />
               <input
                 type="text"
                 autoFocus
+                aria-label={t("Search commands or pages", "Поиск команд или вкладок")}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t("Search commands or pages...", "Поиск команд или вкладок...")}
@@ -297,7 +313,7 @@ export function CommandPalette({
               </kbd>
             </div>
 
-            <div className="max-h-72 overflow-y-auto p-1.5">
+            <div role="listbox" className="max-h-72 overflow-y-auto overscroll-contain p-1.5">
               {filtered.length === 0 ? (
                 <div className="py-8 text-center text-xs text-zinc-500">
                   {t("No matching commands.", "Команды не найдены.")}
@@ -308,11 +324,14 @@ export function CommandPalette({
                   return (
                     <button
                       key={item.id}
+                      role="option"
+                      aria-selected={selected}
                       ref={(el) => {
                         itemRefs.current[idx] = el;
                       }}
                       type="button"
                       onMouseEnter={() => setActiveIdx(idx)}
+                      onFocus={() => setActiveIdx(idx)}
                       onClick={() => {
                         item.run();
                         onClose();
@@ -340,4 +359,7 @@ export function CommandPalette({
       )}
     </AnimatePresence>
   );
+
+  if (typeof document === "undefined") return paletteTree;
+  return createPortal(paletteTree, document.body);
 }

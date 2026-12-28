@@ -145,17 +145,27 @@ export function OnboardingModal({
         <div className="space-y-2">
           <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs text-zinc-200">
-              <Radio className="h-3.5 w-3.5 text-emerald-400" />
+              <Radio className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
               <span>{t("Streamer Mode (protect OBS / Discord)", "Режим стримера (защита OBS / Discord)")}</span>
             </div>
-            <ToggleSwitch checked={streamerMode} onChange={setStreamerMode} accent="emerald" />
+            <ToggleSwitch
+              checked={streamerMode}
+              onChange={setStreamerMode}
+              accent="emerald"
+              ariaLabel={t("Streamer Mode (protect OBS / Discord)", "Режим стримера (защита OBS / Discord)")}
+            />
           </div>
           <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs text-zinc-200">
-              <ShieldCheck className="h-3.5 w-3.5 text-amber-400" />
+              <ShieldCheck className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
               <span>{t("Start in Dry-Run preview (no OS changes)", "Начать в Dry-Run (только симуляция)")}</span>
             </div>
-            <ToggleSwitch checked={dryRun} onChange={setDryRun} accent="amber" />
+            <ToggleSwitch
+              checked={dryRun}
+              onChange={setDryRun}
+              accent="amber"
+              ariaLabel={t("Start in Dry-Run preview (no OS changes)", "Начать в Dry-Run (только симуляция)")}
+            />
           </div>
         </div>
 

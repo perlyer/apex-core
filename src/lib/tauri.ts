@@ -24,7 +24,6 @@ import type {
   NoisyProcessInfo,
   PciDeviceInfo,
   PickedTextFile,
-  PowerSourceStatus,
   ProfileImportResult,
   PurgeMode,
   PurgeResult,
@@ -32,7 +31,6 @@ import type {
   RevertReport,
   RunningProcessInfo,
   SafetyStatus,
-  SessionRecord,
   ShaderCacheSummary,
   ShaderCleanResult,
   SystemAuditReport,
@@ -55,6 +53,114 @@ async function callBackend<T>(cmd: string, args?: Record<string, unknown>): Prom
   return invoke<T>(cmd, args);
 }
 
+function browserPickTextFile(extensions: string[]): Promise<PickedTextFile | null> {
+  if (typeof document === "undefined") {
+    return Promise.resolve(null);
+  }
+  return new Promise<PickedTextFile | null>((resolve, reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    const accept = extensions
+      .map((ext) => ext.trim().replace(/^\.+/, ""))
+      .filter((ext) => ext.length > 0)
+      .map((ext) => `.${ext}`)
+      .join(",");
+    if (accept) {
+      input.accept = accept;
+    }
+    input.style.position = "fixed";
+    input.style.left = "-9999px";
+    input.style.opacity = "0";
+    input.style.pointerEvents = "none";
+
+    let settled = false;
+    let focusTimer: number | null = null;
+
+    const cleanup = () => {
+      if (focusTimer !== null) {
+        window.clearTimeout(focusTimer);
+        focusTimer = null;
+      }
+      window.removeEventListener("focus", onWindowFocus);
+      input.removeEventListener("change", onChange);
+      input.removeEventListener("cancel", onCancel);
+      input.remove();
+    };
+
+    const finish = (value: PickedTextFile | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onChange = () => {
+      const file = input.files?.[0];
+      if (!file) {
+        finish(null);
+        return;
+      }
+      void file
+        .text()
+        .then((content) => finish({ name: file.name, path: file.name, content }))
+        .catch(fail);
+    };
+
+    const onCancel = () => {
+      finish(null);
+    };
+
+    const onWindowFocus = () => {
+      if (focusTimer !== null) window.clearTimeout(focusTimer);
+      focusTimer = window.setTimeout(() => {
+        if (!settled && (!input.files || input.files.length === 0)) {
+          finish(null);
+        }
+      }, 300);
+    };
+
+    input.addEventListener("change", onChange);
+    input.addEventListener("cancel", onCancel);
+    window.addEventListener("focus", onWindowFocus);
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
+function browserSaveTextFile(
+  defaultName: string,
+  extension: string,
+  content: string
+): Promise<string | null> {
+  if (typeof document === "undefined") {
+    return Promise.resolve(null);
+  }
+  const ext = extension.trim().replace(/^\.+/, "").toLowerCase();
+  const mime =
+    ext === "json"
+      ? "application/json;charset=utf-8"
+      : ext === "csv"
+        ? "text/csv;charset=utf-8"
+        : "text/plain;charset=utf-8";
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = defaultName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return Promise.resolve(defaultName);
+}
+
 export const api = {
   // Consolidated Startup
   getInitialSnapshot: () => callBackend<InitialAppSnapshot>("get_initial_snapshot"),
@@ -63,11 +169,7 @@ export const api = {
   showMainWindow: () => callBackend<void>("show_main_window"),
   setCompactMode: (enabled: boolean) => callBackend<void>("set_compact_mode", { enabled }),
   openGithubRepo: (url?: string) => callBackend<void>("open_github_repo", { url }),
-  getAppVersion: () => callBackend<string>("get_app_version"),
-  getAutostart: () => callBackend<boolean>("get_autostart"),
-  getAutostartStatus: () => callBackend<AutostartStatus>("get_autostart_status"),
   setAutostart: (enabled: boolean) => callBackend<AutostartStatus>("set_autostart", { enabled }),
-  getCachedUpdateStatus: () => callBackend<UpdateCheckResult | null>("get_cached_update_status"),
   checkForUpdates: () => callBackend<UpdateCheckResult>("check_for_updates"),
   downloadAndInstallUpdate: (
     downloadUrl: string,
@@ -90,7 +192,6 @@ export const api = {
   listBuiltinPresets: () => callBackend<BuiltinPresetInfo[]>("list_builtin_presets"),
   applyBuiltinPreset: (presetId: string) =>
     callBackend<ProfileImportResult>("apply_builtin_preset", { presetId }),
-  getAppSettings: () => callBackend<AppSettings>("get_app_settings"),
   updateAppSettings: (settings: AppSettings) =>
     callBackend<AppSettings>("update_app_settings", { settings }),
 
@@ -110,11 +211,9 @@ export const api = {
   reapplyConfigDrift: () => callBackend<DriftReapplyResult>("reapply_config_drift"),
   dismissConfigDrift: (id?: string) =>
     callBackend<void>("dismiss_config_drift", { id: id ?? null }),
-  getSessionHistory: () => callBackend<SessionRecord[]>("get_session_history"),
   clearSessionHistory: () => callBackend<void>("clear_session_history"),
 
   // CPU & Watchdog
-  getCpuTopology: () => callBackend<CpuTopology>("get_cpu_topology"),
   refreshCpuTopology: () => callBackend<CpuTopology>("refresh_cpu_topology"),
   getCpuUsage: () => callBackend<CpuUsageSnapshot>("get_cpu_usage"),
   getWatchdogState: () => callBackend<WatchdogStateSnapshot>("get_watchdog_state"),
@@ -132,27 +231,35 @@ export const api = {
   restoreProcessPid: (pid: number) =>
     callBackend<string>("restore_process_pid", { pid }),
 
-  // Native Elevated Windows File Dialogs
-  pickTextFile: (title: string, filterName: string, extensions: string[]) =>
-    callBackend<PickedTextFile | null>("pick_text_file", {
-      title,
-      filterName,
-      extensions,
-    }),
+  // Native Elevated Windows File Dialogs (with transparent browser fallback outside Tauri)
+  pickTextFile: (
+    title: string,
+    filterName: string,
+    extensions: string[]
+  ): Promise<PickedTextFile | null> =>
+    isTauriRuntime()
+      ? callBackend<PickedTextFile | null>("pick_text_file", {
+          title,
+          filterName,
+          extensions,
+        })
+      : browserPickTextFile(extensions),
   saveTextFile: (
     title: string,
     defaultName: string,
     filterName: string,
     extension: string,
     content: string
-  ) =>
-    callBackend<string | null>("save_text_file", {
-      title,
-      defaultName,
-      filterName,
-      extension,
-      content,
-    }),
+  ): Promise<string | null> =>
+    isTauriRuntime()
+      ? callBackend<string | null>("save_text_file", {
+          title,
+          defaultName,
+          filterName,
+          extension,
+          content,
+        })
+      : browserSaveTextFile(defaultName, extension, content),
 
   // GPU & Interrupts
   scanPciDevices: () => callBackend<PciDeviceInfo[]>("scan_pci_devices"),
@@ -207,7 +314,6 @@ export const api = {
   // RAM & System Timer
   getMemorySnapshot: () => callBackend<MemorySnapshot>("get_memory_snapshot"),
   purgeMemory: (mode: PurgeMode) => callBackend<PurgeResult>("purge_memory", { mode }),
-  getAutoPurgeConfig: () => callBackend<AutoPurgeConfig>("get_auto_purge_config"),
   setAutoPurgeConfig: (config: AutoPurgeConfig) =>
     callBackend<AutoPurgeConfig>("set_auto_purge_config", { config }),
   getTimerResolution: () => callBackend<TimerResolutionInfo>("get_timer_resolution"),
@@ -223,12 +329,10 @@ export const api = {
     callBackend<RegistryActionOutcome>("toggle_global_timer_requests", { enable }),
 
   // Gaming Mode & Diagnostics
-  getGamingMode: () => callBackend<boolean>("get_gaming_mode"),
   getBoostStatus: () => callBackend<BoostStatusReport>("get_boost_status"),
   setGamingMode: (enabled: boolean) => callBackend<BoostStatusReport>("set_gaming_mode", { enabled }),
   runSystemAudit: () => callBackend<SystemAuditReport>("run_system_audit"),
   getConflictApps: () => callBackend<ConflictAppInfo[]>("get_conflict_apps"),
-  getPowerSourceStatus: () => callBackend<PowerSourceStatus>("get_power_source_status"),
   applyAuditFix: (action: string, target?: string | null) =>
     callBackend<RegistryActionOutcome>("apply_audit_fix", { action, target: target ?? null }),
   runLatencyBenchmark: () => callBackend<LatencyBenchmarkReport>("run_latency_benchmark"),

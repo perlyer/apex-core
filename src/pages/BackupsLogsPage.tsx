@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -42,9 +42,10 @@ import {
   AnimatedBanner,
   AnimatedModal,
   ToggleSwitch,
+  registerOverlayEscape,
 } from "../components/UiMotion";
 import { useLang } from "../lib/i18n";
-import { api, isTauriRuntime } from "../lib/tauri";
+import { api } from "../lib/tauri";
 import type {
   AppSettings,
   AuditLogEntry,
@@ -166,8 +167,14 @@ function formatRegValue(val: RegistryValueData | null, missingLabel: string): st
   if (!val) return missingLabel;
   if (val.kind === "Dword")
     return `REG_DWORD = ${val.value} (0x${val.value.toString(16).toUpperCase()})`;
-  if (val.kind === "Qword")
-    return `REG_QWORD = ${val.value} (0x${BigInt(val.value).toString(16).toUpperCase()})`;
+  if (val.kind === "Qword") {
+    try {
+      const big = BigInt(val.value);
+      return `REG_QWORD = ${big.toString(10)} (0x${big.toString(16).toUpperCase()})`;
+    } catch {
+      return `REG_QWORD = ${String(val.value)}`;
+    }
+  }
   if (val.kind === "String") return `REG_SZ = "${val.value}"`;
   return `REG_BINARY [${val.value.map((b) => b.toString(16).padStart(2, "0").toUpperCase()).join(" ")}]`;
 }
@@ -216,18 +223,25 @@ export function BackupsLogsPage({
   const [profileStatus, setProfileStatus] = useState<{ tone: "emerald" | "amber" | "red"; text: string } | null>(null);
   const [busyProfile, setBusyProfile] = useState(false);
   const [busyPresetId, setBusyPresetId] = useState<string | null>(null);
+  const [busyRevert, setBusyRevert] = useState(false);
+  const [busyRestoreSnap, setBusyRestoreSnap] = useState<string | null>(null);
   const [shareCodeInput, setShareCodeInput] = useState("");
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [appPickerOpen, setAppPickerOpen] = useState(false);
   const [appSearch, setAppSearch] = useState("");
   const [showNotes, setShowNotes] = useState(false);
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const pickerButtonRef = useRef<HTMLButtonElement | null>(null);
   const pickerPortalRef = useRef<HTMLDivElement | null>(null);
-  const [pickerPos, setPickerPos] = useState<{ top: number; left: number; width: number }>({
+  const [pickerPos, setPickerPos] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  }>({
     top: 120,
     left: 240,
     width: 320,
+    maxHeight: 320,
   });
   const [recordingHotkey, setRecordingHotkey] = useState(false);
 
@@ -252,30 +266,48 @@ export function BackupsLogsPage({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [recordingHotkey, settings, onUpdateSettings]);
 
+  const closePickerAndRestoreFocus = useCallback(() => {
+    setAppPickerOpen(false);
+    pickerButtonRef.current?.focus();
+  }, []);
+
+  const updatePickerPos = useCallback(() => {
+    const btn = pickerButtonRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const margin = 12;
+    const width = Math.min(320, Math.max(220, vw - margin * 2));
+    const minLeft = vw >= 820 ? Math.min(236, Math.max(margin, vw - width - margin)) : margin;
+    const maxLeft = Math.max(minLeft, vw - width - margin);
+    const preferredLeft = rect.right - width;
+    const left = Math.max(minLeft, Math.min(preferredLeft, maxLeft));
+
+    const maxHeight = Math.max(160, vh - margin * 2);
+    const measuredH = pickerPortalRef.current?.offsetHeight ?? 280;
+    const popH = Math.min(measuredH, maxHeight);
+    const spaceBelow = vh - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    const openAbove = spaceBelow < popH && spaceAbove > spaceBelow;
+    const rawTop = openAbove ? rect.top - popH - 8 : rect.bottom + 8;
+    const top = Math.max(margin, Math.min(rawTop, Math.max(margin, vh - popH - margin)));
+    setPickerPos({ top, left, width, maxHeight });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!appPickerOpen) return;
+    updatePickerPos();
+    const raf = requestAnimationFrame(updatePickerPos);
+    return () => cancelAnimationFrame(raf);
+  }, [appPickerOpen, appSearch, installedApps.length, updatePickerPos]);
+
   useEffect(() => {
     if (!appPickerOpen) return;
     if (installedApps.length === 0) {
       void onRefreshApps();
     }
-    const updatePos = () => {
-      const btn = pickerButtonRef.current;
-      if (!btn) return;
-      const rect = btn.getBoundingClientRect();
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const width = Math.min(320, Math.max(240, vw - 24));
-      const minLeft = Math.min(236, Math.max(12, vw - width - 12));
-      const maxLeft = Math.max(minLeft, vw - width - 12);
-      const preferredLeft = rect.right - width;
-      const left = Math.max(minLeft, Math.min(preferredLeft, maxLeft));
-      const estHeight = 320;
-      const top =
-        rect.bottom + 8 + estHeight > vh && rect.top - estHeight > 12
-          ? Math.max(12, rect.top - estHeight - 8)
-          : Math.min(vh - 80, rect.bottom + 8);
-      setPickerPos({ top, left, width });
-    };
-    updatePos();
+    const unregisterEsc = registerOverlayEscape(closePickerAndRestoreFocus);
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (
@@ -286,23 +318,22 @@ export function BackupsLogsPage({
       }
       setAppPickerOpen(false);
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setAppPickerOpen(false);
+    const onScroll = (e: Event) => {
+      if (pickerPortalRef.current && e.target instanceof Node && pickerPortalRef.current.contains(e.target)) {
+        return;
       }
+      updatePickerPos();
     };
-    window.addEventListener("resize", updatePos);
-    window.addEventListener("scroll", updatePos, true);
-    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", updatePickerPos);
+    window.addEventListener("scroll", onScroll, true);
     document.addEventListener("mousedown", onMouseDown);
     return () => {
-      window.removeEventListener("resize", updatePos);
-      window.removeEventListener("scroll", updatePos, true);
-      window.removeEventListener("keydown", onKeyDown, true);
+      unregisterEsc();
+      window.removeEventListener("resize", updatePickerPos);
+      window.removeEventListener("scroll", onScroll, true);
       document.removeEventListener("mousedown", onMouseDown);
     };
-  }, [appPickerOpen, installedApps.length, onRefreshApps]);
+  }, [appPickerOpen, installedApps.length, onRefreshApps, closePickerAndRestoreFocus, updatePickerPos]);
 
   const pickerCandidates = useMemo(() => {
     const q = appSearch.trim().toLowerCase();
@@ -401,35 +432,19 @@ export function BackupsLogsPage({
       const json = await onExportProfile();
       const dateStr = new Date().toISOString().slice(0, 10);
       const defaultName = `apexcore-profile-${dateStr}.json`;
-      if (isTauriRuntime()) {
-        const savedPath = await api.saveTextFile(
-          t("Export ApexCore Profile", "Экспорт профиля ApexCore"),
-          defaultName,
-          "JSON Profile",
-          "json",
-          json
-        );
-        if (savedPath) {
-          setProfileStatus({
-            tone: "emerald",
-            text: t(`Saved ${savedPath}`, `Сохранено: ${savedPath}`),
-          });
-        }
-        return;
+      const savedPath = await api.saveTextFile(
+        t("Export ApexCore Profile", "Экспорт профиля ApexCore"),
+        defaultName,
+        "JSON Profile",
+        "json",
+        json
+      );
+      if (savedPath) {
+        setProfileStatus({
+          tone: "emerald",
+          text: t(`Saved ${savedPath}`, `Сохранено: ${savedPath}`),
+        });
       }
-      const blob = new Blob([json], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = defaultName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      setProfileStatus({
-        tone: "emerald",
-        text: t(`Downloaded ${defaultName}`, `Скачан файл ${defaultName}`),
-      });
     } catch (err) {
       setProfileStatus({ tone: "red", text: String(err) });
     } finally {
@@ -494,10 +509,6 @@ export function BackupsLogsPage({
   }
 
   async function handleImportButtonClick() {
-    if (!isTauriRuntime()) {
-      fileInputRef.current?.click();
-      return;
-    }
     setBusyProfile(true);
     setProfileStatus(null);
     try {
@@ -508,26 +519,6 @@ export function BackupsLogsPage({
       );
       if (!picked) return;
       const res = await onImportProfile(picked.content);
-      setProfileStatus({
-        tone: res.dry_run ? "amber" : "emerald",
-        text: res.message,
-      });
-    } catch (err) {
-      setProfileStatus({ tone: "red", text: String(err) });
-    } finally {
-      setBusyProfile(false);
-    }
-  }
-
-  async function handleImportFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
-    setBusyProfile(true);
-    setProfileStatus(null);
-    try {
-      const text = await file.text();
-      const res = await onImportProfile(text);
       setProfileStatus({
         tone: res.dry_run ? "amber" : "emerald",
         text: res.message,
@@ -556,23 +547,31 @@ export function BackupsLogsPage({
   }, [logs, logFilter, searchQuery]);
 
   async function handleRevertAll() {
+    if (busyRevert) return;
     setErrorMsg(null);
+    setBusyRevert(true);
     try {
       const rep = await onRevertAll();
       setReport(rep);
       setConfirmRevert(false);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyRevert(false);
     }
   }
 
   async function handleRestoreSnap(filename: string) {
+    if (busyRestoreSnap !== null || busyRevert) return;
     setErrorMsg(null);
+    setBusyRestoreSnap(filename);
     try {
       const rep = await onRestoreSnapshot(filename);
       setReport(rep);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyRestoreSnap(null);
     }
   }
 
@@ -590,8 +589,11 @@ export function BackupsLogsPage({
             </span>
           </div>
           <div className="flex items-center gap-2 text-xs">
-            <span className="text-zinc-400">{t("Interface Language:", "Язык интерфейса:")}</span>
+            <label htmlFor="settings-lang-select" className="text-zinc-400">
+              {t("Interface Language:", "Язык интерфейса:")}
+            </label>
             <select
+              id="settings-lang-select"
               value={settings?.language ?? "auto"}
               onChange={(e) =>
                 settings && onUpdateSettings({ ...settings, language: e.target.value })
@@ -1055,10 +1057,12 @@ export function BackupsLogsPage({
             <button
               ref={pickerButtonRef}
               type="button"
+              aria-expanded={appPickerOpen}
+              aria-haspopup="dialog"
               onClick={() => setAppPickerOpen((v) => !v)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/25"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("Choose App", "Выбрать программу")}</span>
             </button>
 
@@ -1067,42 +1071,41 @@ export function BackupsLogsPage({
               createPortal(
                 <div
                   ref={pickerPortalRef}
+                  role="dialog"
+                  aria-label={t("Choose app to protect", "Выберите приложение для защиты")}
                   style={{
                     position: "fixed",
                     top: `${pickerPos.top}px`,
                     left: `${pickerPos.left}px`,
                     width: `${pickerPos.width}px`,
+                    maxHeight: `${pickerPos.maxHeight}px`,
                   }}
-                  className="rounded-xl border border-white/15 bg-[#0e1015] shadow-2xl shadow-black/80 z-[120] p-2.5 space-y-2"
+                  className="flex flex-col rounded-xl border border-white/15 bg-[#0e1015] shadow-2xl shadow-black/80 z-[90] p-2.5 space-y-2 overflow-hidden overscroll-contain"
                 >
-                  <div className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#090A0D] px-2.5 py-1.5">
-                    <Search className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+                  <div className="flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#090A0D] px-2.5 py-1.5 shrink-0">
+                    <Search className="h-3.5 w-3.5 text-zinc-500 shrink-0" aria-hidden="true" />
                     <input
                       type="text"
                       autoFocus
+                      aria-label={t("Search running or installed apps", "Поиск по названию программы")}
                       value={appSearch}
                       onChange={(e) => setAppSearch(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Escape") {
-                          e.stopPropagation();
-                          setAppPickerOpen(false);
-                        }
-                      }}
                       placeholder={t("Search running or installed apps...", "Поиск по названию программы...")}
                       className="w-full bg-transparent text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
                     />
                     {appSearch && (
                       <button
                         type="button"
+                        aria-label={t("Clear app search", "Очистить поиск")}
                         onClick={() => setAppSearch("")}
                         className="text-zinc-500 hover:text-zinc-200"
                       >
-                        <X className="h-3 w-3" />
+                        <X className="h-3 w-3" aria-hidden="true" />
                       </button>
                     )}
                   </div>
 
-                  <div className="max-h-60 overflow-y-auto space-y-1 pr-0.5">
+                  <div className="max-h-60 overflow-y-auto overscroll-contain space-y-1 pr-0.5">
                     {pickerCandidates.map((item) => {
                       const active = exclusions.some(
                         (x) => x.toLowerCase() === item.exe.toLowerCase()
@@ -1214,15 +1217,15 @@ export function BackupsLogsPage({
                   type="button"
                   title={custom}
                   onClick={() => void toggleExclusion(custom)}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-100"
+                  className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-full border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-100"
                 >
                   {info.iconUrl ? (
-                    <img src={info.iconUrl} alt="" className="h-4 w-4 rounded-sm object-contain" />
+                    <img src={info.iconUrl} alt="" className="h-4 w-4 rounded-sm object-contain shrink-0" />
                   ) : (
-                    <AppWindow className="h-3.5 w-3.5 text-emerald-300" />
+                    <AppWindow className="h-3.5 w-3.5 text-emerald-300 shrink-0" />
                   )}
-                  <span>{info.label}</span>
-                  <X className="h-3 w-3 text-emerald-300" />
+                  <span className="truncate">{info.label}</span>
+                  <X className="h-3 w-3 text-emerald-300 shrink-0" />
                 </button>
               );
             })}
@@ -1254,18 +1257,21 @@ export function BackupsLogsPage({
                     settings.smart_game_detect &&
                     settings.smart_background_offload &&
                     settings.power_plan_boost &&
-                    settings.streamer_mode) ||
+                    settings.streamer_mode &&
+                    !settings.auto_boost_enabled) ||
                   (preset.id === "dual_ccd_x3d" &&
                     settings.boost_profile === "esports" &&
                     settings.smart_game_detect &&
                     settings.smart_background_offload &&
                     settings.power_plan_boost &&
-                    settings.auto_boost_enabled &&
-                    !settings.streamer_mode) ||
+                    !settings.streamer_mode &&
+                    settings.auto_boost_enabled) ||
                   (preset.id === "silent_laptop" &&
                     settings.boost_profile === "laptop" &&
                     !settings.power_plan_boost &&
-                    !settings.smart_background_offload));
+                    !settings.smart_background_offload &&
+                    !settings.streamer_mode &&
+                    !settings.auto_boost_enabled));
               return (
               <div
                 key={preset.id}
@@ -1337,13 +1343,6 @@ export function BackupsLogsPage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".json,application/json"
-              onChange={(e) => void handleImportFile(e)}
-              className="hidden"
-            />
             <motion.button
               type="button"
               whileHover={{ y: -1 }}
@@ -1372,11 +1371,12 @@ export function BackupsLogsPage({
 
         {/* Share Code (APEX1:...) Row */}
         <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-1.5 text-xs text-zinc-400 shrink-0">
-            <Share2 className="h-3.5 w-3.5 text-indigo-400" />
+          <label htmlFor="settings-share-code" className="inline-flex items-center gap-1.5 text-xs text-zinc-400 shrink-0">
+            <Share2 className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
             <span>{t("Share Code:", "Код профиля:")}</span>
-          </div>
+          </label>
           <input
+            id="settings-share-code"
             type="text"
             value={shareCodeInput}
             onChange={(e) => setShareCodeInput(e.target.value)}
@@ -1813,18 +1813,30 @@ export function BackupsLogsPage({
             </button>
             <motion.button
               type="button"
+              disabled={busyRevert}
               whileTap={{ scale: 0.96 }}
-              onClick={handleRevertAll}
-              className="rounded-lg bg-red-500 px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-400 shadow-[0_0_20px_rgba(239,68,68,0.28)]"
+              onClick={() => void handleRevertAll()}
+              className="rounded-lg bg-red-500 px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-400 shadow-[0_0_20px_rgba(239,68,68,0.28)] disabled:opacity-50"
             >
-              {safety?.dry_run ? t("Simulate", "Симулировать") : t("Confirm Restore", "Подтвердить откат")}
+              {busyRevert
+                ? t("Restoring...", "Откат...")
+                : safety?.dry_run
+                  ? t("Simulate", "Симулировать")
+                  : t("Confirm Restore", "Подтвердить откат")}
             </motion.button>
           </div>
         </div>
       </AnimatedModal>
 
-      <AnimatedBanner show={Boolean(errorMsg)} tone="red">
-        {errorMsg}
+      <AnimatedBanner show={Boolean(errorMsg)} tone="red" className="flex items-center justify-between gap-3">
+        <span className="min-w-0 break-words">{errorMsg}</span>
+        <button
+          type="button"
+          onClick={() => setErrorMsg(null)}
+          className="text-rose-200 hover:text-white underline text-[11px] shrink-0"
+        >
+          {t("Hide", "Скрыть")}
+        </button>
       </AnimatedBanner>
 
       <AnimatedBanner show={Boolean(report)} tone="emerald" className="p-4 space-y-2">
@@ -1884,7 +1896,7 @@ export function BackupsLogsPage({
                     <button
                       type="button"
                       onClick={() => setExpandedSnap(isOpen ? null : snap.filename)}
-                      className="flex items-center gap-2 text-left min-w-0"
+                      className="flex flex-1 items-center gap-2 text-left min-w-0"
                     >
                       <motion.span
                         animate={{ rotate: isOpen ? 90 : 0 }}
@@ -1896,17 +1908,20 @@ export function BackupsLogsPage({
                       <span className="font-mono text-xs text-zinc-100 truncate">
                         {snap.filename}
                       </span>
-                      <span className="text-[11px] text-zinc-500">
+                      <span className="text-[11px] text-zinc-500 shrink-0">
                         ({snap.entries.length} · {snap.created_at})
                       </span>
                     </button>
 
                     <button
                       type="button"
-                      onClick={() => handleRestoreSnap(snap.filename)}
-                      className="rounded border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20"
+                      disabled={busyRestoreSnap !== null || busyRevert}
+                      onClick={() => void handleRestoreSnap(snap.filename)}
+                      className="shrink-0 rounded border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20 disabled:opacity-50"
                     >
-                      {t("Restore", "Восстановить")}
+                      {busyRestoreSnap === snap.filename
+                        ? t("Restoring...", "Откат...")
+                        : t("Restore", "Восстановить")}
                     </button>
                   </div>
 
@@ -1922,10 +1937,10 @@ export function BackupsLogsPage({
                         <div className="px-4 py-2.5 space-y-1.5">
                           {snap.entries.map((entry) => (
                             <div key={entry.id} className="text-[11px] font-mono">
-                              <div className="text-zinc-300">
+                              <div className="text-zinc-300 break-all">
                                 {entry.hive}\{entry.subkey}\{entry.value_name}
                               </div>
-                              <div className="text-amber-300">
+                              <div className="text-amber-300 break-all">
                                 {t("Before:", "Было:")}{" "}
                                 {entry.existed
                                   ? formatRegValue(entry.original_value, t("<missing>", "<не было>"))
@@ -1985,9 +2000,10 @@ export function BackupsLogsPage({
             </div>
 
             <div className="relative">
-              <Search className="h-3.5 w-3.5 text-zinc-500 absolute left-2.5 top-2" />
+              <Search className="h-3.5 w-3.5 text-zinc-500 absolute left-2.5 top-2" aria-hidden="true" />
               <input
                 type="text"
+                aria-label={t("Filter audit logs", "Фильтр журнала аудита")}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={t("Filter API...", "Фильтр API...")}

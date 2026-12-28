@@ -1,7 +1,8 @@
 use crate::modules::cpu_manager::WatchdogRule;
-use crate::modules::memory_timer::AutoPurgeConfig;
+use crate::modules::memory_timer::{default_true, AutoPurgeConfig};
 use crate::modules::safety_vault::{
-    lock_or_recover, normalize_win_path, to_wide_null, wait_for_pid_exit, SafetyVault,
+    encode_base64_custom, lock_or_recover, normalize_win_path, to_wide_null, wait_for_pid_exit,
+    write_json_atomic, SafetyVault,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
@@ -30,10 +31,6 @@ const MAX_PROFILE_JSON_BYTES: usize = 2_000_000;
 const MIN_INSTALLER_SIZE_BYTES: usize = 100_000;
 const MAX_DOWNLOAD_BYTES: usize = 150 * 1024 * 1024;
 const MAX_SESSION_HISTORY: usize = 20;
-
-fn default_true() -> bool {
-    true
-}
 
 fn default_profile() -> String {
     "esports".to_string()
@@ -325,18 +322,15 @@ impl SessionHistoryState {
         if items.len() > MAX_SESSION_HISTORY {
             items.truncate(MAX_SESSION_HISTORY);
         }
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(&*items) {
-            let _ = fs::write(&self.path, json);
+            let _ = write_json_atomic(&self.path, json.as_bytes());
         }
     }
 
     pub fn clear(&self) {
         let mut items = lock_or_recover(&self.inner);
         items.clear();
-        let _ = fs::write(&self.path, "[]");
+        let _ = write_json_atomic(&self.path, b"[]");
     }
 }
 
@@ -386,11 +380,12 @@ where
     let (host, port, path) = parse_https_url(url)?;
     let host_w = to_wide_null(&host);
     let path_w = to_wide_null(&path);
+    let ua_w = to_wide_null(concat!("ApexCore/", env!("CARGO_PKG_VERSION")));
     let headers_w: Vec<u16> = headers.encode_utf16().collect();
 
     unsafe {
         let session = WinHttpHandle(WinHttpOpen(
-            w!("ApexCore/0.3.0"),
+            PCWSTR(ua_w.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -597,6 +592,7 @@ pub fn apply_builtin_preset_to_state(
             settings.smart_background_offload = true;
             settings.power_plan_boost = true;
             settings.streamer_mode = false;
+            settings.auto_boost_enabled = false;
             auto_purge.enabled = true;
             auto_purge.standby_threshold_mb = 4096;
             auto_purge.free_threshold_mb = 2048;
@@ -609,6 +605,7 @@ pub fn apply_builtin_preset_to_state(
             settings.smart_background_offload = true;
             settings.power_plan_boost = true;
             settings.streamer_mode = true;
+            settings.auto_boost_enabled = false;
             auto_purge.enabled = true;
             auto_purge.standby_threshold_mb = 6144;
             auto_purge.free_threshold_mb = 2048;
@@ -620,6 +617,7 @@ pub fn apply_builtin_preset_to_state(
             settings.smart_game_detect = true;
             settings.smart_background_offload = true;
             settings.power_plan_boost = true;
+            settings.streamer_mode = false;
             settings.auto_boost_enabled = true;
             auto_purge.enabled = true;
             auto_purge.standby_threshold_mb = 4096;
@@ -633,6 +631,7 @@ pub fn apply_builtin_preset_to_state(
             settings.smart_background_offload = false;
             settings.power_plan_boost = false;
             settings.streamer_mode = false;
+            settings.auto_boost_enabled = false;
             auto_purge.enabled = true;
             auto_purge.standby_threshold_mb = 6144;
             auto_purge.free_threshold_mb = 1536;
@@ -646,27 +645,9 @@ pub fn apply_builtin_preset_to_state(
 
 const SHARE_CODE_PREFIX: &str = "APEX1:";
 const MAX_SHARE_CODE_LEN: usize = 65_536;
-const B64_URL_CHARS: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 fn b64url_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0usize;
-    while i < input.len() {
-        let b0 = input[i];
-        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-        out.push(B64_URL_CHARS[(b0 >> 2) as usize] as char);
-        out.push(B64_URL_CHARS[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if i + 1 < input.len() {
-            out.push(B64_URL_CHARS[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
-        }
-        if i + 2 < input.len() {
-            out.push(B64_URL_CHARS[(b2 & 0x3F) as usize] as char);
-        }
-        i += 3;
-    }
-    out
+    encode_base64_custom(input, true, false)
 }
 
 fn b64url_val(b: u8) -> Option<u8> {
@@ -936,7 +917,16 @@ pub fn parse_sha256_from_digest_or_sums(
 pub fn validate_update_download_url(url: &str) -> Result<(), String> {
     let valid_prefix =
         url.starts_with(GITHUB_DOWNLOAD_PREFIX) || url.starts_with(GITHUB_DOWNLOAD_PREFIX_LEGACY);
+    let lower = url.to_ascii_lowercase();
+    let has_traversal_or_special = lower.contains("..")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || url.contains('\\')
+        || url.contains('?')
+        || url.contains('#');
     if url.len() > 512
+        || has_traversal_or_special
         || url
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"')
@@ -948,6 +938,41 @@ pub fn validate_update_download_url(url: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+pub fn select_checksum_asset<'a>(
+    assets: &'a [serde_json::Value],
+    selected_asset_name: &str,
+) -> Option<&'a serde_json::Value> {
+    let name_of = |a: &'a serde_json::Value| -> Option<String> {
+        a.get("name")
+            .and_then(|n| n.as_str())
+            .map(|n| n.trim().to_ascii_lowercase())
+    };
+    let exact_per_asset = format!("{}.sha256", selected_asset_name.trim().to_ascii_lowercase());
+    if let Some(hit) = assets
+        .iter()
+        .find(|a| name_of(a).as_deref() == Some(exact_per_asset.as_str()))
+    {
+        return Some(hit);
+    }
+    if let Some(hit) = assets.iter().find(|a| {
+        matches!(
+            name_of(a).as_deref(),
+            Some("sha256sums.txt") | Some("checksums.txt") | Some("sha256sums")
+        )
+    }) {
+        return Some(hit);
+    }
+    assets.iter().find(|a| {
+        name_of(a)
+            .map(|n| {
+                (n.contains("sha256") || n.contains("checksum"))
+                    && !n.ends_with(".exe.sha256")
+                    && !n.ends_with(".msi.sha256")
+            })
+            .unwrap_or(false)
+    })
 }
 
 pub fn sanitize_asset_filename(name: &str) -> Result<String, String> {
@@ -1097,8 +1122,8 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
         .and_then(|v| v.as_str());
 
     let mut sums_text: Option<String> = None;
-    if selected.is_some() && asset_digest.is_none() {
-        if let Some(sums_asset) = find_asset(&|n| n.contains("sha256") || n.contains("checksum")) {
+    if let (Some(sel_name), None) = (asset_name.as_deref(), asset_digest) {
+        if let Some(sums_asset) = select_checksum_asset(assets, sel_name) {
             if let Some(sums_url) = sums_asset
                 .get("browser_download_url")
                 .and_then(|v| v.as_str())
@@ -1153,6 +1178,7 @@ pub struct NativeUpdaterArgs {
     pub downloaded_file: PathBuf,
     pub target_path: PathBuf,
     pub relaunch_minimized: bool,
+    pub expected_sha256: Option<String>,
 }
 
 pub fn build_native_updater_args(
@@ -1160,6 +1186,7 @@ pub fn build_native_updater_args(
     downloaded_file: &Path,
     parent_pid: u32,
     relaunch_minimized: bool,
+    expected_sha256: Option<&str>,
 ) -> Vec<String> {
     let (kind, target) = match install_kind {
         InstallKind::Nsis { install_dir } => ("nsis", normalize_win_path(install_dir)),
@@ -1172,6 +1199,9 @@ pub fn build_native_updater_args(
         format!("--downloaded={}", normalize_win_path(downloaded_file)),
         format!("--target={target}"),
     ];
+    if let Some(sha) = expected_sha256.filter(|s| is_valid_sha256_hex(s)) {
+        args.push(format!("--expected-sha256={}", sha.to_ascii_lowercase()));
+    }
     if relaunch_minimized {
         args.push("--relaunch-minimized".to_string());
     }
@@ -1187,6 +1217,7 @@ pub fn parse_native_updater_args(args: &[String]) -> Option<NativeUpdaterArgs> {
     let mut downloaded: Option<PathBuf> = None;
     let mut target: Option<PathBuf> = None;
     let mut relaunch_minimized = false;
+    let mut expected_sha256: Option<String> = None;
 
     for arg in args {
         if let Some(v) = arg.strip_prefix("--parent-pid=") {
@@ -1204,6 +1235,11 @@ pub fn parse_native_updater_args(args: &[String]) -> Option<NativeUpdaterArgs> {
             if !v.trim().is_empty() {
                 target = Some(PathBuf::from(v.trim()));
             }
+        } else if let Some(v) = arg.strip_prefix("--expected-sha256=") {
+            let hex = v.trim();
+            if is_valid_sha256_hex(hex) {
+                expected_sha256 = Some(hex.to_ascii_lowercase());
+            }
         } else if arg == "--relaunch-minimized" {
             relaunch_minimized = true;
         }
@@ -1215,6 +1251,7 @@ pub fn parse_native_updater_args(args: &[String]) -> Option<NativeUpdaterArgs> {
         downloaded_file: downloaded?,
         target_path: target?,
         relaunch_minimized,
+        expected_sha256,
     })
 }
 
@@ -1228,6 +1265,19 @@ pub fn maybe_run_native_updater_helper() -> bool {
 
     wait_for_pid_exit(opts.parent_pid, 30_000);
     std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // Re-verify SHA-256 right before executing/copying the staged payload to defeat %TEMP% TOCTOU.
+    let Some(expected_sha) = opts.expected_sha256.as_deref() else {
+        let _ = fs::remove_file(&opts.downloaded_file);
+        return true;
+    };
+    let Ok(disk_bytes) = fs::read(&opts.downloaded_file) else {
+        return true;
+    };
+    if !sha256_hex(&disk_bytes).eq_ignore_ascii_case(expected_sha) {
+        let _ = fs::remove_file(&opts.downloaded_file);
+        return true;
+    }
 
     let dl_name_lower = opts
         .downloaded_file
@@ -1253,11 +1303,18 @@ pub fn maybe_run_native_updater_helper() -> bool {
                 relaunch_exe = Some(opts.target_path.join("ApexCore.exe"));
             }
         } else {
-            let dir_arg = format!("/D={}", normalize_win_path(&opts.target_path));
-            let status = Command::new(&opts.downloaded_file)
-                .args(["/S", &dir_arg])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status();
+            let target_norm = normalize_win_path(&opts.target_path);
+            let safe_nsis_dir = opts.target_path.is_absolute()
+                && !target_norm
+                    .chars()
+                    .any(|c| matches!(c, '"' | '\r' | '\n' | '\0'));
+            let mut cmd = Command::new(&opts.downloaded_file);
+            cmd.arg("/S");
+            if safe_nsis_dir {
+                // NSIS requires `/D=<path>` as the absolute final unquoted argument, even with spaces.
+                cmd.raw_arg(format!("/D={target_norm}"));
+            }
+            let status = cmd.creation_flags(CREATE_NO_WINDOW).status();
             if status.is_ok_and(|s| s.success()) {
                 relaunch_exe = Some(opts.target_path.join("ApexCore.exe"));
             }
@@ -1336,7 +1393,10 @@ where
         .to_string());
     }
 
-    let update_dir = std::env::temp_dir().join("ApexCore-Update");
+    let update_dir = safety
+        .base_dir()
+        .join("updates")
+        .join(format!("upd-{}", std::process::id()));
     let dest_path = update_dir.join(&safe_name);
     let dest_str = normalize_win_path(&dest_path);
 
@@ -1546,6 +1606,7 @@ where
         &dest_path,
         std::process::id(),
         relaunch_minimized,
+        Some(&computed),
     );
 
     Command::new(&helper_exe)
@@ -1636,12 +1697,10 @@ impl SettingsState {
     }
 
     pub fn update(&self, next: AppSettings) -> Result<AppSettings, String> {
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let json = serde_json::to_string_pretty(&next)
             .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-        fs::write(&self.path, json).map_err(|e| format!("Failed to write settings.json: {e}"))?;
+        write_json_atomic(&self.path, json.as_bytes())
+            .map_err(|e| format!("Failed to write settings.json: {e}"))?;
 
         *lock_or_recover(&self.inner) = next.clone();
         Ok(next)
@@ -1723,6 +1782,32 @@ mod tests {
             "https://github.com/perlyer/apex-core/releases/download/v0.2.1/a.exe; calc"
         )
         .is_err());
+        assert!(validate_update_download_url(
+            "https://github.com/perlyer/apex-core/releases/download/../../../../evil/repo/releases/download/v1/a.exe"
+        )
+        .is_err());
+        assert!(validate_update_download_url(
+            "https://github.com/perlyer/apex-core/releases/download/v0.2.1/%2e%2e/evil.exe"
+        )
+        .is_err());
+
+        let multi_assets = vec![
+            serde_json::json!({"name": "ApexCore-portable-x64.exe.sha256"}),
+            serde_json::json!({"name": "ApexCore_0.3.0_x64-setup.exe.sha256"}),
+            serde_json::json!({"name": "SHA256SUMS.txt"}),
+        ];
+        assert_eq!(
+            select_checksum_asset(&multi_assets, "ApexCore_0.3.0_x64-setup.exe")
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str()),
+            Some("ApexCore_0.3.0_x64-setup.exe.sha256")
+        );
+        assert_eq!(
+            select_checksum_asset(&multi_assets, "ApexCore_0.3.0_x64_en-US.msi")
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str()),
+            Some("SHA256SUMS.txt")
+        );
 
         assert!(sanitize_asset_filename("ApexCore_0.2.1_x64-setup.exe").is_ok());
         assert!(sanitize_asset_filename("ApexCore_0.2.1_x64_en-US.msi").is_ok());
@@ -1828,6 +1913,7 @@ mod tests {
 
     #[test]
     fn native_updater_args_roundtrip_nsis_and_portable() {
+        let test_sha = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
         let nsis_args = build_native_updater_args(
             &InstallKind::Nsis {
                 install_dir: PathBuf::from(r"G:\My Apps\ApexCore"),
@@ -1835,11 +1921,13 @@ mod tests {
             Path::new(r"C:\Temp\ApexCore_0.3.0_x64-setup.exe"),
             4242,
             true,
+            Some(test_sha),
         );
         let parsed_nsis = parse_native_updater_args(&nsis_args).expect("parse nsis args");
         assert_eq!(parsed_nsis.parent_pid, 4242);
         assert_eq!(parsed_nsis.kind, "nsis");
         assert!(parsed_nsis.relaunch_minimized);
+        assert_eq!(parsed_nsis.expected_sha256.as_deref(), Some(test_sha));
 
         let portable_args = build_native_updater_args(
             &InstallKind::Portable {
@@ -1848,11 +1936,13 @@ mod tests {
             Path::new(r"C:\Temp\ApexCore-portable-x64.exe"),
             1337,
             false,
+            None,
         );
         let parsed_port = parse_native_updater_args(&portable_args).expect("parse portable args");
         assert_eq!(parsed_port.parent_pid, 1337);
         assert_eq!(parsed_port.kind, "portable");
         assert!(!parsed_port.relaunch_minimized);
+        assert!(parsed_port.expected_sha256.is_none());
     }
 
     #[test]
@@ -1876,8 +1966,20 @@ mod tests {
         )
         .expect("preset should apply");
         assert!(cfg.streamer_mode);
+        assert!(!cfg.auto_boost_enabled);
         assert_eq!(cfg.boost_profile, "esports");
         assert!(purge.enabled);
+
+        let (x3d_cfg, _) =
+            apply_builtin_preset_to_state("dual_ccd_x3d", cfg.clone(), purge.clone())
+                .expect("dual_ccd_x3d preset should apply");
+        assert!(!x3d_cfg.streamer_mode);
+        assert!(x3d_cfg.auto_boost_enabled);
+
+        let (fps_cfg, _) = apply_builtin_preset_to_state("competitive_fps", x3d_cfg, purge.clone())
+            .expect("competitive_fps preset should apply");
+        assert!(!fps_cfg.streamer_mode);
+        assert!(!fps_cfg.auto_boost_enabled);
 
         let bundle = ApexCoreProfileBundle {
             schema_version: PROFILE_SCHEMA_VERSION,

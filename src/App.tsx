@@ -93,8 +93,10 @@ const PREVIEW_LANG_KEY = "apexcore_preview_lang";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [showSplash, setShowSplash] = useState(true);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteLoaded, setPaletteLoaded] = useState(false);
   const [openAuditSignal, setOpenAuditSignal] = useState(0);
   const [openBenchSignal, setOpenBenchSignal] = useState(0);
   const [openHistorySignal, setOpenHistorySignal] = useState(0);
@@ -102,6 +104,8 @@ export default function App() {
   const [openNetProbeSignal, setOpenNetProbeSignal] = useState(0);
   const [compactMode, setCompactMode] = useState(false);
   const [frametimeOpen, setFrametimeOpen] = useState(false);
+  const [frametimeLoaded, setFrametimeLoaded] = useState(false);
+  const [onboardingLoaded, setOnboardingLoaded] = useState(false);
   const [powerSource, setPowerSource] = useState<PowerSourceStatus | null>(null);
   const [conflicts, setConflicts] = useState<ConflictAppInfo[]>([]);
   const [configDrift, setConfigDrift] = useState<DriftedTweakItem[]>([]);
@@ -146,16 +150,7 @@ export default function App() {
   const [sessionHistory, setSessionHistory] = useState<SessionRecord[]>([]);
   const [dpcHistory, setDpcHistory] = useState<number[]>([]);
   const [lastSession, setLastSession] = useState<LastSessionSummary | null>(null);
-  const sessionAccRef = useRef({
-    active: false,
-    startedAtUnix: 0,
-    dpcSum: 0,
-    dpcCount: 0,
-    peakDpc: 0,
-    games: new Set<string>(),
-    reclaimedMb: 0,
-    dryRun: false,
-  });
+  const lastSeenSessionIdRef = useRef<string | null>(null);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
@@ -211,7 +206,20 @@ export default function App() {
     (tone: ToastMessage["tone"], text: string) => {
       if (silentModeRef.current && tone !== "red") return;
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+      setToasts((prev) => {
+        if (prev.length >= 4) {
+          const evicted = prev.slice(0, prev.length - 3);
+          for (const old of evicted) {
+            const oldTimer = toastTimersRef.current.get(old.id);
+            if (oldTimer !== undefined) {
+              window.clearTimeout(oldTimer);
+              toastTimersRef.current.delete(old.id);
+            }
+            toastPausedRef.current.delete(old.id);
+          }
+        }
+        return [...prev.slice(-3), { id, tone, text }];
+      });
       scheduleToastDismiss(id, tone === "red" ? 5200 : 3800);
     },
     [scheduleToastDismiss]
@@ -242,19 +250,35 @@ export default function App() {
     document.documentElement.lang = resolvedLang;
   }, [resolvedLang]);
 
-  // Global Ctrl+K / Cmd+K shortcut for Command Palette (disabled while recording hotkey or in Compact Mini-HUD)
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette (disabled while recording hotkey, in Compact Mini-HUD, or over another modal)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         if (compactMode) return;
         if (document.querySelector('[data-apex-recording-hotkey="true"]')) return;
+        if (!paletteOpen && document.querySelector('[role="dialog"][aria-modal="true"][data-modal-active="true"]')) return;
         e.preventDefault();
+        setPaletteLoaded(true);
         setPaletteOpen((prev) => !prev);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [compactMode]);
+  }, [compactMode, paletteOpen]);
+
+  const onboardingOpen = Boolean(
+    settings && settings.onboarding_completed === false && !showSplash
+  );
+
+  useEffect(() => {
+    if (onboardingOpen) setOnboardingLoaded(true);
+  }, [onboardingOpen]);
+
+  const consumeAuditSignal = useCallback(() => setOpenAuditSignal(0), []);
+  const consumeBenchSignal = useCallback(() => setOpenBenchSignal(0), []);
+  const consumeHistorySignal = useCallback(() => setOpenHistorySignal(0), []);
+  const consumeRadarSignal = useCallback(() => setOpenRadarSignal(0), []);
+  const consumeNetProbeSignal = useCallback(() => setOpenNetProbeSignal(0), []);
 
   const refreshSafetyAndLogs = useCallback(async () => {
     if (!isTauriRuntime()) return;
@@ -328,7 +352,9 @@ export default function App() {
       setConfigDrift(snap.config_drift ?? []);
       if (snap.power_source) setPowerSource(snap.power_source);
       setConflicts(Array.isArray(snap.conflicts) ? snap.conflicts : []);
-      setSessionHistory(snap.session_history ?? []);
+      const hist = snap.session_history ?? [];
+      setSessionHistory(hist);
+      lastSeenSessionIdRef.current = hist[0]?.id ?? null;
       void api
         .listBuiltinPresets()
         .then((list) => {
@@ -349,28 +375,42 @@ export default function App() {
     return () => window.clearTimeout(timerId);
   }, [loadCoreData]);
 
-  // Event listeners with cancelled flag to prevent leaked listeners
+  // Event listeners with cancelled flag & sequence guard to prevent leaked listeners / out-of-order updates
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
+    let gamingModeSeq = 0;
     const unlisteners: Array<() => void> = [];
 
     const register = <T,>(eventName: string, handler: (payload: T) => void) => {
       void listen<T>(eventName, (event) => {
         if (!cancelled) handler(event.payload);
-      }).then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisteners.push(fn);
-        }
-      });
+      })
+        .then((fn) => {
+          if (cancelled) {
+            fn();
+          } else {
+            unlisteners.push(fn);
+          }
+        })
+        .catch(() => {});
     };
 
     register<boolean>("gaming-mode-changed", (active) => {
       setGamingMode(active);
-      void api.getWatchdogState().then(setWatchdog).catch(() => {});
-      void api.getTimerResolution().then(setTimerInfo).catch(() => {});
+      const seq = ++gamingModeSeq;
+      void api
+        .getWatchdogState()
+        .then((wd) => {
+          if (!cancelled && seq === gamingModeSeq) setWatchdog(wd);
+        })
+        .catch(() => {});
+      void api
+        .getTimerResolution()
+        .then((tmr) => {
+          if (!cancelled && seq === gamingModeSeq) setTimerInfo(tmr);
+        })
+        .catch(() => {});
       void refreshSafetyAndLogs();
     });
 
@@ -396,6 +436,21 @@ export default function App() {
 
     register<SessionRecord[]>("session-history-changed", (records) => {
       setSessionHistory(records);
+      const head = records[0];
+      if (!head) {
+        lastSeenSessionIdRef.current = null;
+      } else if (head.id !== lastSeenSessionIdRef.current) {
+        lastSeenSessionIdRef.current = head.id;
+        setLastSession({
+          durationSecs: head.duration_secs,
+          gamesBoosted: head.games_boosted,
+          gamesCount: head.games_count,
+          peakDpcPct: head.peak_dpc_pct,
+          avgDpcPct: head.avg_dpc_pct,
+          standbyReclaimedMb: head.standby_reclaimed_mb,
+          endedAt: head.ended_at,
+        });
+      }
     });
 
     register<DriftedTweakItem[]>("config-drift-changed", (items) => {
@@ -414,34 +469,34 @@ export default function App() {
     };
   }, [refreshSafetyAndLogs]);
 
-  // 1s telemetry loop, automatically paused when window/document is hidden
+  // 1s telemetry loop with overlap, sequence, and unmount cancellation guards
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let disposed = false;
+    let inFlight = false;
+    let pollSeq = 0;
     let timerId: number | null = null;
 
     const pollOnce = async () => {
-      if (document.hidden) return;
+      if (disposed || inFlight || document.hidden) return;
+      inFlight = true;
+      const mySeq = ++pollSeq;
       try {
         const [sample, mem, tmr] = await Promise.all([
           api.getCpuUsage(),
           api.getMemorySnapshot(),
           api.getTimerResolution(),
         ]);
+        if (disposed || mySeq !== pollSeq) return;
         setCpuUsage(sample);
         setDpcHistory((prev) => [...prev.slice(-59), sample.avg_dpc_pct]);
-        if (sessionAccRef.current.active && !sessionAccRef.current.dryRun) {
-          sessionAccRef.current.dpcSum += sample.avg_dpc_pct;
-          sessionAccRef.current.dpcCount += 1;
-          sessionAccRef.current.peakDpc = Math.max(
-            sessionAccRef.current.peakDpc,
-            sample.avg_dpc_pct
-          );
-        }
         setMemory(mem);
         setMemoryHistory((prev) => [...prev.slice(-59), mem]);
         setTimerInfo(tmr);
       } catch {
         // ignore transient poll errors
+      } finally {
+        inFlight = false;
       }
     };
 
@@ -471,59 +526,11 @@ export default function App() {
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
+      disposed = true;
       stopPolling();
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
-
-  useEffect(() => {
-    const acc = sessionAccRef.current;
-    if (gamingMode) {
-      if (!acc.active) {
-        acc.active = true;
-        acc.startedAtUnix =
-          boostReport?.session_stats?.boost_started_at_unix ?? Math.floor(Date.now() / 1000);
-        acc.dpcSum = 0;
-        acc.dpcCount = 0;
-        acc.peakDpc = 0;
-        acc.games = new Set(boostReport?.boosted_games ?? []);
-        acc.reclaimedMb = boostReport?.session_stats?.standby_reclaimed_mb ?? 0;
-        acc.dryRun = Boolean(boostReport?.dry_run ?? safety?.dry_run);
-      } else {
-        for (const g of boostReport?.boosted_games ?? []) {
-          acc.games.add(g);
-        }
-        acc.reclaimedMb = Math.max(
-          acc.reclaimedMb,
-          boostReport?.session_stats?.standby_reclaimed_mb ?? 0
-        );
-        acc.dryRun = Boolean(boostReport?.dry_run ?? safety?.dry_run);
-      }
-    } else if (acc.active) {
-      const durationSecs = Math.max(0, Math.floor(Date.now() / 1000) - acc.startedAtUnix);
-      const gamesBoosted = Array.from(acc.games);
-      const gamesCount = Math.max(
-        gamesBoosted.length,
-        boostReport?.session_stats?.games_boosted_count ?? 0
-      );
-      const avgDpcPct = acc.dpcCount > 0 ? acc.dpcSum / acc.dpcCount : 0;
-      const peakDpcPct = acc.peakDpc;
-      const standbyReclaimedMb = acc.reclaimedMb;
-      const wasDry = acc.dryRun;
-      acc.active = false;
-      if (!wasDry && durationSecs >= 2) {
-        setLastSession({
-          durationSecs,
-          gamesBoosted,
-          gamesCount,
-          peakDpcPct,
-          avgDpcPct,
-          standbyReclaimedMb,
-          endedAt: new Date().toLocaleTimeString(),
-        });
-      }
-    }
-  }, [gamingMode, boostReport, safety?.dry_run]);
 
   useEffect(() => {
     if (activeTab === "backups") {
@@ -673,8 +680,24 @@ export default function App() {
   }
 
   async function handleOpenGithub(url?: string) {
+    const targetUrl = url ?? "https://github.com/perlyer/apex-core";
     if (!isTauriRuntime()) {
-      window.open(url ?? "https://github.com/perlyer/apex-core", "_blank", "noopener,noreferrer");
+      try {
+        const parsed = new URL(targetUrl);
+        if (
+          parsed.protocol !== "https:" ||
+          (parsed.hostname !== "github.com" && !parsed.hostname.endsWith(".github.com"))
+        ) {
+          pushToast(
+            "red",
+            tr("Blocked unsafe external URL.", "Заблокирован небезопасный внешний URL.")
+          );
+          return;
+        }
+        window.open(parsed.toString(), "_blank", "noopener,noreferrer");
+      } catch {
+        pushToast("red", tr("Invalid external URL.", "Некорректный внешний URL."));
+      }
       return;
     }
     try {
@@ -878,28 +901,88 @@ export default function App() {
     }
   }
 
-  async function handleApplyMmcss(enableGaming: boolean): Promise<RegistryActionOutcome> {
-    const out = await api.applyMmcssProfile(enableGaming);
-    await refreshGpuData();
-    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
+  const previewMessage = useCallback(
+    (actionLabelEn: string, actionLabelRu: string) =>
+      tr(
+        `Preview mode: "${actionLabelEn}" requires the desktop app.`,
+        `Режим предпросмотра: «${actionLabelRu}» доступно в настольном приложении.`
+      ),
+    [tr]
+  );
+
+  const refreshAuditIfAvailable = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const rep = await api.runSystemAudit();
+      setSystemAudit(rep);
+    } catch {
+      // keep latest audit state on transient error
+    }
+  }, []);
+
+  async function runRegistryAction(
+    labelEn: string,
+    labelRu: string,
+    action: () => Promise<RegistryActionOutcome>,
+    opts: { refreshGpu?: boolean; refreshAudit?: boolean } = {}
+  ): Promise<RegistryActionOutcome> {
+    if (guardPreview(labelEn, labelRu)) {
+      return { dry_run: true, reboot_required: false, message: previewMessage(labelEn, labelRu) };
+    }
+    const out = await action();
+    if (opts.refreshGpu !== false) {
+      await refreshGpuData();
+    }
+    if (opts.refreshAudit) {
+      await refreshAuditIfAvailable();
+    }
     pushToast(out.dry_run ? "amber" : "green", out.message);
     return out;
+  }
+
+  async function runProfileImport(
+    labelEn: string,
+    labelRu: string,
+    action: () => Promise<ProfileImportResult>
+  ): Promise<ProfileImportResult> {
+    if (guardPreview(labelEn, labelRu)) {
+      throw previewMessage(labelEn, labelRu);
+    }
+    const res = await action();
+    if (!res.dry_run) {
+      await loadCoreData();
+    } else {
+      await refreshSafetyAndLogs();
+    }
+    pushToast(res.dry_run ? "amber" : "green", res.message);
+    return res;
+  }
+
+  async function handleApplyMmcss(enableGaming: boolean): Promise<RegistryActionOutcome> {
+    return runRegistryAction(
+      "MMCSS profile",
+      "Профиль MMCSS",
+      () => api.applyMmcssProfile(enableGaming),
+      { refreshAudit: true }
+    );
   }
 
   async function handleSetUsbSuspend(disable: boolean): Promise<RegistryActionOutcome> {
-    const out = await api.setUsbSelectiveSuspend(disable);
-    await refreshGpuData();
-    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction(
+      "USB Selective Suspend",
+      "Временное отключение USB",
+      () => api.setUsbSelectiveSuspend(disable),
+      { refreshAudit: true }
+    );
   }
 
   async function handleSetPcieAspm(disableAspm: boolean): Promise<RegistryActionOutcome> {
-    const out = await api.setPcieAspm(disableAspm);
-    await refreshGpuData();
-    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction(
+      "PCIe ASPM",
+      "PCIe ASPM",
+      () => api.setPcieAspm(disableAspm),
+      { refreshAudit: true }
+    );
   }
 
   async function handleSetNicParam(
@@ -907,29 +990,26 @@ export default function App() {
     paramName: string,
     value: string
   ): Promise<RegistryActionOutcome> {
-    const out = await api.setNicParameter(registrySubkey, paramName, value);
-    await refreshGpuData();
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction("NIC parameter", "Параметр NIC", () =>
+      api.setNicParameter(registrySubkey, paramName, value)
+    );
   }
 
   async function handleOptimizeNic(registrySubkey: string): Promise<RegistryActionOutcome> {
-    const out = await api.optimizeNicAdapter(registrySubkey);
-    await refreshGpuData();
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction("Optimize NIC", "Оптимизация NIC", () =>
+      api.optimizeNicAdapter(registrySubkey)
+    );
   }
 
   async function handleRestartNic(netCfgInstanceId: string): Promise<RegistryActionOutcome> {
-    const out = await api.restartNetworkAdapter(netCfgInstanceId);
-    await refreshGpuData();
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction("Reconnect NIC", "Переподключение NIC", () =>
+      api.restartNetworkAdapter(netCfgInstanceId)
+    );
   }
 
   async function handleRunNetworkProbe(target: string): Promise<NetProbeReport> {
-    if (!isTauriRuntime()) {
-      throw new Error("Tauri runtime unavailable");
+    if (guardPreview("Network Ping Probe", "Зонд пинга сети")) {
+      throw previewMessage("Network Ping Probe", "Зонд пинга сети");
     }
     return api.runNetworkProbe(target);
   }
@@ -975,32 +1055,28 @@ export default function App() {
   }
 
   async function handleApplyBuiltinPreset(presetId: string): Promise<ProfileImportResult> {
-    const res = await api.applyBuiltinPreset(presetId);
-    if (!res.dry_run) {
-      await loadCoreData();
-    } else {
-      await refreshSafetyAndLogs();
-    }
-    pushToast(res.dry_run ? "amber" : "green", res.message);
-    return res;
+    return runProfileImport("Apply preset", "Применение пресета", () =>
+      api.applyBuiltinPreset(presetId)
+    );
   }
 
   async function handleExportShareCode(): Promise<string> {
+    if (guardPreview("Export share code", "Экспорт кода профиля")) {
+      throw previewMessage("Export share code", "Экспорт кода профиля");
+    }
     return api.exportShareCode();
   }
 
   async function handleImportShareCode(code: string): Promise<ProfileImportResult> {
-    const res = await api.importShareCode(code);
-    if (!res.dry_run) {
-      await loadCoreData();
-    } else {
-      await refreshSafetyAndLogs();
-    }
-    pushToast(res.dry_run ? "amber" : "green", res.message);
-    return res;
+    return runProfileImport("Import share code", "Импорт кода профиля", () =>
+      api.importShareCode(code)
+    );
   }
 
   async function handleCleanShaderCaches(targetIds?: string[]): Promise<ShaderCleanResult> {
+    if (guardPreview("Clean GPU Shader Cache", "Очистка кэша шейдеров")) {
+      throw previewMessage("Clean GPU Shader Cache", "Очистка кэша шейдеров");
+    }
     const res = await api.cleanShaderCaches(targetIds);
     await refreshShaderCaches();
     await refreshSafetyAndLogs();
@@ -1009,6 +1085,9 @@ export default function App() {
   }
 
   async function handleCheckUpdates(): Promise<UpdateCheckResult> {
+    if (guardPreview("Check for Updates", "Проверка обновлений")) {
+      throw previewMessage("Check for Updates", "Проверка обновлений");
+    }
     const res = await api.checkForUpdates();
     setUpdateInfo(res);
     return res;
@@ -1019,6 +1098,9 @@ export default function App() {
     assetName: string,
     expectedSha256: string | null
   ): Promise<UpdateInstallResult> {
+    if (guardPreview("Install Update", "Установка обновления")) {
+      throw previewMessage("Install Update", "Установка обновления");
+    }
     setInstallingUpdate(true);
     try {
       const res = await api.downloadAndInstallUpdate(
@@ -1046,12 +1128,13 @@ export default function App() {
       updateInfo.download_url,
       updateInfo.asset_name,
       updateInfo.expected_sha256
-    ).catch((err) => {
-      pushToast("red", String(err));
-    });
+    ).catch(() => {});
   }
 
   async function handleExportProfile(): Promise<string> {
+    if (guardPreview("Export profile", "Экспорт профиля")) {
+      throw previewMessage("Export profile", "Экспорт профиля");
+    }
     const json = await api.exportProfileJson();
     await refreshSafetyAndLogs();
     pushToast(
@@ -1062,24 +1145,21 @@ export default function App() {
   }
 
   async function handleImportProfile(json: string): Promise<ProfileImportResult> {
-    const res = await api.importProfileJson(json);
-    if (!res.dry_run) {
-      await loadCoreData();
-    } else {
-      await refreshSafetyAndLogs();
-    }
-    pushToast(res.dry_run ? "amber" : "green", res.message);
-    return res;
+    return runProfileImport("Import profile", "Импорт профиля", () =>
+      api.importProfileJson(json)
+    );
   }
 
   async function handleSetMsiMode(
     regPath: string,
     enable: boolean
   ): Promise<RegistryActionOutcome> {
-    const out = await api.setDeviceMsiMode(regPath, enable);
-    await refreshGpuData();
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction(
+      "MSI Mode",
+      "Режим MSI",
+      () => api.setDeviceMsiMode(regPath, enable),
+      { refreshAudit: true }
+    );
   }
 
   async function handleSetAffinity(
@@ -1087,52 +1167,54 @@ export default function App() {
     logicalCores: number[],
     resetDefault: boolean
   ): Promise<RegistryActionOutcome> {
-    const out = await api.setDeviceInterruptAffinity(regPath, logicalCores, resetDefault);
-    await refreshGpuData();
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction(
+      "Interrupt Affinity",
+      "Привязка IRQ",
+      () => api.setDeviceInterruptAffinity(regPath, logicalCores, resetDefault),
+      { refreshAudit: true }
+    );
   }
 
   async function handleToggleHags(enable: boolean): Promise<RegistryActionOutcome> {
-    const out = await api.toggleHags(enable);
-    await refreshGpuData();
-    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction("HAGS", "HAGS", () => api.toggleHags(enable), {
+      refreshAudit: true,
+    });
   }
 
   async function handleToggleGameMode(enable: boolean): Promise<RegistryActionOutcome> {
-    const out = await api.toggleGameMode(enable);
-    await refreshGpuData();
-    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction(
+      "Windows Game Mode",
+      "Игровой режим Windows",
+      () => api.toggleGameMode(enable),
+      { refreshAudit: true }
+    );
   }
 
   async function handleToggleMpo(disableMpo: boolean): Promise<RegistryActionOutcome> {
-    const out = await api.toggleMpoDisabled(disableMpo);
-    await refreshGpuData();
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction("Windows MPO", "Windows MPO", () =>
+      api.toggleMpoDisabled(disableMpo)
+    );
   }
 
   async function handleToggleGameDvr(enableDvr: boolean): Promise<RegistryActionOutcome> {
-    const out = await api.toggleGameDvr(enableDvr);
-    await refreshGpuData();
-    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction("GameDVR", "GameDVR", () => api.toggleGameDvr(enableDvr), {
+      refreshAudit: true,
+    });
   }
 
   async function handleSetCoreParking(disableParking: boolean): Promise<RegistryActionOutcome> {
-    const out = await api.setCoreParkingDisabled(disableParking);
-    await refreshGpuData();
-    setSystemAudit(await api.runSystemAudit().catch(() => systemAudit));
-    pushToast(out.dry_run ? "amber" : "green", out.message);
-    return out;
+    return runRegistryAction(
+      "CPU Core Parking",
+      "Парковка ядер CPU",
+      () => api.setCoreParkingDisabled(disableParking),
+      { refreshAudit: true }
+    );
   }
 
   async function handlePurgeMemory(mode: PurgeMode): Promise<PurgeResult> {
+    if (guardPreview("Purge Standby RAM", "Очистка Standby RAM")) {
+      throw previewMessage("Purge Standby RAM", "Очистка Standby RAM");
+    }
     const res = await api.purgeMemory(mode);
     setMemory(await api.getMemorySnapshot());
     setBoostReport(await api.getBoostStatus());
@@ -1141,15 +1223,15 @@ export default function App() {
     return res;
   }
 
-  async function handleRefreshAudit() {
+  const handleRefreshAudit = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
       const rep = await api.runSystemAudit();
       setSystemAudit(rep);
     } catch (err) {
-      pushToast("red", String(err));
+      pushToastRef.current("red", String(err));
     }
-  }
+  }, []);
 
   async function handleApplyAuditFix(action: string, target?: string | null) {
     if (guardPreview("Apply Audit Fix", "Применение исправления аудита")) return;
@@ -1165,6 +1247,9 @@ export default function App() {
   }
 
   async function handleSaveAutoPurge(cfg: AutoPurgeConfig): Promise<AutoPurgeConfig> {
+    if (guardPreview("Save Auto-Purge", "Сохранение Auto-Purge")) {
+      throw previewMessage("Save Auto-Purge", "Сохранение Auto-Purge");
+    }
     const saved = await api.setAutoPurgeConfig(cfg);
     setAutoPurge(saved);
     await refreshSafetyAndLogs();
@@ -1176,6 +1261,9 @@ export default function App() {
     enable: boolean,
     reason: string
   ): Promise<TimerResolutionInfo> {
+    if (guardPreview("System Timer", "Системный таймер")) {
+      throw previewMessage("System Timer", "Системный таймер");
+    }
     const info = await api.setTimerResolution(desiredMs, enable, reason);
     setTimerInfo(info);
     await refreshSafetyAndLogs();
@@ -1183,12 +1271,22 @@ export default function App() {
   }
 
   async function handleToggleAutoTimerForGames(enabled: boolean): Promise<TimerResolutionInfo> {
+    if (guardPreview("Auto Timer for Games", "Авто-таймер для игр")) {
+      throw previewMessage("Auto Timer for Games", "Авто-таймер для игр");
+    }
     const info = await api.setAutoTimerForGames(enabled);
     setTimerInfo(info);
     return info;
   }
 
   async function handleToggleGlobalTimer(enable: boolean): Promise<RegistryActionOutcome> {
+    if (guardPreview("GlobalTimerResolutionRequests", "GlobalTimerResolutionRequests")) {
+      return {
+        dry_run: true,
+        reboot_required: false,
+        message: previewMessage("GlobalTimerResolutionRequests", "GlobalTimerResolutionRequests"),
+      };
+    }
     const out = await api.toggleGlobalTimerRequests(enable);
     setTimerInfo(await api.getTimerResolution());
     await refreshSafetyAndLogs();
@@ -1291,7 +1389,7 @@ export default function App() {
     try {
       const [procs, cList] = await Promise.all([
         api.getNoisyBackgroundProcesses(),
-        api.getConflictApps().catch(() => conflicts),
+        api.getConflictApps().catch(() => null),
       ]);
       if (Array.isArray(cList)) setConflicts(cList);
       return procs;
@@ -1302,6 +1400,9 @@ export default function App() {
   }
 
   async function handleRevertAll(): Promise<RevertReport> {
+    if (guardPreview("Restore All Defaults", "Сброс всех настроек")) {
+      throw previewMessage("Restore All Defaults", "Сброс всех настроек");
+    }
     const rep = await api.revertAllToDefaults();
     await loadCoreData();
     pushToast(
@@ -1312,6 +1413,9 @@ export default function App() {
   }
 
   async function handleRestoreSnapshot(filename: string): Promise<RevertReport> {
+    if (guardPreview("Restore Snapshot", "Восстановление снапшота")) {
+      throw previewMessage("Restore Snapshot", "Восстановление снапшота");
+    }
     const rep = await api.restoreBackupSnapshot(filename);
     await loadCoreData();
     return rep;
@@ -1381,7 +1485,7 @@ export default function App() {
             onPauseChange={handleToastPauseChange}
           />
 
-          {paletteOpen && (
+          {paletteLoaded && (
             <Suspense fallback={null}>
               <CommandPalette
                 open={paletteOpen}
@@ -1435,12 +1539,15 @@ export default function App() {
                   setActiveTab("gpu");
                   setOpenNetProbeSignal((n) => n + 1);
                 }}
-                onOpenFrametimeAnalyzer={() => setFrametimeOpen(true)}
+                onOpenFrametimeAnalyzer={() => {
+                  setFrametimeLoaded(true);
+                  setFrametimeOpen(true);
+                }}
               />
             </Suspense>
           )}
 
-          {frametimeOpen && (
+          {frametimeLoaded && (
             <Suspense fallback={null}>
               <FrametimeAnalyzerModal
                 open={frametimeOpen}
@@ -1449,10 +1556,10 @@ export default function App() {
             </Suspense>
           )}
 
-          {Boolean(settings && settings.onboarding_completed === false && !showSplash) && (
+          {onboardingLoaded && (
             <Suspense fallback={null}>
               <OnboardingModal
-                open={Boolean(settings && settings.onboarding_completed === false && !showSplash)}
+                open={onboardingOpen}
                 topology={topology}
                 pciDevices={pciDevices}
                 initialDryRun={Boolean(safety?.dry_run)}
@@ -1468,6 +1575,8 @@ export default function App() {
             gamingModeActive={gamingMode}
             dryRun={safety?.dry_run ?? false}
             appVersion={appVersion}
+            mobileOpen={mobileNavOpen}
+            onCloseMobile={() => setMobileNavOpen(false)}
             onChangeLanguage={(code) => void handleChangeLanguage(code)}
             onOpenGithub={() => void handleOpenGithub()}
           />
@@ -1483,8 +1592,12 @@ export default function App() {
               updateStage={updateStage}
               installingUpdate={installingUpdate}
               pendingRebootTweaks={pendingRebootTweaks}
+              onOpenMobileMenu={() => setMobileNavOpen(true)}
               onInstallUpdate={handleTopBarInstallUpdate}
-              onOpenCommandPalette={() => setPaletteOpen(true)}
+              onOpenCommandPalette={() => {
+                setPaletteLoaded(true);
+                setPaletteOpen(true);
+              }}
               onDismissPendingReboot={() => void handleDismissPendingReboot()}
               onToggleCompactMode={() => void handleToggleCompactMode()}
               onToggleDryRun={() => void handleToggleDryRun()}
@@ -1534,6 +1647,10 @@ export default function App() {
                       openBenchSignal={openBenchSignal}
                       openHistorySignal={openHistorySignal}
                       openRadarSignal={openRadarSignal}
+                      onConsumeAuditSignal={consumeAuditSignal}
+                      onConsumeBenchSignal={consumeBenchSignal}
+                      onConsumeHistorySignal={consumeHistorySignal}
+                      onConsumeRadarSignal={consumeRadarSignal}
                       onDismissLastSession={() => setLastSession(null)}
                       onToggleGamingMode={handleToggleGamingMode}
                       onSwitchToLiveAndBoost={handleSwitchToLiveAndBoost}
@@ -1545,13 +1662,21 @@ export default function App() {
                       onApplyAuditFix={handleApplyAuditFix}
                       onReapplyDrift={handleReapplyDrift}
                       onDismissDrift={handleDismissDrift}
-                      onRunBenchmark={() => api.runLatencyBenchmark()}
+                      onRunBenchmark={async () => {
+                        if (guardPreview("Latency Benchmark", "Тест задержки")) {
+                          throw previewMessage("Latency Benchmark", "Тест задержки");
+                        }
+                        return api.runLatencyBenchmark();
+                      }}
                       onLoadNoisyProcesses={handleLoadNoisyProcesses}
                       onOffloadProcess={handleOffloadProcess}
                       onRestoreProcess={handleRestoreProcess}
                       onProtectProcess={handleProtectProcess}
                       onClearSessionHistory={handleClearSessionHistory}
-                      onOpenFrametimeAnalyzer={() => setFrametimeOpen(true)}
+                      onOpenFrametimeAnalyzer={() => {
+                        setFrametimeLoaded(true);
+                        setFrametimeOpen(true);
+                      }}
                       onNavigate={setActiveTab}
                     />
                   )}
@@ -1573,6 +1698,7 @@ export default function App() {
                           processes={processes}
                           installedGames={installedApps}
                           onRefreshTopology={async () => {
+                            if (guardPreview("Refresh CPU topology", "Обновление топологии CPU")) return;
                             try {
                               setTopology(await api.refreshCpuTopology());
                             } catch (err) {
@@ -1580,6 +1706,7 @@ export default function App() {
                             }
                           }}
                           onRefreshProcesses={async () => {
+                            if (guardPreview("Refresh processes", "Обновление процессов")) return;
                             try {
                               setProcesses(await api.listRunningProcesses());
                             } catch (err) {
@@ -1604,6 +1731,7 @@ export default function App() {
                           topology={topology}
                           shaderCaches={shaderCaches}
                           openNetProbeSignal={openNetProbeSignal}
+                          onConsumeNetProbeSignal={consumeNetProbeSignal}
                           onRefresh={refreshGpuData}
                           onRefreshShaderCaches={refreshShaderCaches}
                           onCleanShaderCaches={handleCleanShaderCaches}

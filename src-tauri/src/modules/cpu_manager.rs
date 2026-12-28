@@ -1,5 +1,6 @@
 use crate::modules::safety_vault::{
-    lock_or_recover, read_registry_value_raw, RegistryHive, RegistryValueData, SafetyVault,
+    lock_or_recover, read_registry_value_raw, write_json_atomic, RegistryHive, RegistryValueData,
+    SafetyVault,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::{
     CacheData, CacheInstruction, CacheUnified, GetLogicalProcessorInformationEx,
-    GetSystemCpuSetInformation, RelationCache, RelationProcessorCore, SYSTEM_CPU_SET_INFORMATION,
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    GetSystemCpuSetInformation, RelationCache, RelationProcessorCore, CACHE_RELATIONSHIP,
+    PROCESSOR_RELATIONSHIP, SYSTEM_CPU_SET_INFORMATION, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows::Win32::System::Threading::{
     GetPriorityClass, GetProcessAffinityMask, OpenProcess, SetPriorityClass,
@@ -117,6 +118,87 @@ const STREAMER_PROTECTED_EXES: &[&str] = &[
     "voicemeeter8x64.exe",
 ];
 
+const ANTICHEAT_PROTECTED_EXES: &[&str] = &[
+    // Riot Vanguard
+    "valorant-win64-shipping.exe",
+    "valorant.exe",
+    "league of legends.exe",
+    // EasyAntiCheat (EAC)
+    "r5apex.exe",
+    "fortniteclient-win64-shipping.exe",
+    "rustclient.exe",
+    "eldenring.exe",
+    "squadgame.exe",
+    "deadbydaylight-win64-shipping.exe",
+    "discovery.exe",
+    "lostark.exe",
+    "haloinfinite.exe",
+    "aces.exe",
+    "huntgame.exe",
+    "vrchat.exe",
+    "starwarsbattlefrontii.exe",
+    "paladins.exe",
+    "smite.exe",
+    // BattlEye
+    "tslgame.exe",
+    "pubg.exe",
+    "escapefromtarkov.exe",
+    "rainbowsix.exe",
+    "rainbowsix_be.exe",
+    "destiny2.exe",
+    "dayz_x64.exe",
+    "arma3_x64.exe",
+    "shootergame.exe",
+    "gta5.exe",
+    "gta5_enhanced.exe",
+    // Ricochet / EA AC / nProtect GameGuard
+    "cod.exe",
+    "modernwarfare.exe",
+    "bf2042.exe",
+    "fc24.exe",
+    "fc25.exe",
+    "helldivers2.exe",
+];
+
+const KERNEL_ANTICHEAT_PROCESSES: &[&str] = &[
+    "vgc.exe",
+    "vgtray.exe",
+    "easyanticheat.exe",
+    "easyanticheat_eos.exe",
+    "beservice.exe",
+    "bedaisy.exe",
+    "faceitservice.exe",
+    "faceitclient.exe",
+    "eaanticheat.gameservice.exe",
+    "eaanticheat.gameservicelauncher.exe",
+    "gamemon.des",
+    "gamemon64.des",
+];
+
+pub fn is_anticheat_protected_exe(exe: &str) -> bool {
+    let lower = exe.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    ANTICHEAT_PROTECTED_EXES.contains(&lower.as_str())
+        || KERNEL_ANTICHEAT_PROCESSES.contains(&lower.as_str())
+        || lower.contains("easyanticheat")
+        || lower.contains("battleye")
+        || lower.contains("vanguard")
+        || lower.contains("faceit")
+}
+
+fn is_faceit_ac_running(procs: &[RunningProcessInfo]) -> bool {
+    procs.iter().any(|p| {
+        let l = p.name.to_ascii_lowercase();
+        l == "faceitservice.exe" || l == "faceitclient.exe"
+    })
+}
+
+fn is_protected_in_context(exe: &str, faceit_running: bool) -> bool {
+    is_anticheat_protected_exe(exe) || (faceit_running && exe.eq_ignore_ascii_case("cs2.exe"))
+}
+
 pub fn is_streamer_protected_exe(exe_name: &str) -> bool {
     let lower = exe_name.trim().to_ascii_lowercase();
     STREAMER_PROTECTED_EXES.contains(&lower.as_str())
@@ -172,17 +254,6 @@ pub fn set_process_power_throttling_mode(handle: HANDLE, mode: PowerThrottlingMo
             std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
         ) != 0
     }
-}
-
-pub fn set_process_power_throttling(handle: HANDLE, disable_throttling: bool) -> bool {
-    set_process_power_throttling_mode(
-        handle,
-        if disable_throttling {
-            PowerThrottlingMode::DisableForGame
-        } else {
-            PowerThrottlingMode::RestoreDefault
-        },
-    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -420,6 +491,7 @@ impl ProcessPriority {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WatchdogPreset {
     PurePhysical,
+    #[serde(rename = "vcache_ccd", alias = "v_cache_ccd")]
     VCacheCcd,
     AllPCores,
     GoldenCores {
@@ -480,6 +552,7 @@ pub struct RunningProcessInfo {
     pub memory_mb: f64,
     pub priority_label: String,
     pub affinity_mask: Option<u64>,
+    pub affinity_mask_hex: Option<String>,
     pub matched_rule_id: Option<String>,
 }
 
@@ -503,6 +576,7 @@ pub struct CpuManagerState {
     rules: Mutex<Vec<WatchdogRule>>,
     watchdog_enabled: Mutex<bool>,
     applied_pids: Mutex<HashSet<(u32, String)>>,
+    dry_run_logged_pids: Mutex<HashSet<(u32, String)>>,
     active_gaming_match: Mutex<Option<String>>,
     modified_pids: Mutex<HashMap<u32, OriginalProcessState>>,
     denied_pids: Mutex<HashMap<u32, String>>,
@@ -544,6 +618,7 @@ impl CpuManagerState {
             rules: Mutex::new(rules),
             watchdog_enabled: Mutex::new(false),
             applied_pids: Mutex::new(HashSet::new()),
+            dry_run_logged_pids: Mutex::new(HashSet::new()),
             active_gaming_match: Mutex::new(None),
             modified_pids: Mutex::new(HashMap::new()),
             denied_pids: Mutex::new(HashMap::new()),
@@ -764,13 +839,14 @@ impl CpuManagerState {
         Ok(sanitized)
     }
 
+    pub fn clear_dry_run_tracking(&self) {
+        lock_or_recover(&self.dry_run_logged_pids).clear();
+    }
+
     fn save_rules_locked(&self, rules: &[WatchdogRule]) -> Result<(), String> {
-        if let Some(parent) = self.rules_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let json = serde_json::to_string_pretty(rules)
             .map_err(|e| format!("Failed to serialize rules: {e}"))?;
-        fs::write(&self.rules_path, json)
+        write_json_atomic(&self.rules_path, json.as_bytes())
             .map_err(|e| format!("Failed to write watchdog_rules.json: {e}"))
     }
 
@@ -831,10 +907,6 @@ impl CpuManagerState {
         out.sort_by(|a, b| b.memory_mb.total_cmp(&a.memory_mb));
         out.truncate(8);
         Ok(out)
-    }
-
-    pub fn detect_running_gaming_rule(&self) -> Option<String> {
-        self.detect_any_running_game(false)
     }
 
     pub fn detect_any_running_game(&self, smart_detect: bool) -> Option<String> {
@@ -973,8 +1045,10 @@ impl CpuManagerState {
             return empty;
         }
 
+        let dry_run = safety.is_dry_run();
         let live_pid_set: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         lock_or_recover(&self.modified_pids).retain(|pid, _| live_pid_set.contains(pid));
+        lock_or_recover(&self.dry_run_logged_pids).retain(|(pid, _)| live_pid_set.contains(pid));
         lock_or_recover(&self.denied_pids).retain(|pid, _| live_pid_set.contains(pid));
 
         let fg_pid = if smart_game_detect {
@@ -1011,6 +1085,7 @@ impl CpuManagerState {
         let mut games_seen: Vec<String> = Vec::new();
         let mut offload_seen: Vec<String> = Vec::new();
         let mut protected_seen: Vec<String> = Vec::new();
+        let faceit_running = is_faceit_ac_running(procs);
 
         for proc in procs {
             let matched_user_rule = rules_snapshot
@@ -1020,21 +1095,22 @@ impl CpuManagerState {
             if let Some(rule) = matched_user_rule {
                 match rule.preset {
                     WatchdogPreset::BackgroundOffload => {
-                        if !offload_seen
-                            .iter()
-                            .any(|x| x.eq_ignore_ascii_case(&proc.name))
+                        if !is_protected_in_context(&proc.name, faceit_running)
+                            && !offload_seen
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&proc.name))
                         {
                             offload_seen.push(proc.name.clone());
                         }
                     }
                     _ => {
                         if rule.trigger_gaming_timer {
-                            let is_denied =
-                                lock_or_recover(&self.denied_pids).contains_key(&proc.pid);
+                            let is_protected = is_protected_in_context(&proc.name, faceit_running)
+                                || lock_or_recover(&self.denied_pids).contains_key(&proc.pid);
                             lock_or_recover(&self.session_boosted_games)
                                 .entry(proc.name.to_ascii_lowercase())
                                 .or_insert_with(|| proc.name.clone());
-                            if is_denied {
+                            if is_protected {
                                 if !protected_seen
                                     .iter()
                                     .any(|x| x.eq_ignore_ascii_case(&proc.name))
@@ -1059,8 +1135,23 @@ impl CpuManagerState {
                         && is_fullscreen_game_candidate(&proc.name, proc.memory_mb)));
 
             if is_auto_game {
-                let is_denied = lock_or_recover(&self.denied_pids).contains_key(&proc.pid);
-                if is_denied {
+                let is_known_ac = is_protected_in_context(&proc.name, faceit_running);
+                let already_denied = lock_or_recover(&self.denied_pids).contains_key(&proc.pid);
+                if is_known_ac || already_denied {
+                    lock_or_recover(&self.session_boosted_games)
+                        .entry(proc.name.to_ascii_lowercase())
+                        .or_insert_with(|| proc.name.clone());
+                    if is_known_ac && !already_denied {
+                        lock_or_recover(&self.denied_pids).insert(proc.pid, proc.name.clone());
+                        safety.record_log(
+                            "cpu",
+                            "Anti-Cheat Safe (Skipped OpenProcess Write)",
+                            &format!("PID {} ({})", proc.pid, proc.name),
+                            safety.is_dry_run(),
+                            true,
+                            "Recognized kernel anti-cheat title; skipped OpenProcess write handle and optimizing OS environment instead.".to_string(),
+                        );
+                    }
                     if !protected_seen
                         .iter()
                         .any(|x| x.eq_ignore_ascii_case(&proc.name))
@@ -1080,7 +1171,12 @@ impl CpuManagerState {
                     .entry(proc.name.to_ascii_lowercase())
                     .or_insert_with(|| proc.name.clone());
 
-                let already = lock_or_recover(&self.modified_pids).contains_key(&proc.pid);
+                let smart_key = (proc.pid, "__smart_game__".to_string());
+                let already = if dry_run {
+                    lock_or_recover(&self.dry_run_logged_pids).contains(&smart_key)
+                } else {
+                    lock_or_recover(&self.modified_pids).contains_key(&proc.pid)
+                };
                 if !already {
                     match apply_process_rule_capturing(
                         proc.pid,
@@ -1091,7 +1187,11 @@ impl CpuManagerState {
                         true,
                     ) {
                         Ok((_, orig)) => {
-                            lock_or_recover(&self.modified_pids).insert(proc.pid, orig);
+                            if dry_run {
+                                lock_or_recover(&self.dry_run_logged_pids).insert(smart_key);
+                            } else {
+                                lock_or_recover(&self.modified_pids).insert(proc.pid, orig);
+                            }
                         }
                         Err((is_access_denied, _)) if is_access_denied => {
                             lock_or_recover(&self.denied_pids).insert(proc.pid, proc.name.clone());
@@ -1141,7 +1241,12 @@ impl CpuManagerState {
                 {
                     offload_seen.push(proc.name.clone());
                 }
-                let already = lock_or_recover(&self.modified_pids).contains_key(&proc.pid);
+                let offload_key = (proc.pid, "__smart_offload__".to_string());
+                let already = if dry_run {
+                    lock_or_recover(&self.dry_run_logged_pids).contains(&offload_key)
+                } else {
+                    lock_or_recover(&self.modified_pids).contains_key(&proc.pid)
+                };
                 if !already {
                     match apply_process_rule_capturing(
                         proc.pid,
@@ -1152,7 +1257,11 @@ impl CpuManagerState {
                         false,
                     ) {
                         Ok((_, orig)) => {
-                            lock_or_recover(&self.modified_pids).insert(proc.pid, orig);
+                            if dry_run {
+                                lock_or_recover(&self.dry_run_logged_pids).insert(offload_key);
+                            } else {
+                                lock_or_recover(&self.modified_pids).insert(proc.pid, orig);
+                            }
                         }
                         Err((is_access_denied, _)) if is_access_denied => {
                             lock_or_recover(&self.denied_pids).insert(proc.pid, proc.name.clone());
@@ -1173,13 +1282,15 @@ impl CpuManagerState {
     }
 
     pub fn restore_all_modified_processes(&self, safety: &SafetyVault) -> usize {
+        // `modified_pids` and `applied_pids` only contain genuinely Live-modified PIDs,
+        // so always restore OS scheduling even if Dry-Run was toggled on afterward.
         let entries: Vec<(u32, OriginalProcessState)> =
             lock_or_recover(&self.modified_pids).drain().collect();
         let applied_rules_entries: Vec<u32> = lock_or_recover(&self.applied_pids)
             .drain()
             .map(|(pid, _)| pid)
             .collect();
-        lock_or_recover(&self.denied_pids).clear();
+        lock_or_recover(&self.dry_run_logged_pids).clear();
 
         *lock_or_recover(&self.smart_activity) = SmartActivitySnapshot::default();
         *lock_or_recover(&self.active_gaming_match) = None;
@@ -1274,6 +1385,20 @@ impl CpuManagerState {
         preset: &WatchdogPreset,
         safety: &SafetyVault,
     ) -> Result<String, String> {
+        if is_anticheat_protected_exe(exe_name) {
+            let msg = format!(
+                "Anti-Cheat Safe: skipped OpenProcess write on protected process {exe_name} (PID {pid})."
+            );
+            safety.record_log(
+                "cpu",
+                "Anti-Cheat Safe (Skipped OpenProcess Write)",
+                &format!("PID {pid} ({exe_name})"),
+                safety.is_dry_run(),
+                true,
+                msg.clone(),
+            );
+            return Err(msg);
+        }
         let topo = self.get_topology();
         let is_game = !matches!(preset, WatchdogPreset::BackgroundOffload);
         match apply_process_rule_capturing(pid, exe_name, preset, &topo, safety, is_game) {
@@ -1297,24 +1422,6 @@ impl CpuManagerState {
         }
     }
 
-    /// Runs one Watchdog scan pass; returns `Some(exe_name)` if any `trigger_gaming_timer` rule
-    /// currently has a live matching process running.
-    pub fn tick_watchdog(&self, safety: &SafetyVault) -> Option<String> {
-        let enabled = *lock_or_recover(&self.watchdog_enabled);
-        if !enabled {
-            return None;
-        }
-        let rules_snapshot = lock_or_recover(&self.rules).clone();
-        if rules_snapshot.is_empty() {
-            *lock_or_recover(&self.active_gaming_match) = None;
-            return None;
-        }
-        let Ok(procs) = enumerate_running_processes(&rules_snapshot) else {
-            return None;
-        };
-        self.tick_watchdog_with_list(&procs, &rules_snapshot, safety)
-    }
-
     pub fn tick_watchdog_with_list(
         &self,
         procs: &[RunningProcessInfo],
@@ -1330,11 +1437,14 @@ impl CpuManagerState {
             return None;
         }
 
+        let dry_run = safety.is_dry_run();
         let live_pid_set: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         lock_or_recover(&self.applied_pids).retain(|(pid, _)| live_pid_set.contains(pid));
+        lock_or_recover(&self.dry_run_logged_pids).retain(|(pid, _)| live_pid_set.contains(pid));
         lock_or_recover(&self.denied_pids).retain(|pid, _| live_pid_set.contains(pid));
 
         let topo = self.get_topology();
+        let faceit_running = is_faceit_ac_running(procs);
         let mut active_gaming_exe: Option<String> = None;
         let mut updated_rule_timestamps: Vec<(String, u32)> = Vec::new();
 
@@ -1345,8 +1455,29 @@ impl CpuManagerState {
                         active_gaming_exe = Some(proc.name.clone());
                     }
 
+                    if is_protected_in_context(&proc.name, faceit_running) {
+                        let newly_marked = lock_or_recover(&self.denied_pids)
+                            .insert(proc.pid, proc.name.clone())
+                            .is_none();
+                        if newly_marked {
+                            safety.record_log(
+                                "cpu",
+                                "Anti-Cheat Safe (Skipped OpenProcess Write)",
+                                &format!("PID {} ({})", proc.pid, proc.name),
+                                dry_run,
+                                true,
+                                "Recognized kernel anti-cheat title; skipped Watchdog OpenProcess write handle.".to_string(),
+                            );
+                        }
+                        continue;
+                    }
+
                     let key = (proc.pid, rule.id.clone());
-                    let already_applied = lock_or_recover(&self.applied_pids).contains(&key);
+                    let already_applied = if dry_run {
+                        lock_or_recover(&self.dry_run_logged_pids).contains(&key)
+                    } else {
+                        lock_or_recover(&self.applied_pids).contains(&key)
+                    };
                     let is_denied = lock_or_recover(&self.denied_pids).contains_key(&proc.pid);
 
                     if !already_applied && !is_denied {
@@ -1360,11 +1491,15 @@ impl CpuManagerState {
                             is_game,
                         ) {
                             Ok((_, orig)) => {
-                                lock_or_recover(&self.applied_pids).insert(key);
-                                lock_or_recover(&self.modified_pids)
-                                    .entry(proc.pid)
-                                    .or_insert(orig);
-                                updated_rule_timestamps.push((rule.id.clone(), proc.pid));
+                                if dry_run {
+                                    lock_or_recover(&self.dry_run_logged_pids).insert(key);
+                                } else {
+                                    lock_or_recover(&self.applied_pids).insert(key);
+                                    lock_or_recover(&self.modified_pids)
+                                        .entry(proc.pid)
+                                        .or_insert(orig);
+                                    updated_rule_timestamps.push((rule.id.clone(), proc.pid));
+                                }
                             }
                             Err((is_access_denied, _)) if is_access_denied => {
                                 lock_or_recover(&self.denied_pids)
@@ -1377,7 +1512,7 @@ impl CpuManagerState {
             }
         }
 
-        if !updated_rule_timestamps.is_empty() {
+        if !dry_run && !updated_rule_timestamps.is_empty() {
             let now_str = Local::now().format("%H:%M:%S").to_string();
             let mut rules = lock_or_recover(&self.rules);
             for (rid, pid) in updated_rule_timestamps {
@@ -1572,10 +1707,12 @@ fn query_system_cpu_sets() -> Result<Vec<LogicalThreadInfo>, String> {
             return Err("GetSystemCpuSetInformation returned 0 buffer length.".into());
         }
 
-        let mut buf = vec![0u8; required_len as usize];
+        let word_count = (required_len as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut words = vec![0u64; word_count];
+        let buf_cap = (words.len() * std::mem::size_of::<u64>()) as u32;
         let ok = GetSystemCpuSetInformation(
-            Some(buf.as_mut_ptr() as *mut SYSTEM_CPU_SET_INFORMATION),
-            required_len,
+            Some(words.as_mut_ptr() as *mut SYSTEM_CPU_SET_INFORMATION),
+            buf_cap,
             &mut required_len,
             HANDLE::default(),
             0,
@@ -1584,14 +1721,21 @@ fn query_system_cpu_sets() -> Result<Vec<LogicalThreadInfo>, String> {
             return Err("GetSystemCpuSetInformation failed.".into());
         }
 
+        let bytes_ptr = words.as_ptr() as *const u8;
+        let returned_len = (required_len as usize).min(buf_cap as usize);
+        let size_off = std::mem::offset_of!(SYSTEM_CPU_SET_INFORMATION, Size);
+        let min_entry_size = std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();
+
         let mut result = Vec::new();
         let mut offset = 0usize;
-        while offset + std::mem::size_of::<u32>() <= required_len as usize {
-            let ptr = buf.as_ptr().add(offset) as *const SYSTEM_CPU_SET_INFORMATION;
-            let entry = &*ptr;
-            if entry.Size == 0 {
+        while offset + size_off + std::mem::size_of::<u32>() <= returned_len {
+            let entry_ptr = bytes_ptr.add(offset);
+            let entry_size =
+                std::ptr::read_unaligned(entry_ptr.add(size_off) as *const u32) as usize;
+            if entry_size < min_entry_size || offset.saturating_add(entry_size) > returned_len {
                 break;
             }
+            let entry = std::ptr::read_unaligned(entry_ptr as *const SYSTEM_CPU_SET_INFORMATION);
             let cs = entry.Anonymous.CpuSet;
             let flags = cs.Anonymous1.AllFlags;
             result.push(LogicalThreadInfo {
@@ -1607,7 +1751,7 @@ fn query_system_cpu_sets() -> Result<Vec<LogicalThreadInfo>, String> {
                 parked: (flags & 0x01) != 0,
                 real_time: (flags & 0x08) != 0,
             });
-            offset += entry.Size as usize;
+            offset += entry_size;
         }
 
         Ok(result)
@@ -1624,31 +1768,44 @@ struct LogicalCacheSummary {
 fn query_logical_processor_info() -> Result<(usize, HashMap<u32, LogicalCacheSummary>), String> {
     let mut smt_cores = 0usize;
     let mut cache_map: HashMap<u32, LogicalCacheSummary> = HashMap::new();
+    let size_off = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size);
+    let anon_off = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
 
     unsafe {
         // 1. RelationProcessorCore
         let mut len = 0u32;
         let _ = GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut len);
         if len > 0 {
-            let mut buf = vec![0u8; len as usize];
+            let word_count = (len as usize).div_ceil(std::mem::size_of::<u64>());
+            let mut words = vec![0u64; word_count];
+            let mut cap_len = (words.len() * std::mem::size_of::<u64>()) as u32;
             if GetLogicalProcessorInformationEx(
                 RelationProcessorCore,
-                Some(buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX),
-                &mut len,
+                Some(words.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX),
+                &mut cap_len,
             )
             .is_ok()
             {
+                let bytes_ptr = words.as_ptr() as *const u8;
+                let returned_len = (cap_len as usize).min(words.len() * std::mem::size_of::<u64>());
+                let min_proc_size = anon_off + std::mem::size_of::<PROCESSOR_RELATIONSHIP>();
                 let mut offset = 0usize;
-                while offset < len as usize {
-                    let entry = &*(buf.as_ptr().add(offset)
-                        as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
-                    if entry.Size == 0 {
+                while offset + anon_off <= returned_len {
+                    let base = bytes_ptr.add(offset);
+                    let entry_size =
+                        std::ptr::read_unaligned(base.add(size_off) as *const u32) as usize;
+                    if entry_size < anon_off || offset.saturating_add(entry_size) > returned_len {
                         break;
                     }
-                    if entry.Anonymous.Processor.Flags != 0 {
-                        smt_cores += 1;
+                    if entry_size >= min_proc_size {
+                        let proc_rel = std::ptr::read_unaligned(
+                            base.add(anon_off) as *const PROCESSOR_RELATIONSHIP
+                        );
+                        if proc_rel.Flags != 0 {
+                            smt_cores += 1;
+                        }
                     }
-                    offset += entry.Size as usize;
+                    offset += entry_size;
                 }
             }
         }
@@ -1657,51 +1814,60 @@ fn query_logical_processor_info() -> Result<(usize, HashMap<u32, LogicalCacheSum
         let mut cache_len = 0u32;
         let _ = GetLogicalProcessorInformationEx(RelationCache, None, &mut cache_len);
         if cache_len > 0 {
-            let mut buf = vec![0u8; cache_len as usize];
+            let word_count = (cache_len as usize).div_ceil(std::mem::size_of::<u64>());
+            let mut words = vec![0u64; word_count];
+            let mut cap_len = (words.len() * std::mem::size_of::<u64>()) as u32;
             if GetLogicalProcessorInformationEx(
                 RelationCache,
-                Some(buf.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX),
-                &mut cache_len,
+                Some(words.as_mut_ptr() as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX),
+                &mut cap_len,
             )
             .is_ok()
             {
+                let bytes_ptr = words.as_ptr() as *const u8;
+                let returned_len = (cap_len as usize).min(words.len() * std::mem::size_of::<u64>());
+                let min_cache_size = anon_off + std::mem::size_of::<CACHE_RELATIONSHIP>();
                 let mut offset = 0usize;
-                while offset < cache_len as usize {
-                    let entry = &*(buf.as_ptr().add(offset)
-                        as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
-                    if entry.Size == 0 {
+                while offset + anon_off <= returned_len {
+                    let base = bytes_ptr.add(offset);
+                    let entry_size =
+                        std::ptr::read_unaligned(base.add(size_off) as *const u32) as usize;
+                    if entry_size < anon_off || offset.saturating_add(entry_size) > returned_len {
                         break;
                     }
-                    let cache = entry.Anonymous.Cache;
-                    let size_kb = cache.CacheSize / 1024;
-                    let mask = cache.Anonymous.GroupMask.Mask;
-                    let group = cache.Anonymous.GroupMask.Group as u32;
+                    if entry_size >= min_cache_size {
+                        let cache = std::ptr::read_unaligned(
+                            base.add(anon_off) as *const CACHE_RELATIONSHIP
+                        );
+                        let size_kb = cache.CacheSize / 1024;
+                        let mask = cache.Anonymous.GroupMask.Mask;
+                        let group = cache.Anonymous.GroupMask.Group as u32;
 
-                    for bit in 0..64u32 {
-                        if (mask & (1usize << bit)) != 0 {
-                            let logical_idx = group * 64 + bit;
-                            let summary = cache_map.entry(logical_idx).or_default();
-                            match cache.Level {
-                                1 => {
-                                    if cache.Type == CacheData
-                                        || cache.Type == CacheInstruction
-                                        || cache.Type == CacheUnified
-                                    {
-                                        summary.l1_kb = summary.l1_kb.saturating_add(size_kb);
+                        for bit in 0..64u32 {
+                            if (mask & (1usize << bit)) != 0 {
+                                let logical_idx = group * 64 + bit;
+                                let summary = cache_map.entry(logical_idx).or_default();
+                                match cache.Level {
+                                    1 => {
+                                        if cache.Type == CacheData
+                                            || cache.Type == CacheInstruction
+                                            || cache.Type == CacheUnified
+                                        {
+                                            summary.l1_kb = summary.l1_kb.saturating_add(size_kb);
+                                        }
                                     }
+                                    2 => {
+                                        summary.l2_kb = summary.l2_kb.max(size_kb);
+                                    }
+                                    3 => {
+                                        summary.l3_kb = summary.l3_kb.max(size_kb);
+                                    }
+                                    _ => {}
                                 }
-                                2 => {
-                                    summary.l2_kb = summary.l2_kb.max(size_kb);
-                                }
-                                3 => {
-                                    summary.l3_kb = summary.l3_kb.max(size_kb);
-                                }
-                                _ => {}
                             }
                         }
                     }
-
-                    offset += entry.Size as usize;
+                    offset += entry_size;
                 }
             }
         }
@@ -1887,19 +2053,6 @@ pub fn compute_target_cores(
     (cpu_set_ids, mask, priority)
 }
 
-pub fn apply_process_rule(
-    pid: u32,
-    exe_name: &str,
-    preset: &WatchdogPreset,
-    topology: &CpuTopology,
-    safety: &SafetyVault,
-) -> Result<String, String> {
-    let is_game = !matches!(preset, WatchdogPreset::BackgroundOffload);
-    apply_process_rule_capturing(pid, exe_name, preset, topology, safety, is_game)
-        .map(|(msg, _)| msg)
-        .map_err(|(_, err)| err)
-}
-
 fn apply_process_rule_capturing(
     pid: u32,
     exe_name: &str,
@@ -1993,10 +2146,7 @@ fn apply_process_rule_capturing(
             false
         };
 
-        let priority_res = SetPriorityClass(
-            handle,
-            windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(priority.to_win32_flag()),
-        );
+        let success = cpu_set_ok || affinity_applied;
         let throttle_mode = match preset {
             WatchdogPreset::BackgroundOffload => PowerThrottlingMode::EnableEcoQos,
             WatchdogPreset::PurePhysical
@@ -2013,10 +2163,19 @@ fn apply_process_rule_capturing(
                 ProcessPriority::Normal => PowerThrottlingMode::RestoreDefault,
             },
         };
-        let throttle_ok = set_process_power_throttling_mode(handle, throttle_mode);
+        let (priority_ok, throttle_ok) = if success {
+            let p_ok = SetPriorityClass(
+                handle,
+                windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(priority.to_win32_flag()),
+            )
+            .is_ok();
+            let t_ok = set_process_power_throttling_mode(handle, throttle_mode);
+            (p_ok, t_ok)
+        } else {
+            (false, false)
+        };
         let _ = CloseHandle(handle);
 
-        let success = cpu_set_ok || affinity_applied;
         let throttle_label = match (throttle_ok, throttle_mode) {
             (true, PowerThrottlingMode::DisableForGame) => "OFF",
             (true, PowerThrottlingMode::EnableEcoQos) => "ECOQOS",
@@ -2027,7 +2186,7 @@ fn apply_process_rule_capturing(
             preset.label(),
             if cpu_set_ok { "OK" } else { "SKIP" },
             if affinity_applied { "OK" } else { "SOFT" },
-            if priority_res.is_ok() { "OK" } else { "ERR" },
+            if priority_ok { "OK" } else { "ERR" },
             throttle_label,
         );
         safety.record_log(
@@ -2077,9 +2236,6 @@ fn restore_process_defaults(
     topology: &CpuTopology,
     safety: &SafetyVault,
 ) -> Result<(), String> {
-    if safety.is_dry_run() {
-        return Ok(());
-    }
     let fallback_mask: usize =
         if topology.logical_threads_count == 0 || topology.logical_threads_count >= 64 {
             usize::MAX
@@ -2159,6 +2315,7 @@ pub fn enumerate_running_processes(
                         thread_count: entry.cntThreads,
                         memory_mb,
                         priority_label,
+                        affinity_mask_hex: affinity_mask.map(|m| format!("0x{:X}", m)),
                         affinity_mask,
                         matched_rule_id,
                     });
@@ -2517,8 +2674,35 @@ mod tests {
     fn power_throttling_disables_and_restores_on_current_process() {
         use windows::Win32::System::Threading::GetCurrentProcess;
         let me = unsafe { GetCurrentProcess() };
-        assert!(set_process_power_throttling(me, true));
-        assert!(set_process_power_throttling(me, false));
+        assert!(set_process_power_throttling_mode(
+            me,
+            PowerThrottlingMode::DisableForGame
+        ));
+        assert!(set_process_power_throttling_mode(
+            me,
+            PowerThrottlingMode::RestoreDefault
+        ));
+    }
+
+    #[test]
+    fn vcache_ccd_serde_uses_vcache_ccd_and_accepts_legacy_alias() {
+        let json = serde_json::to_string(&WatchdogPreset::VCacheCcd).unwrap();
+        assert_eq!(json, r#"{"type":"vcache_ccd"}"#);
+        let from_new: WatchdogPreset = serde_json::from_str(r#"{"type":"vcache_ccd"}"#).unwrap();
+        assert_eq!(from_new, WatchdogPreset::VCacheCcd);
+        let from_old: WatchdogPreset = serde_json::from_str(r#"{"type":"v_cache_ccd"}"#).unwrap();
+        assert_eq!(from_old, WatchdogPreset::VCacheCcd);
+    }
+
+    #[test]
+    fn anticheat_protected_exes_blocked_without_openprocess() {
+        assert!(is_anticheat_protected_exe("VALORANT-Win64-Shipping.exe"));
+        assert!(is_anticheat_protected_exe(
+            "FortniteClient-Win64-Shipping.exe"
+        ));
+        assert!(is_anticheat_protected_exe("EscapeFromTarkov.exe"));
+        assert!(is_anticheat_protected_exe("cod.exe"));
+        assert!(!is_anticheat_protected_exe("notepad.exe"));
     }
 
     #[test]

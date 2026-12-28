@@ -1,6 +1,7 @@
 use crate::modules::power_plan::{read_active_power_ac_index, write_active_power_ac_index};
 use crate::modules::safety_vault::{
-    lock_or_recover, read_registry_value_raw, RegistryHive, RegistryValueData, SafetyVault,
+    lock_or_recover, read_registry_value_raw, write_json_atomic, RegistryHive, RegistryValueData,
+    SafetyVault,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -61,7 +62,9 @@ pub struct DriftGuardState {
 impl DriftGuardState {
     pub fn new(base_dir: PathBuf) -> Self {
         let path = base_dir.join("desired_tweaks.json");
+        let legacy_path = base_dir.join("backups").join("desired_tweaks.json");
         let records: Vec<DesiredTweakRecord> = fs::read_to_string(&path)
+            .or_else(|_| fs::read_to_string(&legacy_path))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
@@ -152,11 +155,8 @@ impl DriftGuardState {
     }
 
     fn save_locked(&self, records: &[DesiredTweakRecord]) {
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(records) {
-            let _ = fs::write(&self.path, json);
+            let _ = write_json_atomic(&self.path, json.as_bytes());
         }
     }
 

@@ -1,5 +1,6 @@
 use crate::modules::safety_vault::{
-    lock_or_recover, read_registry_value_raw, RegistryHive, RegistryValueData, SafetyVault,
+    lock_or_recover, read_registry_value_raw, write_json_atomic, RegistryHive, RegistryValueData,
+    SafetyVault,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -44,7 +45,32 @@ extern "system" {
 }
 
 const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
-const KERNEL_SESSION_SUBKEY: &str = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel";
+pub const KERNEL_SESSION_SUBKEY: &str =
+    "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel";
+
+pub fn nt_query_timer_resolution() -> Result<(u32, u32, u32), i32> {
+    let mut min_100ns = 0u32;
+    let mut max_100ns = 0u32;
+    let mut cur_100ns = 0u32;
+    let status = unsafe { NtQueryTimerResolution(&mut min_100ns, &mut max_100ns, &mut cur_100ns) };
+    if status < 0 {
+        Err(status)
+    } else {
+        Ok((min_100ns, max_100ns, cur_100ns))
+    }
+}
+
+pub fn nt_set_timer_resolution(desired_100ns: u32, enable: bool) -> Result<u32, i32> {
+    let mut actual_100ns = 0u32;
+    let status = unsafe {
+        NtSetTimerResolution(desired_100ns, if enable { 1 } else { 0 }, &mut actual_100ns)
+    };
+    if status < 0 {
+        Err(status)
+    } else {
+        Ok(actual_100ns)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -91,7 +117,7 @@ pub struct MemorySnapshot {
     pub pdh_available: bool,
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
@@ -235,8 +261,10 @@ impl Drop for PdhMemoryQuery {
 }
 
 struct TimerHoldState {
-    active: bool,
-    requested_100ns: Option<u32>,
+    os_active: bool,
+    os_requested_100ns: Option<u32>,
+    sim_active: bool,
+    sim_requested_100ns: Option<u32>,
     reason: String,
     auto_during_watched_games: bool,
 }
@@ -265,8 +293,10 @@ impl MemoryTimerState {
             auto_purge: Mutex::new(auto_purge),
             last_auto_purge: Mutex::new(None),
             timer_hold: Mutex::new(TimerHoldState {
-                active: false,
-                requested_100ns: None,
+                os_active: false,
+                os_requested_100ns: None,
+                sim_active: false,
+                sim_requested_100ns: None,
                 reason: "Default OS quantum".into(),
                 auto_during_watched_games: initial_auto_timer,
             }),
@@ -284,10 +314,21 @@ impl MemoryTimerState {
 
     pub fn current_hold_100ns(&self) -> Option<u32> {
         let hold = lock_or_recover(&self.timer_hold);
-        if hold.active {
-            hold.requested_100ns
+        if hold.os_active {
+            hold.os_requested_100ns
         } else {
             None
+        }
+    }
+
+    pub fn clear_simulated_hold(&self) {
+        let mut hold = lock_or_recover(&self.timer_hold);
+        if hold.sim_active {
+            hold.sim_active = false;
+            hold.sim_requested_100ns = None;
+            if !hold.os_active {
+                hold.reason = "Default OS quantum".into();
+            }
         }
     }
 
@@ -379,12 +420,9 @@ impl MemoryTimerState {
     }
 
     fn persist_auto_purge_locked(&self, cfg: &AutoPurgeConfig) -> Result<(), String> {
-        if let Some(parent) = self.config_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let json = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("Failed to serialize AutoPurgeConfig: {e}"))?;
-        fs::write(&self.config_path, json)
+        write_json_atomic(&self.config_path, json.as_bytes())
             .map_err(|e| format!("Failed to write memory_timer_config.json: {e}"))
     }
 
@@ -505,18 +543,12 @@ impl MemoryTimerState {
     }
 
     pub fn query_timer_resolution(&self) -> Result<TimerResolutionInfo, String> {
-        let mut min_100ns = 0u32;
-        let mut max_100ns = 0u32;
-        let mut cur_100ns = 0u32;
-
-        let status =
-            unsafe { NtQueryTimerResolution(&mut min_100ns, &mut max_100ns, &mut cur_100ns) };
-        if status < 0 {
-            return Err(format!(
+        let (min_100ns, max_100ns, cur_100ns) = nt_query_timer_resolution().map_err(|status| {
+            format!(
                 "NtQueryTimerResolution failed: NTSTATUS(0x{:08X})",
                 status as u32
-            ));
-        }
+            )
+        })?;
 
         let global_req = match read_registry_value_raw(
             RegistryHive::Hklm,
@@ -528,13 +560,21 @@ impl MemoryTimerState {
         };
 
         let hold = lock_or_recover(&self.timer_hold);
+        let active_any = hold.os_active || hold.sim_active;
+        let requested_any = if hold.os_active {
+            hold.os_requested_100ns
+        } else if hold.sim_active {
+            hold.sim_requested_100ns
+        } else {
+            None
+        };
 
         Ok(TimerResolutionInfo {
             min_ms: (min_100ns as f64) / 10_000.0,
             max_ms: (max_100ns as f64) / 10_000.0,
             current_ms: (cur_100ns as f64) / 10_000.0,
-            requested_ms: hold.requested_100ns.map(|v| (v as f64) / 10_000.0),
-            active_by_apexcore: hold.active,
+            requested_ms: requested_any.map(|v| (v as f64) / 10_000.0),
+            active_by_apexcore: active_any,
             active_reason: hold.reason.clone(),
             auto_during_watched_games: hold.auto_during_watched_games,
             global_timer_requests_enabled: global_req,
@@ -590,13 +630,15 @@ impl MemoryTimerState {
         if dry_run {
             {
                 let mut hold = lock_or_recover(&self.timer_hold);
-                hold.active = enable;
-                hold.requested_100ns = if enable { Some(desired_100ns) } else { None };
-                hold.reason = if enable {
-                    format!("[Simulated] {}", reason)
-                } else {
-                    "Default OS quantum".into()
-                };
+                hold.sim_active = enable;
+                hold.sim_requested_100ns = if enable { Some(desired_100ns) } else { None };
+                if !hold.os_active {
+                    hold.reason = if enable {
+                        format!("[Simulated] {}", reason)
+                    } else {
+                        "Default OS quantum".into()
+                    };
+                }
             }
             safety.record_log(
                 "memory",
@@ -616,30 +658,52 @@ impl MemoryTimerState {
             return self.query_timer_resolution();
         }
 
-        let mut actual_100ns = 0u32;
-        let status = unsafe {
-            NtSetTimerResolution(desired_100ns, if enable { 1 } else { 0 }, &mut actual_100ns)
+        const STATUS_TIMER_RESOLUTION_NOT_SET: i32 = 0xC000_0245u32 as i32;
+        let (was_os_active, active_os_100ns) = {
+            let hold = lock_or_recover(&self.timer_hold);
+            (hold.os_active, hold.os_requested_100ns)
         };
-        if status < 0 {
-            let err = format!(
-                "NtSetTimerResolution failed: NTSTATUS(0x{:08X})",
-                status as u32
-            );
-            safety.record_log(
-                "memory",
-                "Set Timer Resolution",
-                &api_label,
-                false,
-                false,
-                err.clone(),
-            );
-            return Err(err);
-        }
+        let effective_100ns = if enable {
+            desired_100ns
+        } else {
+            active_os_100ns.unwrap_or(desired_100ns)
+        };
+        let live_api_label = format!(
+            "ntdll.dll!NtSetTimerResolution({} [100ns], set={})",
+            effective_100ns,
+            if enable { 1 } else { 0 }
+        );
+
+        let actual_100ns = match nt_set_timer_resolution(effective_100ns, enable) {
+            Ok(v) => v,
+            Err(status)
+                if !enable && !was_os_active && status == STATUS_TIMER_RESOLUTION_NOT_SET =>
+            {
+                (info.current_ms * 10_000.0).round() as u32
+            }
+            Err(status) => {
+                let err = format!(
+                    "NtSetTimerResolution failed: NTSTATUS(0x{:08X})",
+                    status as u32
+                );
+                safety.record_log(
+                    "memory",
+                    "Set Timer Resolution",
+                    &live_api_label,
+                    false,
+                    false,
+                    err.clone(),
+                );
+                return Err(err);
+            }
+        };
 
         {
             let mut hold = lock_or_recover(&self.timer_hold);
-            hold.active = enable;
-            hold.requested_100ns = if enable { Some(desired_100ns) } else { None };
+            hold.os_active = enable;
+            hold.os_requested_100ns = if enable { Some(desired_100ns) } else { None };
+            hold.sim_active = false;
+            hold.sim_requested_100ns = None;
             hold.reason = if enable {
                 reason.to_string()
             } else {
@@ -654,7 +718,7 @@ impl MemoryTimerState {
             } else {
                 "Release High-Precision Timer"
             },
-            &api_label,
+            &live_api_label,
             false,
             true,
             format!(
@@ -667,23 +731,23 @@ impl MemoryTimerState {
         self.query_timer_resolution()
     }
 
-    /// Cleanly releases any active `NtSetTimerResolution` hold when the application exits
-    /// or when Gaming Mode / Watchdog game triggers deactivate.
+    /// Cleanly releases any active real OS `NtSetTimerResolution` hold when the application exits,
+    /// enters Dry-Run mode, or when Gaming Mode / Watchdog game triggers deactivate.
     pub fn release_timer_on_exit(&self) {
         let requested = {
             let mut hold = lock_or_recover(&self.timer_hold);
-            if !hold.active {
+            hold.sim_active = false;
+            hold.sim_requested_100ns = None;
+            if !hold.os_active {
+                hold.reason = "Default OS quantum".into();
                 return;
             }
-            hold.active = false;
+            hold.os_active = false;
             hold.reason = "Released on exit".into();
-            hold.requested_100ns.take().unwrap_or(5000)
+            hold.os_requested_100ns.take().unwrap_or(5000)
         };
 
-        unsafe {
-            let mut actual = 0u32;
-            let _ = NtSetTimerResolution(requested, 0, &mut actual);
-        }
+        let _ = nt_set_timer_resolution(requested, false);
     }
 
     pub fn toggle_global_timer_requests(

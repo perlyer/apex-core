@@ -92,9 +92,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 ApexCore operates **100% in Windows user-mode**:
 
-- **Zero Ring-0 Drivers:** No custom `.sys` kernel drivers, no DLL injection, and no memory patching — safe for kernel anti-cheats (Vanguard, EAC, BattlEye, VAC).
-- **Dry-Run Mode:** Simulates every registry operation in the Audit Log without touching `HKLM`/`HKCU`.
-- **Safety Vault Auto-Backup & 1-Click Revert:** Before writing any Windows Registry key for the first time, ApexCore saves its exact original state to `%LOCALAPPDATA%\ApexCore\backups\baseline.json` plus timestamped JSON snapshots, enabling one-click full OS rollback at any time.
+- **Zero Ring-0 Drivers & Anti-Cheat Pre-Classification:** No custom `.sys` kernel drivers, no DLL injection, and no memory patching — Vanguard, EAC, BattlEye, and Ricochet titles are pre-classified before any `OpenProcess` write attempt.
+- **Strict Dry-Run Isolation:** Restores active live boosts on entry and simulates registry, timer, power-plan, and watchdog actions in the Audit Log without touching OS state or on-disk rules.
+- **Atomic Safety Vault & 1-Click Revert:** Before writing any Windows Registry key for the first time, ApexCore atomically saves its exact original state and raw value type (`REG_DWORD`, `REG_QWORD`, `REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`, `REG_BINARY`) to `%LOCALAPPDATA%\ApexCore\backups\baseline.json` plus timestamped JSON snapshots, enabling one-click full OS rollback at any time.
+- **Hardened Cleanup & Updater:** Shader cache cleaning rejects symlinks and NTFS junctions, and self-updates stage inside `%LOCALAPPDATA%\ApexCore\updates\` with helper-side SHA-256 re-verification.
 
 ---
 
@@ -113,7 +114,7 @@ ApexCore operates **100% in Windows user-mode**:
 
 ## Build From Source
 
-**Requirements:** Node.js 20+, Rust (`rust-toolchain.toml` pins `stable`), WiX / NSIS (bundled by Tauri bundler on Windows 10/11 x64).
+**Requirements:** Node.js 22+, Rust (`rust-toolchain.toml` pins `stable`), WiX / NSIS (bundled by Tauri bundler on Windows 10/11 x64).
 
 ```powershell
 # Install frontend dependencies
@@ -123,6 +124,8 @@ npm install
 cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
+npm run typecheck
+node --experimental-strip-types scripts/test_frametime_parser.mjs
 npm run build
 
 # Build production executable & NSIS/MSI installers

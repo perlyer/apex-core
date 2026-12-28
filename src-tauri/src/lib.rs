@@ -15,7 +15,7 @@ use modules::safety_vault::{
 use modules::settings::{
     maybe_run_native_updater_helper, resolve_is_english, SessionHistoryState, SettingsState,
 };
-use state::{AppState, BoostStatusReport, SessionStats};
+use state::{restore_runtime_os_state, AppState, BoostStatusReport, SessionStats};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -100,26 +100,13 @@ pub fn run() {
     let drift = Arc::new(DriftGuardState::new(safety.base_dir()));
     let initial_cfg = settings.get();
     let initial_is_en = resolve_is_english(&initial_cfg.language, lang_override.as_deref());
-    let initial_report = BoostStatusReport {
-        active: false,
-        dry_run: safety.is_dry_run(),
-        is_elevated: safety.is_admin(),
-        applied_count: 0,
-        total_count: 4,
-        summary: if initial_is_en {
-            "Ready to engage Boost".to_string()
-        } else {
-            "Ожидание активации Boost".to_string()
-        },
-        steps: Vec::new(),
-        boosted_games: Vec::new(),
-        offloaded_apps: Vec::new(),
-        protected_games: Vec::new(),
-        active_profile: initial_cfg.boost_profile,
-        active_game_profile: None,
-        on_battery_saver: false,
-        session_stats: SessionStats::default(),
-    };
+    let initial_report = BoostStatusReport::idle(
+        safety.is_dry_run(),
+        safety.is_admin(),
+        initial_cfg.boost_profile,
+        initial_is_en,
+        SessionStats::default(),
+    );
 
     let app_state = AppState {
         safety: Arc::clone(&safety),
@@ -130,6 +117,7 @@ pub fn run() {
         session_history: Arc::clone(&session_history),
         drift: Arc::clone(&drift),
         lang_override,
+        boost_transition_lock: Mutex::new(()),
         gaming_mode_active: Arc::new(Mutex::new(false)),
         boost_started_at_unix: Mutex::new(None),
         boost_started_at_str: Mutex::new(None),
@@ -224,14 +212,15 @@ pub fn run() {
                     .unwrap_or_default();
                 tauri::async_runtime::spawn_blocking(move || {
                     let st = get_autostart_status_impl();
-                    let needs_upgrade = st.method == "registry_run"
-                        || (st.method == "task_scheduler"
-                            && (!st.elevated_task
-                                || st
-                                    .target_path
-                                    .as_deref()
-                                    .map(|p| !p.eq_ignore_ascii_case(&cur_exe_norm))
-                                    .unwrap_or(true)));
+                    let needs_upgrade = st.enabled
+                        && (st.method == "registry_run"
+                            || (st.method == "task_scheduler"
+                                && (!st.elevated_task
+                                    || st
+                                        .target_path
+                                        .as_deref()
+                                        .map(|p| !p.eq_ignore_ascii_case(&cur_exe_norm))
+                                        .unwrap_or(true))));
                     if needs_upgrade {
                         let _ = safety_mig.set_autostart_enabled(true);
                     }
@@ -257,16 +246,11 @@ pub fn run() {
             commands::check_config_drift,
             commands::reapply_config_drift,
             commands::dismiss_config_drift,
-            commands::get_session_history,
             commands::clear_session_history,
             commands::show_main_window,
             commands::set_compact_mode,
             commands::open_github_repo,
-            commands::get_app_version,
-            commands::get_autostart,
-            commands::get_autostart_status,
             commands::set_autostart,
-            commands::get_cached_update_status,
             commands::check_for_updates,
             commands::download_and_install_update,
             commands::export_profile_json,
@@ -275,9 +259,7 @@ pub fn run() {
             commands::import_share_code,
             commands::list_builtin_presets,
             commands::apply_builtin_preset,
-            commands::get_app_settings,
             commands::update_app_settings,
-            commands::get_cpu_topology,
             commands::refresh_cpu_topology,
             commands::get_cpu_usage,
             commands::get_watchdog_state,
@@ -313,18 +295,15 @@ pub fn run() {
             commands::clean_shader_caches,
             commands::get_memory_snapshot,
             commands::purge_memory,
-            commands::get_auto_purge_config,
             commands::set_auto_purge_config,
             commands::get_timer_resolution,
             commands::set_timer_resolution,
             commands::set_auto_timer_for_games,
             commands::toggle_global_timer_requests,
-            commands::get_gaming_mode,
             commands::get_boost_status,
             commands::set_gaming_mode,
             commands::run_system_audit,
             commands::get_conflict_apps,
-            commands::get_power_source_status,
             commands::apply_audit_fix,
             commands::run_latency_benchmark,
             commands::scan_installed_games,
@@ -334,9 +313,12 @@ pub fn run() {
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
-            memory_on_exit.release_timer_on_exit();
-            cpu_on_exit.restore_all_modified_processes(&safety_on_exit);
-            power_on_exit.restore_on_exit();
+            restore_runtime_os_state(
+                &memory_on_exit,
+                &cpu_on_exit,
+                &power_on_exit,
+                &safety_on_exit,
+            );
         }
     });
 }

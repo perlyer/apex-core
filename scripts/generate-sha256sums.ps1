@@ -4,8 +4,15 @@ $repo = Split-Path -Parent $PSScriptRoot
 $conf = Get-Content (Join-Path $repo "src-tauri\tauri.conf.json") -Raw | ConvertFrom-Json
 $ver  = $conf.version
 
-$releaseDir = Join-Path $repo "src-tauri\target\release"
-$bundleDir  = Join-Path $releaseDir "bundle"
+$msvcReleaseDir = Join-Path $repo "src-tauri\target\x86_64-pc-windows-msvc\release"
+$defaultReleaseDir = Join-Path $repo "src-tauri\target\release"
+if ((Test-Path (Join-Path $msvcReleaseDir "ApexCore.exe")) -or (Test-Path (Join-Path $msvcReleaseDir "bundle"))) {
+    $releaseDir = $msvcReleaseDir
+} else {
+    $releaseDir = $defaultReleaseDir
+}
+$bundleDir = Join-Path $releaseDir "bundle"
+New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 
 $targets = @()
 $exe = Join-Path $releaseDir "ApexCore.exe"
@@ -26,11 +33,10 @@ if (Test-Path $msiDir) {
 }
 
 if ($targets.Count -eq 0) {
-    Write-Error "No release binaries found for v$ver. Run 'npm run tauri build' first."
+    Write-Error "No release binaries found for v$ver in $releaseDir. Run 'npm run tauri build' first."
     exit 1
 }
 
-New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
 $outFile = Join-Path $bundleDir "SHA256SUMS.txt"
 
 $lines = @()

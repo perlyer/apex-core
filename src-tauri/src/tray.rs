@@ -1,8 +1,8 @@
 use crate::modules::memory_timer::PurgeMode;
-use crate::modules::power_plan::restore_power_baseline;
 use crate::modules::safety_vault::lock_or_recover;
 use crate::state::{
-    apply_gaming_mode_state, clear_pending_reboot, state_is_english, AppState, BoostStatusReport,
+    apply_gaming_mode_state, release_runtime_guards, revert_all_state, set_boost_profile_state,
+    state_is_english, AppState, BoostStatusReport,
 };
 use std::sync::atomic::Ordering;
 use tauri::image::Image;
@@ -11,6 +11,140 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager};
 
 pub const TRAY_ID: &str = "apexcore-tray";
+
+struct TrayLabels {
+    tooltip: String,
+    status: String,
+    toggle: &'static str,
+    profile_pc: &'static str,
+    profile_laptop: &'static str,
+    purge: &'static str,
+    show: &'static str,
+    revert: &'static str,
+    quit: &'static str,
+}
+
+fn effective_tray_quantum_ms(report: &BoostStatusReport) -> f64 {
+    let base = report
+        .active_game_profile
+        .as_ref()
+        .and_then(|p| p.timer_ms_override)
+        .filter(|v| *v >= 0.5 && *v <= 15.625)
+        .unwrap_or(
+            if report.active_profile == "laptop" || report.on_battery_saver {
+                1.0
+            } else {
+                0.5
+            },
+        );
+    if report.on_battery_saver {
+        base.max(1.0)
+    } else {
+        base
+    }
+}
+
+fn build_tray_labels(report: &BoostStatusReport, is_en: bool) -> TrayLabels {
+    let quantum = format!("{:.3}", effective_tray_quantum_ms(report));
+    let unit = if is_en { "ms" } else { "мс" };
+    let is_laptop = report.active_profile == "laptop";
+
+    let tooltip = if report.active && !report.dry_run {
+        if is_en {
+            format!("ApexCore · Boost ACTIVE ({} ms · Watchdog)", quantum)
+        } else {
+            format!("ApexCore · Boost АКТИВЕН ({} мс · Watchdog)", quantum)
+        }
+    } else if report.active && report.dry_run {
+        if is_en {
+            "ApexCore · Boost [Dry-Run simulation]".to_string()
+        } else {
+            "ApexCore · Boost [Dry-Run симуляция]".to_string()
+        }
+    } else if is_en {
+        "ApexCore · Idle (in tray)".to_string()
+    } else {
+        "ApexCore · Ожидание (в трее)".to_string()
+    };
+
+    let status = if report.active && !report.dry_run {
+        if is_en {
+            format!("● Status: Boost ACTIVE ({} {})", quantum, unit)
+        } else {
+            format!("● Статус: Boost АКТИВЕН ({} {})", quantum, unit)
+        }
+    } else if report.active && report.dry_run {
+        if is_en {
+            "● Status: Simulation (Dry-Run)".to_string()
+        } else {
+            "● Статус: Симуляция (Dry-Run)".to_string()
+        }
+    } else if is_en {
+        "○ Status: Idle".to_string()
+    } else {
+        "○ Статус: Ожидание".to_string()
+    };
+
+    let toggle = if report.active {
+        if is_en {
+            "Disable Boost"
+        } else {
+            "Выключить Boost"
+        }
+    } else if is_en {
+        "Enable Boost"
+    } else {
+        "Включить Boost"
+    };
+
+    let profile_pc = if !is_laptop {
+        if is_en {
+            "● Profile: Desktop (0.5 ms)"
+        } else {
+            "● Профиль: ПК (0.5 мс)"
+        }
+    } else if is_en {
+        "○ Profile: Desktop (0.5 ms)"
+    } else {
+        "○ Профиль: ПК (0.5 мс)"
+    };
+
+    let profile_laptop = if is_laptop {
+        if is_en {
+            "● Profile: Laptop (1.0 ms)"
+        } else {
+            "● Профиль: Ноутбук (1.0 мс)"
+        }
+    } else if is_en {
+        "○ Profile: Laptop (1.0 ms)"
+    } else {
+        "○ Профиль: Ноутбук (1.0 мс)"
+    };
+
+    TrayLabels {
+        tooltip,
+        status,
+        toggle,
+        profile_pc,
+        profile_laptop,
+        purge: if is_en {
+            "Purge Standby RAM"
+        } else {
+            "Очистить Standby RAM"
+        },
+        show: if is_en {
+            "Open ApexCore"
+        } else {
+            "Открыть ApexCore"
+        },
+        revert: if is_en {
+            "Restore All Defaults"
+        } else {
+            "Сбросить всё по умолчанию"
+        },
+        quit: if is_en { "Quit" } else { "Выход" },
+    }
+}
 
 pub fn reveal_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -59,226 +193,64 @@ pub fn build_tray_icon_with_status_dot(
 }
 
 pub fn sync_tray_visuals(app: &AppHandle, report: &BoostStatusReport, is_en: bool) {
-    let quantum = if report.active_profile == "laptop" {
-        "1.000"
-    } else {
-        "0.500"
-    };
-    let unit = if is_en { "ms" } else { "мс" };
+    let labels = build_tray_labels(report, is_en);
 
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         if let Ok(icon) = build_tray_icon_with_status_dot(report.active, report.dry_run) {
             let _ = tray.set_icon(Some(icon));
         }
-        let tip = if report.active && !report.dry_run {
-            if is_en {
-                format!("ApexCore · Boost ACTIVE ({} ms · Watchdog)", quantum)
-            } else {
-                format!("ApexCore · Boost АКТИВЕН ({} мс · Watchdog)", quantum)
-            }
-        } else if report.active && report.dry_run {
-            if is_en {
-                "ApexCore · Boost [Dry-Run simulation]".to_string()
-            } else {
-                "ApexCore · Boost [Dry-Run симуляция]".to_string()
-            }
-        } else if is_en {
-            "ApexCore · Idle (in tray)".to_string()
-        } else {
-            "ApexCore · Ожидание (в трее)".to_string()
-        };
-        let _ = tray.set_tooltip(Some(&tip));
+        let _ = tray.set_tooltip(Some(&labels.tooltip));
     }
 
     if let Some(st) = app.try_state::<AppState>() {
         if let Some(item) = lock_or_recover(&st.tray_status_item).as_ref() {
-            let status_txt = if report.active && !report.dry_run {
-                if is_en {
-                    format!("● Status: Boost ACTIVE ({} {})", quantum, unit)
-                } else {
-                    format!("● Статус: Boost АКТИВЕН ({} {})", quantum, unit)
-                }
-            } else if report.active && report.dry_run {
-                if is_en {
-                    "● Status: Simulation (Dry-Run)".to_string()
-                } else {
-                    "● Статус: Симуляция (Dry-Run)".to_string()
-                }
-            } else if is_en {
-                "○ Status: Idle".to_string()
-            } else {
-                "○ Статус: Ожидание".to_string()
-            };
-            let _ = item.set_text(&status_txt);
+            let _ = item.set_text(&labels.status);
         }
         if let Some(item) = lock_or_recover(&st.tray_toggle_item).as_ref() {
-            let _ = item.set_text(if report.active {
-                if is_en {
-                    "Disable Boost"
-                } else {
-                    "Выключить Boost"
-                }
-            } else if is_en {
-                "Enable Boost"
-            } else {
-                "Включить Boost"
-            });
+            let _ = item.set_text(labels.toggle);
         }
-        let is_laptop = report.active_profile == "laptop";
         if let Some(item) = lock_or_recover(&st.tray_profile_pc_item).as_ref() {
-            let _ = item.set_text(if !is_laptop {
-                if is_en {
-                    "● Profile: Desktop (0.5 ms)"
-                } else {
-                    "● Профиль: ПК (0.5 мс)"
-                }
-            } else if is_en {
-                "○ Profile: Desktop (0.5 ms)"
-            } else {
-                "○ Профиль: ПК (0.5 мс)"
-            });
+            let _ = item.set_text(labels.profile_pc);
         }
         if let Some(item) = lock_or_recover(&st.tray_profile_laptop_item).as_ref() {
-            let _ = item.set_text(if is_laptop {
-                if is_en {
-                    "● Profile: Laptop (1.0 ms)"
-                } else {
-                    "● Профиль: Ноутбук (1.0 мс)"
-                }
-            } else if is_en {
-                "○ Profile: Laptop (1.0 ms)"
-            } else {
-                "○ Профиль: Ноутбук (1.0 мс)"
-            });
+            let _ = item.set_text(labels.profile_laptop);
         }
         if let Some(item) = lock_or_recover(&st.tray_purge_item).as_ref() {
-            let _ = item.set_text(if is_en {
-                "Purge Standby RAM"
-            } else {
-                "Очистить Standby RAM"
-            });
+            let _ = item.set_text(labels.purge);
         }
         if let Some(item) = lock_or_recover(&st.tray_show_item).as_ref() {
-            let _ = item.set_text(if is_en {
-                "Open ApexCore"
-            } else {
-                "Открыть ApexCore"
-            });
+            let _ = item.set_text(labels.show);
         }
         if let Some(item) = lock_or_recover(&st.tray_revert_item).as_ref() {
-            let _ = item.set_text(if is_en {
-                "Restore All Defaults"
-            } else {
-                "Сбросить всё по умолчанию"
-            });
+            let _ = item.set_text(labels.revert);
         }
         if let Some(item) = lock_or_recover(&st.tray_quit_item).as_ref() {
-            let _ = item.set_text(if is_en { "Quit" } else { "Выход" });
+            let _ = item.set_text(labels.quit);
         }
     }
 }
 
 pub fn setup_system_tray(app: &AppHandle, state: &AppState) -> tauri::Result<()> {
     let tray_is_en = state_is_english(state);
-    let is_laptop = state.settings.get().boost_profile == "laptop";
+    let initial_report = lock_or_recover(&state.last_boost_report).clone();
+    let labels = build_tray_labels(&initial_report, tray_is_en);
 
-    let status_item = MenuItem::with_id(
-        app,
-        "status_label",
-        if tray_is_en {
-            "○ Status: Idle"
-        } else {
-            "○ Статус: Ожидание"
-        },
-        false,
-        None::<&str>,
-    )?;
-    let toggle_item = MenuItem::with_id(
-        app,
-        "toggle_gaming",
-        if tray_is_en {
-            "Enable Boost"
-        } else {
-            "Включить Boost"
-        },
-        true,
-        None::<&str>,
-    )?;
-    let profile_pc_item = MenuItem::with_id(
-        app,
-        "profile_pc",
-        if !is_laptop {
-            if tray_is_en {
-                "● Profile: Desktop (0.5 ms)"
-            } else {
-                "● Профиль: ПК (0.5 мс)"
-            }
-        } else if tray_is_en {
-            "○ Profile: Desktop (0.5 ms)"
-        } else {
-            "○ Профиль: ПК (0.5 мс)"
-        },
-        true,
-        None::<&str>,
-    )?;
+    let status_item = MenuItem::with_id(app, "status_label", &labels.status, false, None::<&str>)?;
+    let toggle_item = MenuItem::with_id(app, "toggle_gaming", labels.toggle, true, None::<&str>)?;
+    let profile_pc_item =
+        MenuItem::with_id(app, "profile_pc", labels.profile_pc, true, None::<&str>)?;
     let profile_laptop_item = MenuItem::with_id(
         app,
         "profile_laptop",
-        if is_laptop {
-            if tray_is_en {
-                "● Profile: Laptop (1.0 ms)"
-            } else {
-                "● Профиль: Ноутбук (1.0 мс)"
-            }
-        } else if tray_is_en {
-            "○ Profile: Laptop (1.0 ms)"
-        } else {
-            "○ Профиль: Ноутбук (1.0 мс)"
-        },
+        labels.profile_laptop,
         true,
         None::<&str>,
     )?;
-    let purge_item = MenuItem::with_id(
-        app,
-        "purge_standby",
-        if tray_is_en {
-            "Purge Standby RAM"
-        } else {
-            "Очистить Standby RAM"
-        },
-        true,
-        None::<&str>,
-    )?;
+    let purge_item = MenuItem::with_id(app, "purge_standby", labels.purge, true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let show_item = MenuItem::with_id(
-        app,
-        "show",
-        if tray_is_en {
-            "Open ApexCore"
-        } else {
-            "Открыть ApexCore"
-        },
-        true,
-        None::<&str>,
-    )?;
-    let revert_item = MenuItem::with_id(
-        app,
-        "revert_all",
-        if tray_is_en {
-            "Restore All Defaults"
-        } else {
-            "Сбросить всё по умолчанию"
-        },
-        true,
-        None::<&str>,
-    )?;
-    let quit_item = MenuItem::with_id(
-        app,
-        "quit",
-        if tray_is_en { "Quit" } else { "Выход" },
-        true,
-        None::<&str>,
-    )?;
+    let show_item = MenuItem::with_id(app, "show", labels.show, true, None::<&str>)?;
+    let revert_item = MenuItem::with_id(app, "revert_all", labels.revert, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -307,11 +279,7 @@ pub fn setup_system_tray(app: &AppHandle, state: &AppState) -> tauri::Result<()>
     if let Ok(icon) = build_tray_icon_with_status_dot(false, state.safety.is_dry_run()) {
         let _ = TrayIconBuilder::with_id(TRAY_ID)
             .icon(icon)
-            .tooltip(if tray_is_en {
-                "ApexCore · Idle (in tray)"
-            } else {
-                "ApexCore · Ожидание (в трее)"
-            })
+            .tooltip(&labels.tooltip)
             .menu(&menu)
             .show_menu_on_left_click(false)
             .on_tray_icon_event(|tray, event| match event {
@@ -349,20 +317,7 @@ pub fn setup_system_tray(app: &AppHandle, state: &AppState) -> tauri::Result<()>
                     let app_c = app.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         if let Some(st) = app_c.try_state::<AppState>() {
-                            let mut cfg = st.settings.get();
-                            cfg.boost_profile = target.to_string();
-                            let _ = st.settings.update(cfg);
-                            let active = *lock_or_recover(&st.gaming_mode_active);
-                            if active {
-                                apply_gaming_mode_state(&app_c, &st, true);
-                            } else {
-                                let is_en = state_is_english(&st);
-                                let mut rep = lock_or_recover(&st.last_boost_report);
-                                rep.active_profile = target.to_string();
-                                let snap = rep.clone();
-                                drop(rep);
-                                sync_tray_visuals(&app_c, &snap, is_en);
-                            }
+                            set_boost_profile_state(&app_c, &st, target);
                         }
                     });
                 }
@@ -378,20 +333,13 @@ pub fn setup_system_tray(app: &AppHandle, state: &AppState) -> tauri::Result<()>
                     let app_c = app.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         if let Some(st) = app_c.try_state::<AppState>() {
-                            apply_gaming_mode_state(&app_c, &st, false);
-                            let _ = st.safety.revert_all_to_defaults();
-                            let _ = restore_power_baseline(&st.safety);
-                            st.drift.clear_all();
-                            clear_pending_reboot(&app_c, &st);
+                            let _ = revert_all_state(&app_c, &st);
                         }
                     });
                 }
                 "quit" => {
                     if let Some(st) = app.try_state::<AppState>() {
-                        st.allow_quit.store(true, Ordering::SeqCst);
-                        st.memory.release_timer_on_exit();
-                        st.cpu.restore_all_modified_processes(&st.safety);
-                        st.power.restore_on_exit();
+                        release_runtime_guards(&st);
                     }
                     app.exit(0);
                 }

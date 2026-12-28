@@ -52,6 +52,9 @@ export function RamTimerPage({
   const [purgeBanner, setPurgeBanner] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busyPurge, setBusyPurge] = useState<PurgeMode | null>(null);
+  const [busyGuard, setBusyGuard] = useState(false);
+  const [busyTimer, setBusyTimer] = useState(false);
+  const [busyGlobalTimer, setBusyGlobalTimer] = useState(false);
   const [standbyDraft, setStandbyDraft] = useState<string>(
     String(autoPurge?.standby_threshold_mb ?? 4096)
   );
@@ -133,7 +136,9 @@ export function RamTimerPage({
   }
 
   async function saveGuard(nextEnabled?: boolean) {
+    if (busyGuard) return;
     setErrorMsg(null);
+    setBusyGuard(true);
     try {
       const saved = await onSaveAutoPurge({
         ...effectiveCfg,
@@ -150,11 +155,15 @@ export function RamTimerPage({
       );
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyGuard(false);
     }
   }
 
   async function handleTimerToggle(enable: boolean, ms: number) {
+    if (busyTimer) return;
     setErrorMsg(null);
+    setBusyTimer(true);
     try {
       await onSetTimer(
         ms,
@@ -165,26 +174,36 @@ export function RamTimerPage({
       );
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyTimer(false);
     }
   }
 
   async function handleAutoTimerToggle(next: boolean) {
+    if (busyTimer) return;
     setErrorMsg(null);
+    setBusyTimer(true);
     try {
       await onToggleAutoTimerForGames(next);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyTimer(false);
     }
   }
 
   async function handleGlobalTimerToggle() {
+    if (busyGlobalTimer) return;
     setErrorMsg(null);
+    setBusyGlobalTimer(true);
     try {
       const next = !(timer?.global_timer_requests_enabled ?? false);
       const out = await onToggleGlobalTimer(next);
       setPurgeBanner(out.message);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyGlobalTimer(false);
     }
   }
 
@@ -474,7 +493,8 @@ export function RamTimerPage({
                 </span>
                 <ToggleSwitch
                   checked={effectiveCfg.enabled}
-                  onChange={(next) => saveGuard(next)}
+                  disabled={busyGuard}
+                  onChange={(next) => void saveGuard(next)}
                   accent="emerald"
                   ariaLabel={t("Smart Auto-Purge", "Умный Auto-Purge")}
                 />
@@ -483,10 +503,11 @@ export function RamTimerPage({
 
             <div className="grid grid-cols-3 gap-2.5 text-xs">
               <div>
-                <label className="block text-[10.5px] text-zinc-400 mb-1">
+                <label htmlFor="ram-standby-threshold" className="block text-[10.5px] text-zinc-400 mb-1">
                   {t("If Standby > (MB)", "Если Standby > (МБ)")}
                 </label>
                 <input
+                  id="ram-standby-threshold"
                   type="number"
                   min={256}
                   step={256}
@@ -501,10 +522,11 @@ export function RamTimerPage({
                 />
               </div>
               <div>
-                <label className="block text-[10.5px] text-zinc-400 mb-1">
+                <label htmlFor="ram-free-threshold" className="block text-[10.5px] text-zinc-400 mb-1">
                   {t("AND Free < (MB)", "И Свободно < (МБ)")}
                 </label>
                 <input
+                  id="ram-free-threshold"
                   type="number"
                   min={128}
                   step={128}
@@ -519,10 +541,11 @@ export function RamTimerPage({
                 />
               </div>
               <div>
-                <label className="block text-[10.5px] text-zinc-400 mb-1">
+                <label htmlFor="ram-cooldown-secs" className="block text-[10.5px] text-zinc-400 mb-1">
                   {t("Cooldown (sec)", "Пауза (сек)")}
                 </label>
                 <input
+                  id="ram-cooldown-secs"
                   type="number"
                   min={10}
                   step={10}
@@ -556,10 +579,11 @@ export function RamTimerPage({
               </span>
               <button
                 type="button"
-                onClick={() => saveGuard()}
-                className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs text-zinc-200 hover:border-blue-500/50"
+                disabled={busyGuard}
+                onClick={() => void saveGuard()}
+                className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1 text-xs text-zinc-200 hover:border-blue-500/50 disabled:opacity-50"
               >
-                {t("Save Thresholds", "Сохранить пороги")}
+                {busyGuard ? t("Saving...", "Сохранение...") : t("Save Thresholds", "Сохранить пороги")}
               </button>
             </div>
           </div>
@@ -637,6 +661,7 @@ export function RamTimerPage({
 
               <div className="flex items-center gap-2">
                 <select
+                  aria-label={t("Timer resolution target", "Целевой квант таймера")}
                   value={customTimerMs}
                   onChange={(e) => setCustomTimerMs(Number(e.target.value))}
                   className="rounded border border-zinc-700 bg-[#090A0D] px-2 py-1 text-xs font-mono text-zinc-100"
@@ -647,20 +672,22 @@ export function RamTimerPage({
                 {timer?.active_by_apexcore ? (
                   <motion.button
                     type="button"
+                    disabled={busyTimer}
                     whileHover={{ y: -1 }}
                     whileTap={{ scale: 0.96 }}
-                    onClick={() => handleTimerToggle(false, customTimerMs)}
-                    className="rounded-lg border border-zinc-600 bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-100 hover:bg-zinc-700"
+                    onClick={() => void handleTimerToggle(false, customTimerMs)}
+                    className="rounded-lg border border-zinc-600 bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-100 hover:bg-zinc-700 disabled:opacity-50"
                   >
                     {t("Release Timer", "Снять удержание")}
                   </motion.button>
                 ) : (
                   <motion.button
                     type="button"
+                    disabled={busyTimer}
                     whileHover={{ y: -1 }}
                     whileTap={{ scale: 0.96 }}
-                    onClick={() => handleTimerToggle(true, customTimerMs)}
-                    className="rounded-lg border border-blue-500/45 bg-blue-500/20 px-3 py-1.5 text-xs font-semibold text-blue-200 hover:bg-blue-500/30"
+                    onClick={() => void handleTimerToggle(true, customTimerMs)}
+                    className="rounded-lg border border-blue-500/45 bg-blue-500/20 px-3 py-1.5 text-xs font-semibold text-blue-200 hover:bg-blue-500/30 disabled:opacity-50"
                   >
                     {t(`Engage ${customTimerMs.toFixed(1)} ms`, `Активировать ${customTimerMs.toFixed(1)} мс`)}
                   </motion.button>
@@ -677,6 +704,7 @@ export function RamTimerPage({
               </span>
               <ToggleSwitch
                 checked={timer?.auto_during_watched_games ?? true}
+                disabled={busyTimer}
                 onChange={(next) => void handleAutoTimerToggle(next)}
                 accent="blue"
                 ariaLabel={t(
@@ -702,8 +730,9 @@ export function RamTimerPage({
             </div>
             <button
               type="button"
-              onClick={handleGlobalTimerToggle}
-              className={`px-3 py-1.5 rounded-lg text-xs font-mono font-semibold border shrink-0 ${
+              disabled={busyGlobalTimer}
+              onClick={() => void handleGlobalTimerToggle()}
+              className={`px-3 py-1.5 rounded-lg text-xs font-mono font-semibold border shrink-0 disabled:opacity-50 ${
                 timer?.global_timer_requests_enabled
                   ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
                   : "border-zinc-700 bg-zinc-900 text-zinc-300"

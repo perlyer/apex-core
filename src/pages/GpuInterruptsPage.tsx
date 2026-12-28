@@ -41,6 +41,7 @@ interface GpuInterruptsPageProps {
   topology: CpuTopology | null;
   shaderCaches: ShaderCacheSummary | null;
   openNetProbeSignal?: number;
+  onConsumeNetProbeSignal?: () => void;
   onRefresh: () => void;
   onRefreshShaderCaches: () => Promise<void>;
   onCleanShaderCaches: (targetIds?: string[]) => Promise<ShaderCleanResult>;
@@ -77,15 +78,47 @@ const CATEGORY_TABS: Array<{ id: "all" | PciDeviceCategory; labelEn: string; lab
   { id: "usb", labelEn: "USB xHCI", labelRu: "USB xHCI" },
 ];
 
-function decodeMaskCores(mask: number | null): number[] {
-  if (mask === null || mask === 0) return [];
+function parseMaskBigInt(
+  mask: number | string | null | undefined,
+  maskHex?: string | null
+): bigint | null {
+  if (maskHex && maskHex.trim()) {
+    try {
+      return BigInt(maskHex.trim());
+    } catch {
+      // fall through to numeric mask
+    }
+  }
+  if (typeof mask === "string" && mask.trim()) {
+    try {
+      return BigInt(mask.trim());
+    } catch {
+      return null;
+    }
+  }
+  if (typeof mask === "number" && Number.isFinite(mask) && mask >= 0) {
+    return BigInt(Math.trunc(mask));
+  }
+  return null;
+}
+
+function decodeMaskCores(
+  mask: number | string | null | undefined,
+  maskHex?: string | null
+): number[] {
+  const big = parseMaskBigInt(mask, maskHex);
+  if (big === null || big === 0n) return [];
   const cores: number[] = [];
   for (let i = 0; i < 64; i++) {
-    if ((BigInt(mask) & (1n << BigInt(i))) !== 0n) {
+    if ((big & (1n << BigInt(i))) !== 0n) {
       cores.push(i);
     }
   }
   return cores;
+}
+
+function formatMaskHex(big: bigint): string {
+  return `0x${big.toString(16).toUpperCase()}`;
 }
 
 function CategoryIcon({ cat }: { cat: PciDeviceCategory }) {
@@ -146,6 +179,7 @@ export function GpuInterruptsPage({
   topology,
   shaderCaches,
   openNetProbeSignal,
+  onConsumeNetProbeSignal,
   onRefresh,
   onRefreshShaderCaches,
   onCleanShaderCaches,
@@ -173,6 +207,9 @@ export function GpuInterruptsPage({
   const [rescanSpin, setRescanSpin] = useState(0);
   const [busyNicKey, setBusyNicKey] = useState<string | null>(null);
   const [busyPowerKey, setBusyPowerKey] = useState<string | null>(null);
+  const [busyMsiPath, setBusyMsiPath] = useState<string | null>(null);
+  const [busyAffinity, setBusyAffinity] = useState(false);
+  const [busyFeatureKey, setBusyFeatureKey] = useState<string | null>(null);
   const [busyShaderClean, setBusyShaderClean] = useState(false);
   const [busyShaderRefresh, setBusyShaderRefresh] = useState(false);
   const [probeTarget, setProbeTarget] = useState("1.1.1.1");
@@ -183,6 +220,7 @@ export function GpuInterruptsPage({
 
   useEffect(() => {
     if (openNetProbeSignal && openNetProbeSignal > 0) {
+      onConsumeNetProbeSignal?.();
       setFilterCat("network");
       const id = window.setTimeout(() => {
         document
@@ -191,7 +229,7 @@ export function GpuInterruptsPage({
       }, 60);
       return () => window.clearTimeout(id);
     }
-  }, [openNetProbeSignal]);
+  }, [openNetProbeSignal, onConsumeNetProbeSignal]);
 
   async function handleRunProbe() {
     if (probeBusy) return;
@@ -316,7 +354,7 @@ export function GpuInterruptsPage({
 
   function openAffinityEditor(dev: PciDeviceInfo) {
     setEditingDevice(dev);
-    const current = decodeMaskCores(dev.assignment_mask);
+    const current = decodeMaskCores(dev.assignment_mask, dev.assignment_mask_hex);
     setSelectedCores(current.length > 0 ? current : [recommendedFreePCore]);
   }
 
@@ -329,19 +367,24 @@ export function GpuInterruptsPage({
   }
 
   async function handleMsiToggle(dev: PciDeviceInfo) {
+    if (busyMsiPath !== null) return;
     setErrorMsg(null);
+    setBusyMsiPath(dev.registry_path);
     try {
       const next = !(dev.msi_supported ?? false);
       const outcome = await onSetMsiMode(dev.registry_path, next);
       setBanner(outcome);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyMsiPath(null);
     }
   }
 
   async function handleApplyAffinity(resetDefault: boolean) {
-    if (!editingDevice) return;
+    if (!editingDevice || busyAffinity) return;
     setErrorMsg(null);
+    setBusyAffinity(true);
     try {
       const outcome = await onSetAffinity(
         editingDevice.registry_path,
@@ -352,30 +395,100 @@ export function GpuInterruptsPage({
       setEditingDevice(null);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyAffinity(false);
     }
   }
 
   async function handleToggleHags() {
-    if (!features) return;
+    if (!features || busyFeatureKey !== null) return;
     setErrorMsg(null);
+    setBusyFeatureKey("hags");
     try {
       const outcome = await onToggleHags(!(features.hags_enabled ?? false));
       setBanner(outcome);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyFeatureKey(null);
     }
   }
 
   async function handleToggleGameModeClick() {
-    if (!features) return;
+    if (!features || busyFeatureKey !== null) return;
     setErrorMsg(null);
+    setBusyFeatureKey("gamemode");
     try {
       const outcome = await onToggleGameMode(!(features.game_mode_enabled ?? false));
       setBanner(outcome);
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setBusyFeatureKey(null);
     }
   }
+
+  const renderNetworkSections = (alwaysShowNic: boolean) => (
+    <>
+      <MmcssAndBusPowerSection
+        mmcss={mmcssStatus}
+        busPower={busPowerStatus}
+        features={features}
+        busyKey={busyPowerKey}
+        t={t}
+        onApplyMmcss={(en) => void handlePowerTuningAction("mmcss", () => onApplyMmcss(en))}
+        onSetCoreParking={(dis) =>
+          void handlePowerTuningAction("parking", () => onSetCoreParking(dis))
+        }
+        onSetUsbSuspend={(dis) =>
+          void handlePowerTuningAction("usb", () => onSetUsbSuspend(dis))
+        }
+        onSetPcieAspm={(dis) =>
+          void handlePowerTuningAction("pcie", () => onSetPcieAspm(dis))
+        }
+        onToggleGameDvr={(en) =>
+          void handlePowerTuningAction("dvr", () => onToggleGameDvr(en))
+        }
+        onToggleMpo={(dis) =>
+          void handlePowerTuningAction("mpo", () => onToggleMpo(dis))
+        }
+      />
+      {(alwaysShowNic || nicAdapters.length > 0) && (
+        <NicTuningSection
+          nicAdapters={nicAdapters}
+          busyNicKey={busyNicKey}
+          isEn={isEn}
+          t={t}
+          onParamChange={handleNicParamChange}
+          onOptimize={handleOptimizeNicClick}
+          onRestart={handleRestartNicClick}
+        />
+      )}
+      <NetProbeSection
+        target={probeTarget}
+        busy={probeBusy}
+        error={probeError}
+        latest={probeLatest}
+        baseline={probeBaseline}
+        t={t}
+        onTargetChange={setProbeTarget}
+        onRun={() => void handleRunProbe()}
+        onPinBaseline={() => probeLatest && setProbeBaseline(probeLatest)}
+        onResetBaseline={() => setProbeBaseline(null)}
+      />
+    </>
+  );
+
+  const shaderSection = (
+    <ShaderCacheSection
+      shaderCaches={shaderCaches}
+      busyClean={busyShaderClean}
+      busyRefresh={busyShaderRefresh}
+      t={t}
+      onRefresh={() => void handleRefreshShaders()}
+      onClean={(ids) => void handleCleanShaders(ids)}
+    />
+  );
 
   return (
     <div className="space-y-6">
@@ -414,10 +527,11 @@ export function GpuInterruptsPage({
             </span>
             <button
               type="button"
-              onClick={handleToggleHags}
-              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-blue-500/50"
+              disabled={busyFeatureKey === "hags"}
+              onClick={() => void handleToggleHags()}
+              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-blue-500/50 disabled:opacity-50"
             >
-              {t("Toggle", "Перекл.")}
+              {busyFeatureKey === "hags" ? t("...", "...") : t("Toggle", "Перекл.")}
             </button>
           </div>
         </div>
@@ -490,10 +604,11 @@ export function GpuInterruptsPage({
             </div>
             <button
               type="button"
+              disabled={busyFeatureKey === "gamemode"}
               onClick={() => void handleToggleGameModeClick()}
-              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-blue-500/50"
+              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:border-blue-500/50 disabled:opacity-50"
             >
-              {t("Toggle", "Перекл.")}
+              {busyFeatureKey === "gamemode" ? t("...", "...") : t("Toggle", "Перекл.")}
             </button>
           </div>
         </div>
@@ -604,300 +719,222 @@ export function GpuInterruptsPage({
       </div>
 
       {/* MMCSS + USB/PCIe Low-Latency Power + NIC Tuning (when Network tab active) */}
-      {filterCat === "network" && (
-        <>
-          <MmcssAndBusPowerSection
-            mmcss={mmcssStatus}
-            busPower={busPowerStatus}
-            features={features}
-            busyKey={busyPowerKey}
-            t={t}
-            onApplyMmcss={(en) => void handlePowerTuningAction("mmcss", () => onApplyMmcss(en))}
-            onSetCoreParking={(dis) =>
-              void handlePowerTuningAction("parking", () => onSetCoreParking(dis))
-            }
-            onSetUsbSuspend={(dis) =>
-              void handlePowerTuningAction("usb", () => onSetUsbSuspend(dis))
-            }
-            onSetPcieAspm={(dis) =>
-              void handlePowerTuningAction("pcie", () => onSetPcieAspm(dis))
-            }
-            onToggleGameDvr={(en) =>
-              void handlePowerTuningAction("dvr", () => onToggleGameDvr(en))
-            }
-            onToggleMpo={(dis) =>
-              void handlePowerTuningAction("mpo", () => onToggleMpo(dis))
-            }
-          />
-          <NicTuningSection
-            nicAdapters={nicAdapters}
-            busyNicKey={busyNicKey}
-            isEn={isEn}
-            t={t}
-            onParamChange={handleNicParamChange}
-            onOptimize={handleOptimizeNicClick}
-            onRestart={handleRestartNicClick}
-          />
-          <NetProbeSection
-            target={probeTarget}
-            busy={probeBusy}
-            error={probeError}
-            latest={probeLatest}
-            baseline={probeBaseline}
-            t={t}
-            onTargetChange={setProbeTarget}
-            onRun={() => void handleRunProbe()}
-            onPinBaseline={() => probeLatest && setProbeBaseline(probeLatest)}
-            onResetBaseline={() => setProbeBaseline(null)}
-          />
-        </>
-      )}
+      {filterCat === "network" && renderNetworkSections(true)}
 
       {/* PCIe Devices Grid */}
       <div className="space-y-3">
-        {filteredDevices.map((dev, index) => {
-          const overrideCores = decodeMaskCores(dev.assignment_mask);
-          const temporalCores = decodeMaskCores(dev.active_target_mask);
-          const core0Warning =
-            (dev.device_policy === 4 && overrideCores.includes(0)) ||
-            (dev.device_policy !== 4 &&
-              dev.device_policy !== 5 &&
-              dev.device_policy !== 3 &&
-              temporalCores.length > 0 &&
-              temporalCores.every((c) => c === 0));
+        {filteredDevices.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-white/[0.1] bg-[#101116] p-6 text-center text-xs text-zinc-500">
+            {devices.length === 0
+              ? t(
+                  "No PCIe devices detected — click «Scan PCIe Bus» to rescan hardware.",
+                  "Устройства PCIe не обнаружены — нажмите «Сканировать шину PCIe»."
+                )
+              : t(
+                  "No PCIe devices match this category filter.",
+                  "Нет устройств PCIe в выбранной категории."
+                )}
+          </div>
+        ) : (
+          filteredDevices.map((dev, index) => {
+            const assignmentBig = parseMaskBigInt(dev.assignment_mask, dev.assignment_mask_hex);
+            const activeBig = parseMaskBigInt(dev.active_target_mask, dev.active_target_mask_hex);
+            const overrideCores = decodeMaskCores(dev.assignment_mask, dev.assignment_mask_hex);
+            const temporalCores = decodeMaskCores(dev.active_target_mask, dev.active_target_mask_hex);
+            const rebootPending =
+              dev.device_policy === 4 &&
+              assignmentBig !== null &&
+              (activeBig === null || assignmentBig !== activeBig);
+            const core0Warning =
+              (dev.device_policy === 4 && overrideCores.includes(0)) ||
+              (dev.device_policy !== 4 &&
+                dev.device_policy !== 5 &&
+                dev.device_policy !== 3 &&
+                temporalCores.length > 0 &&
+                temporalCores.every((c) => c === 0));
 
-          return (
-            <motion.div
-              key={dev.pnp_instance_id}
-              layout
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.2, delay: Math.min(index * 0.025, 0.15), ease: APEX_EASE }}
-              className={`rounded-xl border p-4 bg-[#101116] apex-card-hover ${
-                dev.is_discrete_gpu ? "border-blue-500/35" : "border-white/[0.08]"
-              }`}
-            >
-              <div className="flex flex-wrap items-start justify-between gap-4">
-                <div className="space-y-1 min-w-0 flex-1">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <CategoryIcon cat={dev.category} />
-                    <span className="text-sm font-semibold text-zinc-100">{dev.name}</span>
-                    {dev.is_discrete_gpu && (
-                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-blue-500/15 text-blue-300 border border-blue-500/30">
-                        {t("Discrete GPU", "Дискретный GPU")}
+            return (
+              <motion.div
+                key={dev.pnp_instance_id}
+                layout
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.2, delay: Math.min(index * 0.025, 0.15), ease: APEX_EASE }}
+                className={`rounded-xl border p-4 bg-[#101116] apex-card-hover ${
+                  dev.is_discrete_gpu ? "border-blue-500/35" : "border-white/[0.08]"
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap min-w-0">
+                      <CategoryIcon cat={dev.category} />
+                      <span className="text-sm font-semibold text-zinc-100 break-words min-w-0">
+                        {dev.name}
                       </span>
-                    )}
-                    <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400">
-                      VEN_{dev.vendor_id} · DEV_{dev.device_id} · {dev.service || "pci"}
-                    </span>
-                    {dev.pcie_link_width != null && (
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
-                          dev.pcie_max_link_width != null && dev.pcie_link_width < dev.pcie_max_link_width
-                            ? "border-amber-500/40 bg-amber-500/12 text-amber-300"
-                            : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                      {dev.is_discrete_gpu && (
+                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-blue-500/15 text-blue-300 border border-blue-500/30">
+                          {t("Discrete GPU", "Дискретный GPU")}
+                        </span>
+                      )}
+                      <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400">
+                        VEN_{dev.vendor_id} · DEV_{dev.device_id} · {dev.service || "pci"}
+                      </span>
+                      {dev.pcie_link_width != null && (
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
+                            dev.pcie_max_link_width != null && dev.pcie_link_width < dev.pcie_max_link_width
+                              ? "border-amber-500/40 bg-amber-500/12 text-amber-300"
+                              : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                          }`}
+                          title={
+                            dev.pcie_max_link_width != null
+                              ? `PCIe Gen${dev.pcie_link_speed ?? "?"} x${dev.pcie_link_width} / Max Gen${dev.pcie_max_link_speed ?? "?"} x${dev.pcie_max_link_width}`
+                              : undefined
+                          }
+                        >
+                          PCIe{dev.pcie_link_speed ? ` Gen${dev.pcie_link_speed}` : ""} x{dev.pcie_link_width}
+                          {dev.pcie_max_link_width != null && dev.pcie_link_width < dev.pcie_max_link_width
+                            ? ` / x${dev.pcie_max_link_width}`
+                            : ""}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] font-mono text-zinc-500 truncate">
+                      {dev.pnp_instance_id} {dev.location ? `· ${dev.location}` : ""}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 max-w-full min-w-0">
+                    {/* MSI Mode toggle */}
+                    <div className="flex items-center gap-2 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-1.5">
+                      <span className="text-xs text-zinc-300">MSI Mode</span>
+                      <button
+                        type="button"
+                        disabled={busyMsiPath === dev.registry_path}
+                        onClick={() => void handleMsiToggle(dev)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold border transition disabled:opacity-50 ${
+                          dev.msi_supported
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            : "border-zinc-700 bg-zinc-800 text-zinc-400"
                         }`}
+                      >
+                        {busyMsiPath === dev.registry_path
+                          ? "..."
+                          : dev.msi_supported
+                            ? t("ON", "ВКЛ")
+                            : dev.msi_supported === false
+                              ? t("OFF", "ВЫКЛ")
+                              : t("UNSET", "НЕ ЗАДАНО")}
+                      </button>
+                      <TechInfoTooltip
+                        spec={{
+                          title: "MSI Mode (Message Signaled Interrupts)",
+                          mechanism: t(
+                            "Switches the PCIe device from legacy shared line-based IRQs to dedicated Message Signaled Interrupts to cut DPC latency.",
+                            "Переключает устройство PCIe со старых разделяемых прерываний IRQ на выделенные Message Signaled Interrupts, снижая DPC-задержку."
+                          ),
+                          apiOrKey: `HKLM\\${dev.registry_path}\\Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties\\MSISupported`,
+                          safetyNote: t(
+                            "Backed up to Safety Vault before write. Reboot required.",
+                            "Бэкап в Safety Vault до записи. Требуется перезагрузка."
+                          ),
+                        }}
+                      />
+                    </div>
+
+                    {/* Interrupt Affinity Button */}
+                    <div className="flex items-center gap-1.5 max-w-full min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => openAffinityEditor(dev)}
                         title={
-                          dev.pcie_max_link_width != null
-                            ? `PCIe Gen${dev.pcie_link_speed ?? "?"} x${dev.pcie_link_width} / Max Gen${dev.pcie_max_link_speed ?? "?"} x${dev.pcie_max_link_width}`
+                          dev.device_policy === 4 && overrideCores.length > 0
+                            ? `IRQ: CPU ${overrideCores.join(", ")}`
                             : undefined
                         }
+                        className="inline-flex items-center gap-1.5 max-w-full min-w-0 rounded-lg border border-blue-500/35 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/20"
                       >
-                        PCIe{dev.pcie_link_speed ? ` Gen${dev.pcie_link_speed}` : ""} x{dev.pcie_link_width}
-                        {dev.pcie_max_link_width != null && dev.pcie_link_width < dev.pcie_max_link_width
-                          ? ` / x${dev.pcie_max_link_width}`
-                          : ""}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[11px] font-mono text-zinc-500 truncate">
-                    {dev.pnp_instance_id} {dev.location ? `· ${dev.location}` : ""}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2.5 shrink-0">
-                  {/* MSI Mode toggle */}
-                  <div className="flex items-center gap-2 rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-1.5">
-                    <span className="text-xs text-zinc-300">MSI Mode</span>
-                    <button
-                      type="button"
-                      onClick={() => handleMsiToggle(dev)}
-                      className={`px-2 py-0.5 rounded text-[11px] font-mono font-semibold border transition ${
-                        dev.msi_supported
-                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                          : "border-zinc-700 bg-zinc-800 text-zinc-400"
-                      }`}
-                    >
-                      {dev.msi_supported
-                        ? t("ON", "ВКЛ")
-                        : dev.msi_supported === false
-                          ? t("OFF", "ВЫКЛ")
-                          : t("UNSET", "НЕ ЗАДАНО")}
-                    </button>
-                    <TechInfoTooltip
-                      spec={{
-                        title: "MSI Mode (Message Signaled Interrupts)",
-                        mechanism: t(
-                          "Switches the PCIe device from legacy shared line-based IRQs to dedicated Message Signaled Interrupts to cut DPC latency.",
-                          "Переключает устройство PCIe со старых разделяемых прерываний IRQ на выделенные Message Signaled Interrupts, снижая DPC-задержку."
-                        ),
-                        apiOrKey: `HKLM\\${dev.registry_path}\\Device Parameters\\Interrupt Management\\MessageSignaledInterruptProperties\\MSISupported`,
-                        safetyNote: t(
-                          "Backed up to Safety Vault before write. Reboot required.",
-                          "Бэкап в Safety Vault до записи. Требуется перезагрузка."
-                        ),
-                      }}
-                    />
-                  </div>
-
-                  {/* Interrupt Affinity Button */}
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => openAffinityEditor(dev)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/35 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/20"
-                    >
-                      <Cpu className="h-3.5 w-3.5" />
-                      <span>
-                        {dev.device_policy === 4 && overrideCores.length > 0
-                          ? `IRQ: CPU ${overrideCores.join(",")}`
-                          : t("Configure IRQ", "Настроить IRQ")}
-                      </span>
-                    </button>
-                    <TechInfoTooltip
-                      spec={{
-                        title: t("Interrupt Affinity Routing", "Привязка прерываний (Interrupt Affinity)"),
-                        mechanism: t(
-                          "Steers device DPC/ISR interrupts away from CPU 0 onto chosen physical P-Cores using DevicePolicy=4 (IrqPolicySpecifiedProcessors).",
-                          "Направляет DPC/ISR-прерывания устройства с CPU 0 на выбранные физические P-ядра через DevicePolicy=4 (IrqPolicySpecifiedProcessors)."
-                        ),
-                        apiOrKey: `HKLM\\${dev.registry_path}\\Device Parameters\\Interrupt Management\\Affinity Policy`,
-                        safetyNote: t(
-                          "Auto-backed up before write. Applies after reboot.",
-                          "Автобэкап до записи. Применяется после перезагрузки."
-                        ),
-                      }}
-                    />
+                        <Cpu className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">
+                          {dev.device_policy === 4 && overrideCores.length > 0
+                            ? overrideCores.length > 4
+                              ? `IRQ: CPU ${overrideCores.slice(0, 4).join(",")} +${overrideCores.length - 4}`
+                              : `IRQ: CPU ${overrideCores.join(",")}`
+                            : t("Configure IRQ", "Настроить IRQ")}
+                        </span>
+                      </button>
+                      <TechInfoTooltip
+                        spec={{
+                          title: t("Interrupt Affinity Routing", "Привязка прерываний (Interrupt Affinity)"),
+                          mechanism: t(
+                            "Steers device DPC/ISR interrupts away from CPU 0 onto chosen physical P-Cores using DevicePolicy=4 (IrqPolicySpecifiedProcessors).",
+                            "Направляет DPC/ISR-прерывания устройства с CPU 0 на выбранные физические P-ядра через DevicePolicy=4 (IrqPolicySpecifiedProcessors)."
+                          ),
+                          apiOrKey: `HKLM\\${dev.registry_path}\\Device Parameters\\Interrupt Management\\Affinity Policy`,
+                          safetyNote: t(
+                            "Auto-backed up before write. Applies after reboot.",
+                            "Автобэкап до записи. Применяется после перезагрузки."
+                          ),
+                        }}
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              {/* Current Temporal Routing Info */}
-              <div className="mt-3 pt-2.5 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                <div className="flex items-center gap-4 text-zinc-400">
-                  <span>
-                    {t("Policy:", "Политика:")}{" "}
-                    <span className="text-zinc-200">
-                      {formatDevicePolicy(dev.device_policy, isEn)}
+                {/* Current Temporal Routing Info */}
+                <div className="mt-3 pt-2.5 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-zinc-400">
+                    <span>
+                      {t("Policy:", "Политика:")}{" "}
+                      <span className="text-zinc-200">
+                        {formatDevicePolicy(dev.device_policy, isEn)}
+                      </span>
                     </span>
-                  </span>
-                  <span className="inline-flex items-center gap-1.5 flex-wrap">
-                    {t("Active mask:", "Активная маска:")}{" "}
-                    <span className="text-zinc-200">
-                      {dev.active_target_mask !== null
-                        ? `0x${dev.active_target_mask.toString(16).toUpperCase()} (${formatThreadCount(temporalCores.length, isEn)})`
-                        : t("Dynamic", "Динамическая")}
-                    </span>
-                    {dev.device_policy === 4 &&
-                      dev.assignment_mask !== null &&
-                      dev.assignment_mask !== dev.active_target_mask && (
+                    <span className="inline-flex items-center gap-1.5 flex-wrap">
+                      {t("Active mask:", "Активная маска:")}{" "}
+                      <span className="text-zinc-200">
+                        {activeBig !== null
+                          ? `${formatMaskHex(activeBig)} (${formatThreadCount(temporalCores.length, isEn)})`
+                          : t("Dynamic", "Динамическая")}
+                      </span>
+                      {rebootPending && (
                         <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[10px]">
                           {t("Reboot pending", "Ожидает рестарта")}
                         </span>
                       )}
-                  </span>
-                  {dev.message_limit !== null && (
-                    <span>
-                      {t("MSI limit:", "Лимит MSI:")} <span className="text-zinc-200">{dev.message_limit}</span>
+                    </span>
+                    {dev.message_limit !== null && (
+                      <span>
+                        {t("MSI limit:", "Лимит MSI:")} <span className="text-zinc-200">{dev.message_limit}</span>
+                      </span>
+                    )}
+                  </div>
+
+                  {core0Warning && (
+                    <span className="inline-flex items-center gap-1 text-amber-300">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      {t(
+                        "Routed through CPU 0 — recommend moving to a free P-Core",
+                        "Обнаружен маршрут через CPU 0 — рекомендуем перенести на свободное P-ядро"
+                      )}
                     </span>
                   )}
                 </div>
-
-                {core0Warning && (
-                  <span className="inline-flex items-center gap-1 text-amber-300">
-                    <AlertTriangle className="h-3.5 w-3.5" />
-                    {t(
-                      "Routed through CPU 0 — recommend moving to a free P-Core",
-                      "Обнаружен маршрут через CPU 0 — рекомендуем перенести на свободное P-ядро"
-                    )}
-                  </span>
-                )}
-              </div>
-            </motion.div>
-          );
-        })}
+              </motion.div>
+            );
+          })
+        )}
       </div>
 
       {/* MMCSS, USB/PCIe Power & Network Adapter (NIC) Section (below PCIe in All Devices tab) */}
       {filterCat === "all" && (
         <>
-          <MmcssAndBusPowerSection
-            mmcss={mmcssStatus}
-            busPower={busPowerStatus}
-            features={features}
-            busyKey={busyPowerKey}
-            t={t}
-            onApplyMmcss={(en) => void handlePowerTuningAction("mmcss", () => onApplyMmcss(en))}
-            onSetCoreParking={(dis) =>
-              void handlePowerTuningAction("parking", () => onSetCoreParking(dis))
-            }
-            onSetUsbSuspend={(dis) =>
-              void handlePowerTuningAction("usb", () => onSetUsbSuspend(dis))
-            }
-            onSetPcieAspm={(dis) =>
-              void handlePowerTuningAction("pcie", () => onSetPcieAspm(dis))
-            }
-            onToggleGameDvr={(en) =>
-              void handlePowerTuningAction("dvr", () => onToggleGameDvr(en))
-            }
-            onToggleMpo={(dis) =>
-              void handlePowerTuningAction("mpo", () => onToggleMpo(dis))
-            }
-          />
-          {nicAdapters.length > 0 && (
-            <NicTuningSection
-              nicAdapters={nicAdapters}
-              busyNicKey={busyNicKey}
-              isEn={isEn}
-              t={t}
-              onParamChange={handleNicParamChange}
-              onOptimize={handleOptimizeNicClick}
-              onRestart={handleRestartNicClick}
-            />
-          )}
-          <NetProbeSection
-            target={probeTarget}
-            busy={probeBusy}
-            error={probeError}
-            latest={probeLatest}
-            baseline={probeBaseline}
-            t={t}
-            onTargetChange={setProbeTarget}
-            onRun={() => void handleRunProbe()}
-            onPinBaseline={() => probeLatest && setProbeBaseline(probeLatest)}
-            onResetBaseline={() => setProbeBaseline(null)}
-          />
-          <ShaderCacheSection
-            shaderCaches={shaderCaches}
-            busyClean={busyShaderClean}
-            busyRefresh={busyShaderRefresh}
-            t={t}
-            onRefresh={() => void handleRefreshShaders()}
-            onClean={(ids) => void handleCleanShaders(ids)}
-          />
+          {renderNetworkSections(false)}
+          {shaderSection}
         </>
       )}
 
-      {filterCat === "gpu" && (
-        <ShaderCacheSection
-          shaderCaches={shaderCaches}
-          busyClean={busyShaderClean}
-          busyRefresh={busyShaderRefresh}
-          t={t}
-          onRefresh={() => void handleRefreshShaders()}
-          onClean={() => void handleCleanShaders()}
-        />
-      )}
+      {filterCat === "gpu" && shaderSection}
 
       {/* Animated Interrupt Affinity Modal */}
       <AnimatedModal
@@ -907,12 +944,12 @@ export function GpuInterruptsPage({
       >
         {editingDevice && (
           <div className="space-y-4">
-            <div className="flex items-start justify-between border-b border-white/[0.08] pb-3">
-              <div>
+            <div className="flex items-start justify-between border-b border-white/[0.08] pb-3 gap-3">
+              <div className="min-w-0">
                 <div className="text-[11px] uppercase tracking-wider text-blue-400 font-semibold">
                   {t("Interrupt Affinity Policy (IRQ)", "Настройка прерываний (IRQ Affinity)")}
                 </div>
-                <h3 className="text-base font-semibold text-zinc-100 mt-0.5">
+                <h3 className="text-base font-semibold text-zinc-100 mt-0.5 break-words">
                   {editingDevice.name}
                 </h3>
                 <p className="text-xs text-zinc-400 mt-0.5">
@@ -976,44 +1013,54 @@ export function GpuInterruptsPage({
               )}
             </AnimatePresence>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-64 overflow-y-auto">
-              {(topology?.cores ?? []).map((core) =>
-                core.threads.map((th) => {
-                  const active = selectedCores.includes(th.logical_index);
-                  return (
-                    <motion.button
-                      key={th.logical_index}
-                      type="button"
-                      whileTap={{ scale: 0.94 }}
-                      onClick={() => toggleCoreSelection(th.logical_index)}
-                      className={`rounded-lg border px-2.5 py-2 text-left text-xs font-mono ${
-                        active
-                          ? "border-blue-400 bg-blue-500/20 text-blue-100 shadow-[0_0_12px_rgba(59,130,246,0.2)]"
-                          : "border-white/[0.08] bg-[#0b0c10] text-zinc-400 hover:border-zinc-700"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span>CPU {th.logical_index}</span>
-                        {core.is_golden && <span className="text-amber-400 text-[10px]">★</span>}
-                      </div>
-                      <div className="text-[10px] text-zinc-500 mt-0.5">
-                        {t(
-                          `Core #${core.display_index ?? core.core_index}`,
-                          `Ядро #${core.display_index ?? core.core_index}`
-                        )}{" "}
-                        · {th.is_smt ? "SMT" : t("Phys", "Физ")}
-                      </div>
-                    </motion.button>
-                  );
-                })
-              )}
-            </div>
+            {(topology?.cores ?? []).length === 0 ? (
+              <div className="rounded-lg border border-dashed border-white/[0.1] bg-[#0b0c10] p-5 text-center text-xs text-zinc-500">
+                {t(
+                  "CPU topology is unavailable — refresh CPU Cores before configuring IRQ affinity.",
+                  "Топология CPU недоступна — обновите раздел «Ядра CPU» перед настройкой IRQ."
+                )}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-64 overflow-y-auto">
+                {(topology?.cores ?? []).map((core) =>
+                  core.threads.map((th) => {
+                    const active = selectedCores.includes(th.logical_index);
+                    return (
+                      <motion.button
+                        key={th.logical_index}
+                        type="button"
+                        whileTap={{ scale: 0.94 }}
+                        onClick={() => toggleCoreSelection(th.logical_index)}
+                        className={`rounded-lg border px-2.5 py-2 text-left text-xs font-mono ${
+                          active
+                            ? "border-blue-400 bg-blue-500/20 text-blue-100 shadow-[0_0_12px_rgba(59,130,246,0.2)]"
+                            : "border-white/[0.08] bg-[#0b0c10] text-zinc-400 hover:border-zinc-700"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span>CPU {th.logical_index}</span>
+                          {core.is_golden && <span className="text-amber-400 text-[10px]">★</span>}
+                        </div>
+                        <div className="text-[10px] text-zinc-500 mt-0.5">
+                          {t(
+                            `Core #${core.display_index ?? core.core_index}`,
+                            `Ядро #${core.display_index ?? core.core_index}`
+                          )}{" "}
+                          · {th.is_smt ? "SMT" : t("Phys", "Физ")}
+                        </div>
+                      </motion.button>
+                    );
+                  })
+                )}
+              </div>
+            )}
 
             <div className="flex items-center justify-between pt-3 border-t border-white/[0.08]">
               <button
                 type="button"
-                onClick={() => handleApplyAffinity(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-600"
+                disabled={busyAffinity}
+                onClick={() => void handleApplyAffinity(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-600 disabled:opacity-40"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>{t("Reset OS Default", "Сбросить в стандарт ОС")}</span>
@@ -1029,11 +1076,15 @@ export function GpuInterruptsPage({
                 </button>
                 <button
                   type="button"
-                  disabled={selectedCores.length === 0}
-                  onClick={() => handleApplyAffinity(false)}
+                  disabled={
+                    busyAffinity ||
+                    selectedCores.length === 0 ||
+                    (topology?.cores.length ?? 0) === 0
+                  }
+                  onClick={() => void handleApplyAffinity(false)}
                   className="rounded-lg bg-blue-500/25 border border-blue-500/50 px-4 py-1.5 text-xs font-semibold text-blue-100 hover:bg-blue-500/35 disabled:opacity-40"
                 >
-                  {t("Apply Policy", "Применить политику")}
+                  {busyAffinity ? t("Applying...", "Применение...") : t("Apply Policy", "Применить политику")}
                 </button>
               </div>
             </div>
@@ -1546,9 +1597,11 @@ function NicTuningSection({
                 className="rounded-xl border border-white/[0.08] bg-[#0b0c10] p-4 space-y-3"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-sm font-semibold text-zinc-100">{adapter.name}</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap min-w-0">
+                      <span className="text-sm font-semibold text-zinc-100 break-words min-w-0">
+                        {adapter.name}
+                      </span>
                       <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400">
                         {adapter.index_key}
                       </span>
@@ -1681,6 +1734,7 @@ function NicTuningSection({
 
                           <div className="flex items-center gap-2">
                             <select
+                              aria-label={label}
                               value={param.current_value}
                               disabled={paramBusy || adapterBusy}
                               onChange={(e) =>
@@ -1936,6 +1990,7 @@ function NetProbeSection({
           ))}
           <input
             type="text"
+            aria-label={t("ICMP target IPv4 address", "Целевой IPv4-адрес ICMP")}
             value={target}
             onChange={(e) => onTargetChange(e.target.value)}
             placeholder="IPv4"

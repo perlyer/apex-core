@@ -10,22 +10,24 @@ use crate::modules::memory_timer::{
 };
 use crate::modules::nic_tuner::{MmcssStatus, NetworkAdapterInfo};
 use crate::modules::power_plan::{
-    query_power_source_status, BusPowerStatus, PowerPlanState, PowerSourceStatus,
+    query_power_source_status, restore_power_baseline, BusPowerStatus, PowerPlanState,
+    PowerSourceStatus,
 };
 use crate::modules::safety_vault::{
-    lock_or_recover, AuditLogEntry, AutostartStatus, BackupSnapshot, SafetyStatus, SafetyVault,
-    SingleInstanceGuard,
+    lock_or_recover, AuditLogEntry, AutostartStatus, BackupSnapshot, RevertReport, SafetyStatus,
+    SafetyVault, SingleInstanceGuard,
 };
 use crate::modules::settings::{
-    downsample_dpc_samples, resolve_is_english, AppSettings, SessionHistoryState, SessionRecord,
-    SettingsState, UpdateCheckResult,
+    download_and_install_update as download_and_install_update_impl, downsample_dpc_samples,
+    resolve_is_english, AppSettings, SessionHistoryState, SessionRecord, SettingsState,
+    UpdateCheckResult, UpdateInstallResult, UpdateProgressEvent,
 };
 use crate::tray::sync_tray_visuals;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::MenuItem;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoostStepResult {
@@ -64,6 +66,37 @@ pub struct BoostStatusReport {
     pub on_battery_saver: bool,
     #[serde(default)]
     pub session_stats: SessionStats,
+}
+
+impl BoostStatusReport {
+    pub fn idle(
+        dry_run: bool,
+        is_elevated: bool,
+        active_profile: String,
+        is_en: bool,
+        session_stats: SessionStats,
+    ) -> Self {
+        Self {
+            active: false,
+            dry_run,
+            is_elevated,
+            applied_count: 0,
+            total_count: 4,
+            summary: if is_en {
+                "Ready to engage Boost".to_string()
+            } else {
+                "Ожидание активации Boost".to_string()
+            },
+            steps: Vec::new(),
+            boosted_games: Vec::new(),
+            offloaded_apps: Vec::new(),
+            protected_games: Vec::new(),
+            active_profile,
+            active_game_profile: None,
+            on_battery_saver: false,
+            session_stats,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +138,7 @@ pub struct AppState {
     pub session_history: Arc<SessionHistoryState>,
     pub drift: Arc<DriftGuardState>,
     pub lang_override: Option<String>,
+    pub boost_transition_lock: Mutex<()>,
     pub gaming_mode_active: Arc<Mutex<bool>>,
     pub boost_started_at_unix: Mutex<Option<i64>>,
     pub boost_started_at_str: Mutex<Option<String>>,
@@ -306,12 +340,194 @@ pub fn build_watchdog_step(
     }
 }
 
+pub fn restore_runtime_os_state(
+    memory: &MemoryTimerState,
+    cpu: &CpuManagerState,
+    power: &PowerPlanState,
+    safety: &SafetyVault,
+) {
+    memory.release_timer_on_exit();
+    cpu.restore_all_modified_processes(safety);
+    power.restore_on_exit();
+}
+
 pub fn release_runtime_guards(state: &AppState) {
     *lock_or_recover(&state.single_instance_guard) = None;
     state.allow_quit.store(true, Ordering::SeqCst);
-    state.memory.release_timer_on_exit();
-    state.cpu.restore_all_modified_processes(&state.safety);
-    state.power.restore_on_exit();
+    restore_runtime_os_state(&state.memory, &state.cpu, &state.power, &state.safety);
+}
+
+pub fn revert_all_state(app: &AppHandle, state: &AppState) -> Result<RevertReport, String> {
+    if *lock_or_recover(&state.gaming_mode_active) {
+        apply_gaming_mode_state(app, state, false);
+    }
+    if !state.safety.is_dry_run() {
+        state.memory.release_timer_on_exit();
+    }
+    let mut rep = state.safety.revert_all_to_defaults()?;
+    let (pwr_restored, pwr_failed, pwr_msgs) = restore_power_baseline(&state.safety);
+    rep.processed_entries += pwr_restored + pwr_failed;
+    rep.restored_count += pwr_restored;
+    rep.failed_count += pwr_failed;
+    rep.messages.extend(pwr_msgs);
+    if !rep.dry_run && rep.failed_count == 0 {
+        state.drift.clear_all();
+        clear_pending_reboot(app, state);
+        let _ = app.emit("config-drift-changed", Vec::<DriftedTweakItem>::new());
+    }
+    Ok(rep)
+}
+
+pub fn set_boost_profile_state(app: &AppHandle, state: &AppState, target: &str) {
+    let mut cfg = state.settings.get();
+    cfg.boost_profile = target.to_string();
+    let saved = state.settings.update(cfg).ok();
+    let active = *lock_or_recover(&state.gaming_mode_active);
+    if active {
+        apply_gaming_mode_state(app, state, true);
+    } else {
+        let is_en = state_is_english(state);
+        let mut rep = lock_or_recover(&state.last_boost_report);
+        rep.active_profile = target.to_string();
+        let snap = rep.clone();
+        drop(rep);
+        sync_tray_visuals(app, &snap, is_en);
+        let _ = app.emit("boost-status-changed", &snap);
+    }
+    if let Some(ref s) = saved {
+        let _ = app.emit("settings-changed", s);
+    }
+}
+
+pub async fn execute_update_install(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+    relaunch_minimized: bool,
+    verify_against_cache: bool,
+) -> Result<UpdateInstallResult, String> {
+    let (is_en, safety, latest_ver, verified_sha, upd_flag) = {
+        let state = app.state::<AppState>();
+        let is_en = state_is_english(&state);
+        let cached = lock_or_recover(&state.latest_update).clone();
+
+        let effective_sha = if verify_against_cache {
+            let Some(ref info) = cached else {
+                return Err(if is_en {
+                    "Update check required before installing an update.".to_string()
+                } else {
+                    "Перед установкой необходимо проверить обновления.".to_string()
+                });
+            };
+            let url_ok = info.download_url.as_deref() == Some(download_url.as_str());
+            let name_ok = info.asset_name.as_deref() == Some(asset_name.as_str());
+            let Some(cached_sha) = info.expected_sha256.clone() else {
+                return Err(if is_en {
+                    "Update blocked: release asset has no verified SHA-256 checksum.".to_string()
+                } else {
+                    "Обновление отклонено: у релиза отсутствует контрольная сумма SHA-256."
+                        .to_string()
+                });
+            };
+            let sha_ok = expected_sha256
+                .as_deref()
+                .is_none_or(|s| s.trim().eq_ignore_ascii_case(&cached_sha));
+            if !url_ok || !name_ok || !sha_ok {
+                return Err(if is_en {
+                    "Update blocked: requested package does not match verified GitHub release metadata."
+                        .to_string()
+                } else {
+                    "Обновление отклонено: параметры пакета не совпадают с проверенным релизом GitHub."
+                        .to_string()
+                });
+            }
+            Some(cached_sha)
+        } else {
+            expected_sha256
+        };
+
+        if state
+            .update_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(if is_en {
+                "Update installation is already running.".to_string()
+            } else {
+                "Установка обновления уже выполняется.".to_string()
+            });
+        }
+
+        (
+            is_en,
+            Arc::clone(&state.safety),
+            cached.and_then(|u| u.latest_version),
+            effective_sha,
+            Arc::clone(&state.update_in_progress),
+        )
+    };
+
+    let app_cb = app.clone();
+    let latest_for_cb = latest_ver.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        download_and_install_update_impl(
+            &download_url,
+            &asset_name,
+            verified_sha.as_deref(),
+            true,
+            relaunch_minimized,
+            &safety,
+            is_en,
+            |stage, msg, pct, downloaded, total| {
+                let _ = app_cb.emit(
+                    "update-status",
+                    UpdateProgressEvent {
+                        stage: stage.to_string(),
+                        message: msg.to_string(),
+                        latest_version: latest_for_cb.clone(),
+                        progress_pct: pct,
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                    },
+                );
+            },
+        )
+    })
+    .await;
+
+    match worker {
+        Ok(Ok(res)) => {
+            if !res.dry_run && res.launched {
+                if let Some(st) = app.try_state::<AppState>() {
+                    release_runtime_guards(&st);
+                }
+                schedule_process_exit(app);
+            } else {
+                upd_flag.store(false, Ordering::SeqCst);
+            }
+            Ok(res)
+        }
+        Ok(Err(err)) => {
+            upd_flag.store(false, Ordering::SeqCst);
+            let _ = app.emit(
+                "update-status",
+                UpdateProgressEvent {
+                    stage: "error".to_string(),
+                    message: err.clone(),
+                    latest_version: latest_ver,
+                    progress_pct: None,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                },
+            );
+            Err(err)
+        }
+        Err(e) => {
+            upd_flag.store(false, Ordering::SeqCst);
+            Err(format!("Update worker panicked: {e}"))
+        }
+    }
 }
 
 pub fn schedule_process_exit(app: AppHandle) {
@@ -324,6 +540,26 @@ pub fn schedule_process_exit(app: AppHandle) {
 }
 
 pub fn apply_gaming_mode_state(
+    app: &AppHandle,
+    state: &AppState,
+    enabled: bool,
+) -> BoostStatusReport {
+    let _transition_guard = lock_or_recover(&state.boost_transition_lock);
+    apply_gaming_mode_state_locked(app, state, enabled)
+}
+
+pub fn reapply_if_gaming_mode_active(
+    app: &AppHandle,
+    state: &AppState,
+) -> Option<BoostStatusReport> {
+    let _transition_guard = lock_or_recover(&state.boost_transition_lock);
+    if !*lock_or_recover(&state.gaming_mode_active) {
+        return None;
+    }
+    Some(apply_gaming_mode_state_locked(app, state, true))
+}
+
+fn apply_gaming_mode_state_locked(
     app: &AppHandle,
     state: &AppState,
     enabled: bool,
@@ -348,7 +584,7 @@ pub fn apply_gaming_mode_state(
     };
     *lock_or_recover(&state.active_game_profile) = active_game_profile.clone();
 
-    let desired_timer_ms = active_game_profile
+    let mut desired_timer_ms = active_game_profile
         .as_ref()
         .and_then(|p| p.timer_ms_override)
         .filter(|v| *v >= 0.5 && *v <= 15.625)
@@ -357,14 +593,21 @@ pub fn apply_gaming_mode_state(
         } else {
             0.5
         });
+    if on_battery_saver {
+        desired_timer_ms = desired_timer_ms.max(1.0);
+    }
 
-    let effective_power_boost = match active_game_profile
-        .as_ref()
-        .and_then(|p| p.power_plan_override.as_deref())
-    {
-        Some("high") => true,
-        Some("keep") => false,
-        _ => !is_laptop && !on_battery_saver && cfg.power_plan_boost,
+    let effective_power_boost = if on_battery_saver {
+        false
+    } else {
+        match active_game_profile
+            .as_ref()
+            .and_then(|p| p.power_plan_override.as_deref())
+        {
+            Some("high") => true,
+            Some("keep") => false,
+            _ => !is_laptop && cfg.power_plan_boost,
+        }
     };
 
     let effective_offload = active_game_profile
@@ -372,8 +615,12 @@ pub fn apply_gaming_mode_state(
         .and_then(|p| p.offload_background)
         .unwrap_or(cfg.smart_background_offload);
 
-    let prev_enabled = *lock_or_recover(&state.gaming_mode_active);
-    *lock_or_recover(&state.gaming_mode_active) = enabled;
+    let prev_enabled = {
+        let mut active_guard = lock_or_recover(&state.gaming_mode_active);
+        let prev = *active_guard;
+        *active_guard = enabled;
+        prev
+    };
 
     if enabled && !prev_enabled {
         let now_unix = chrono::Utc::now().timestamp();

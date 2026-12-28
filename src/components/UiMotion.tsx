@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 
@@ -18,10 +18,100 @@ export const APEX_SPRING_SNAPPY = {
   mass: 0.7,
 };
 
+// Shared LIFO Escape stack so pressing Escape only dismisses the topmost active overlay
+// (TechInfoTooltip / TopBar or page popover > CommandPalette > AnimatedModal).
+const escapeStack: Array<() => void> = [];
+let escapeListenerAttached = false;
+
+function handleGlobalOverlayEscape(e: KeyboardEvent) {
+  if (e.key !== "Escape" || escapeStack.length === 0) return;
+  const top = escapeStack[escapeStack.length - 1];
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  top();
+}
+
+export function registerOverlayEscape(handler: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  escapeStack.push(handler);
+  if (!escapeListenerAttached) {
+    window.addEventListener("keydown", handleGlobalOverlayEscape, true);
+    escapeListenerAttached = true;
+  }
+  return () => {
+    const idx = escapeStack.lastIndexOf(handler);
+    if (idx !== -1) escapeStack.splice(idx, 1);
+    if (escapeStack.length === 0 && escapeListenerAttached) {
+      window.removeEventListener("keydown", handleGlobalOverlayEscape, true);
+      escapeListenerAttached = false;
+    }
+  };
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+export function useDialogFocus(open: boolean, containerRef: RefObject<HTMLElement | null>) {
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    prevFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const raf = requestAnimationFrame(() => {
+      const root = containerRef.current;
+      if (!root) return;
+      if (!root.contains(document.activeElement)) {
+        const first = root.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+        (first ?? root).focus();
+      }
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      const root = containerRef.current;
+      if (!root) return;
+      const nodes = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.offsetParent !== null
+      );
+      if (nodes.length === 0) {
+        e.preventDefault();
+        root.focus();
+        return;
+      }
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (e.shiftKey) {
+        if (!active || active === first || !root.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !root.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", onKeyDown);
+      const prev = prevFocusRef.current;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+      prevFocusRef.current = null;
+    };
+  }, [open, containerRef]);
+}
+
 interface AnimatedModalProps {
   open: boolean;
   onClose: () => void;
   maxWidthClass?: string;
+  ariaLabel?: string;
   children: ReactNode;
 }
 
@@ -29,16 +119,30 @@ export function AnimatedModal({
   open,
   onClose,
   maxWidthClass = "max-w-xl",
+  ariaLabel,
   children,
 }: AnimatedModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+    const el = dialogRef.current;
+    if (el) el.dataset.modalActive = "true";
+    const raf = requestAnimationFrame(() => {
+      if (dialogRef.current) dialogRef.current.dataset.modalActive = "true";
+    });
+    const unregister = registerOverlayEscape(() => onCloseRef.current());
+    return () => {
+      cancelAnimationFrame(raf);
+      unregister();
+      const node = dialogRef.current ?? el;
+      if (node) delete node.dataset.modalActive;
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
+
+  useDialogFocus(open, dialogRef);
 
   const modalTree = (
     <AnimatePresence>
@@ -49,15 +153,21 @@ export function AnimatedModal({
           exit={{ opacity: 0, pointerEvents: "none" }}
           transition={{ duration: 0.18, ease: APEX_EASE }}
           onClick={onClose}
-          className="fixed inset-0 z-[80] bg-black/72 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-[80] bg-black/72 backdrop-blur-sm flex items-center justify-center p-4 overscroll-contain"
         >
           <motion.div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={ariaLabel}
+            data-modal-active={open ? "true" : undefined}
+            tabIndex={-1}
             initial={{ opacity: 0, scale: 0.94, y: 12 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 8 }}
             transition={APEX_SPRING}
             onClick={(e) => e.stopPropagation()}
-            className={`w-full ${maxWidthClass} rounded-2xl border border-zinc-700/90 bg-[#101116] p-5 shadow-2xl shadow-black/75`}
+            className={`w-full ${maxWidthClass} max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-2xl border border-zinc-700/90 bg-[#101116] p-5 shadow-2xl shadow-black/75 focus:outline-none`}
           >
             {children}
           </motion.div>

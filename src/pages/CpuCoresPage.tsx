@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AppWindow,
@@ -17,7 +18,13 @@ import {
   X,
 } from "lucide-react";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
-import { APEX_EASE, APEX_SPRING, AnimatedBanner, ToggleSwitch } from "../components/UiMotion";
+import {
+  APEX_EASE,
+  APEX_SPRING,
+  AnimatedBanner,
+  ToggleSwitch,
+  registerOverlayEscape,
+} from "../components/UiMotion";
 import { useLang } from "../lib/i18n";
 import type {
   CpuTopology,
@@ -98,7 +105,15 @@ export function CpuCoresPage({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [rescanSpin, setRescanSpin] = useState(0);
   const [scanningGames, setScanningGames] = useState(false);
-  const [openMenuExe, setOpenMenuExe] = useState<string | null>(null);
+  const [openMenuApp, setOpenMenuApp] = useState<{ exeName: string; name: string } | null>(null);
+  const [menuPos, setMenuPos] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  }>({ top: 0, left: 0, width: 224, maxHeight: 280 });
+  const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuPortalRef = useRef<HTMLDivElement | null>(null);
   const [hoveredDpcIdx, setHoveredDpcIdx] = useState<number | null>(null);
 
   // Clamp initial customThreads whenever topology changes
@@ -138,19 +153,66 @@ export function CpuCoresPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const closeMenuAndRestoreFocus = useCallback(() => {
+    setOpenMenuApp(null);
+    menuTriggerRef.current?.focus();
+  }, []);
+
+  const repositionMenu = useCallback(() => {
+    const btn = menuTriggerRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (rect.bottom < 0 || rect.top > vh) {
+      setOpenMenuApp(null);
+      return;
+    }
+    const margin = 12;
+    const width = Math.min(224, Math.max(180, vw - margin * 2));
+    const maxHeight = Math.max(140, vh - margin * 2);
+    const menuH = Math.min(menuPortalRef.current?.offsetHeight ?? 200, maxHeight);
+    const left = Math.max(margin, Math.min(rect.right - width, vw - width - margin));
+    const spaceBelow = vh - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    const openAbove = spaceBelow < menuH && spaceAbove > spaceBelow;
+    const rawTop = openAbove ? rect.top - menuH - 6 : rect.bottom + 6;
+    const top = Math.max(margin, Math.min(rawTop, Math.max(margin, vh - menuH - margin)));
+    setMenuPos({ top, left, width, maxHeight });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!openMenuApp) return;
+    repositionMenu();
+    const raf = requestAnimationFrame(repositionMenu);
+    return () => cancelAnimationFrame(raf);
+  }, [openMenuApp, repositionMenu]);
+
   useEffect(() => {
-    if (!openMenuExe) return;
-    const onDown = () => setOpenMenuExe(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenMenuExe(null);
+    if (!openMenuApp) return;
+    const unregisterEsc = registerOverlayEscape(closeMenuAndRestoreFocus);
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (menuTriggerRef.current?.contains(target)) return;
+      if (menuPortalRef.current?.contains(target)) return;
+      setOpenMenuApp(null);
+    };
+    const onScroll = (e: Event) => {
+      if (menuPortalRef.current && e.target instanceof Node && menuPortalRef.current.contains(e.target)) {
+        return;
+      }
+      repositionMenu();
     };
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", repositionMenu);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
+      unregisterEsc();
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", repositionMenu);
+      window.removeEventListener("scroll", onScroll, true);
     };
-  }, [openMenuExe]);
+  }, [openMenuApp, closeMenuAndRestoreFocus, repositionMenu]);
 
   const ruleByExe = useMemo(() => {
     const map = new Map<string, WatchdogRule>();
@@ -245,29 +307,34 @@ export function CpuCoresPage({
     timerFlag: boolean
   ) {
     const existing = ruleByExe.get(exeName.toLowerCase());
-    await onSaveRule({
-      id: existing?.id ?? "",
-      exe_name: exeName,
-      preset,
-      enabled: true,
-      trigger_gaming_timer: timerFlag,
-      last_applied: existing?.last_applied ?? null,
-      last_pid: existing?.last_pid ?? null,
-      timer_ms_override: existing?.timer_ms_override ?? null,
-      power_plan_override: existing?.power_plan_override ?? null,
-      offload_background: existing?.offload_background ?? null,
-    });
-    const liveMeta = runningMetaByExe.get(exeName.toLowerCase());
-    if (liveMeta) {
-      await onApplyPresetToPid(liveMeta.pid, exeName, preset).catch(() => null);
+    try {
+      await onSaveRule({
+        id: existing?.id ?? "",
+        exe_name: exeName,
+        preset,
+        enabled: true,
+        trigger_gaming_timer: timerFlag,
+        last_applied: existing?.last_applied ?? null,
+        last_pid: existing?.last_pid ?? null,
+        timer_ms_override: existing?.timer_ms_override ?? null,
+        power_plan_override: existing?.power_plan_override ?? null,
+        offload_background: existing?.offload_background ?? null,
+      });
+      const liveMeta = runningMetaByExe.get(exeName.toLowerCase());
+      if (liveMeta) {
+        await onApplyPresetToPid(liveMeta.pid, exeName, preset).catch(() => null);
+      }
+      setOpenMenuApp(null);
+      setFeedback(
+        t(
+          `Saved ${formatPreset(preset, true)} for ${label} (${exeName})`,
+          `Назначено «${formatPreset(preset, false)}» для ${label} (${exeName})`
+        )
+      );
+    } catch (err) {
+      setOpenMenuApp(null);
+      setFeedback(t(`Failed to save rule: ${String(err)}`, `Ошибка сохранения правила: ${String(err)}`));
     }
-    setOpenMenuExe(null);
-    setFeedback(
-      t(
-        `Saved ${formatPreset(preset, true)} for ${label} (${exeName})`,
-        `Назначено «${formatPreset(preset, false)}» для ${label} (${exeName})`
-      )
-    );
   }
 
   const usageByLogical = useMemo(() => {
@@ -367,14 +434,18 @@ export function CpuCoresPage({
       power_plan_override: powerOverride || null,
       offload_background: offloadOverride === "on" ? true : offloadOverride === "off" ? false : null,
     };
-    await onSaveRule(rule);
-    setFeedback(
-      t(`Watchdog rule saved for ${rule.exe_name}`, `Правило Watchdog для ${rule.exe_name} сохранено`)
-    );
-    setExeInput("");
-    setTimerOverrideDraft("");
-    setPowerOverride("");
-    setOffloadOverride("");
+    try {
+      await onSaveRule(rule);
+      setFeedback(
+        t(`Watchdog rule saved for ${rule.exe_name}`, `Правило Watchdog для ${rule.exe_name} сохранено`)
+      );
+      setExeInput("");
+      setTimerOverrideDraft("");
+      setPowerOverride("");
+      setOffloadOverride("");
+    } catch (err) {
+      setFeedback(t(`Failed to save rule: ${String(err)}`, `Ошибка сохранения правила: ${String(err)}`));
+    }
   }
 
   function toggleCustomThread(idx: number) {
@@ -949,7 +1020,16 @@ export function CpuCoresPage({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <ToggleSwitch
                           checked={rule.enabled}
-                          onChange={(next) => void onSaveRule({ ...rule, enabled: next })}
+                          onChange={(next) => {
+                            void onSaveRule({ ...rule, enabled: next }).catch((err) =>
+                              setFeedback(
+                                t(
+                                  `Failed to update rule: ${String(err)}`,
+                                  `Ошибка обновления правила: ${String(err)}`
+                                )
+                              )
+                            );
+                          }}
                           accent="emerald"
                           ariaLabel={t(
                             `Toggle rule ${rule.exe_name}`,
@@ -959,18 +1039,20 @@ export function CpuCoresPage({
                         <button
                           type="button"
                           onClick={() => loadRuleIntoForm(rule)}
+                          aria-label={t(`Edit rule ${rule.exe_name}`, `Редактировать правило ${rule.exe_name}`)}
                           className="p-1.5 rounded text-zinc-500 hover:text-blue-300 hover:bg-blue-500/10"
                           title={t("Edit rule", "Редактировать правило")}
                         >
-                          <Pencil className="h-3.5 w-3.5" />
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                         <button
                           type="button"
                           onClick={() => onDeleteRule(rule.id)}
+                          aria-label={t(`Delete rule ${rule.exe_name}`, `Удалить правило ${rule.exe_name}`)}
                           className="p-1.5 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10"
                           title={t("Delete rule", "Удалить правило")}
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     </motion.div>
@@ -988,10 +1070,11 @@ export function CpuCoresPage({
               {t("Manual / Custom Mask Rule", "Ручное правило / своя маска")}
             </div>
             <div>
-              <label className="block text-[11px] text-zinc-400 mb-1">
+              <label htmlFor="watchdog-exe-input" className="block text-[11px] text-zinc-400 mb-1">
                 {t("Executable (.exe)", "Исполняемый файл (.exe)")}
               </label>
               <input
+                id="watchdog-exe-input"
                 type="text"
                 value={exeInput}
                 onChange={(e) => setExeInput(e.target.value)}
@@ -1001,10 +1084,11 @@ export function CpuCoresPage({
             </div>
 
             <div>
-              <label className="block text-[11px] text-zinc-400 mb-1">
+              <label htmlFor="watchdog-preset-select" className="block text-[11px] text-zinc-400 mb-1">
                 {t("Scheduling Preset", "Пресет планирования")}
               </label>
               <select
+                id="watchdog-preset-select"
                 value={presetType}
                 onChange={(e) => setPresetType(e.target.value as WatchdogPreset["type"])}
                 className="w-full rounded-lg border border-zinc-700 bg-[#090A0D] px-3 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
@@ -1032,8 +1116,11 @@ export function CpuCoresPage({
 
             {presetType === "golden_cores" && (
               <div className="flex items-center justify-between text-xs">
-                <span className="text-zinc-400">{t("Top Golden P-Cores:", "Топ Golden P-Cores:")}</span>
+                <label htmlFor="watchdog-golden-topn" className="text-zinc-400">
+                  {t("Top Golden P-Cores:", "Топ Golden P-Cores:")}
+                </label>
                 <input
+                  id="watchdog-golden-topn"
                   type="number"
                   min={1}
                   max={topology?.p_core_count ?? 8}
@@ -1071,6 +1158,7 @@ export function CpuCoresPage({
                   })}
                 </div>
                 <select
+                  aria-label={t("Custom process priority", "Приоритет процесса")}
                   value={customPriority}
                   onChange={(e) => setCustomPriority(e.target.value as ProcessPriority)}
                   className="w-full rounded border border-zinc-700 bg-[#090A0D] px-2 py-1 text-xs text-zinc-200"
@@ -1164,10 +1252,11 @@ export function CpuCoresPage({
 
           {/* Search Input + Quick Filter Pills */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="relative flex-1 min-w-[220px]">
-              <Search className="h-3.5 w-3.5 text-zinc-500 absolute left-3 top-2" />
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="h-3.5 w-3.5 text-zinc-500 absolute left-3 top-2" aria-hidden="true" />
               <input
                 type="text"
+                aria-label={t("Search games and applications", "Поиск игр и приложений")}
                 value={appFilter}
                 onChange={(e) => setAppFilter(e.target.value)}
                 placeholder={t(
@@ -1180,10 +1269,11 @@ export function CpuCoresPage({
                 <button
                   type="button"
                   onClick={() => setAppFilter("")}
+                  aria-label={t("Clear search", "Очистить поиск")}
                   className="absolute right-2.5 top-2 text-zinc-500 hover:text-zinc-200"
                   title={t("Clear search", "Очистить поиск")}
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               )}
             </div>
@@ -1234,13 +1324,12 @@ export function CpuCoresPage({
                 )}
               </div>
             ) : (
-              filteredApps.map((g, idx) => {
+              filteredApps.map((g) => {
                 const lower = g.exe_name.toLowerCase();
                 const existingRule = ruleByExe.get(lower);
                 const liveMeta = runningMetaByExe.get(lower);
                 const isLive = g.is_running || Boolean(liveMeta);
-                const menuOpen = openMenuExe === g.exe_name;
-                const openUpward = filteredApps.length > 3 && idx >= filteredApps.length - 2;
+                const menuOpen = openMenuApp?.exeName === g.exe_name;
 
                 return (
                   <div
@@ -1294,13 +1383,19 @@ export function CpuCoresPage({
                       </div>
                     </div>
 
-                    <div
-                      className="relative shrink-0"
-                      onMouseDown={(e) => e.stopPropagation()}
-                    >
+                    <div className="relative shrink-0">
                       <button
                         type="button"
-                        onClick={() => setOpenMenuExe(menuOpen ? null : g.exe_name)}
+                        aria-expanded={menuOpen}
+                        aria-haspopup="menu"
+                        onClick={(e) => {
+                          if (menuOpen) {
+                            setOpenMenuApp(null);
+                          } else {
+                            menuTriggerRef.current = e.currentTarget;
+                            setOpenMenuApp({ exeName: g.exe_name, name: g.name });
+                          }
+                        }}
                         className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs border transition-colors ${
                           existingRule
                             ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20"
@@ -1308,118 +1403,134 @@ export function CpuCoresPage({
                         }`}
                       >
                         {existingRule ? (
-                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                          <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
                         ) : (
-                          <Plus className="h-3.5 w-3.5 text-blue-300" />
+                          <Plus className="h-3.5 w-3.5 text-blue-300" aria-hidden="true" />
                         )}
                         <span>
                           {existingRule ? t("Added", "Добавлено") : t("Add", "Добавить")}
                         </span>
-                        <ChevronDown className="h-3.5 w-3.5 opacity-80" />
+                        <ChevronDown className="h-3.5 w-3.5 opacity-80" aria-hidden="true" />
                       </button>
-
-                      {menuOpen && (
-                        <div
-                          className={`absolute right-0 z-40 w-56 rounded-lg border border-zinc-700 bg-[#15161d] p-1 shadow-xl shadow-black/80 text-left ${
-                            openUpward ? "bottom-9" : "top-9"
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleAssignPresetForExe(
-                                g.exe_name,
-                                g.name,
-                                { type: "pure_physical" },
-                                true
-                              )
-                            }
-                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-blue-500/20 hover:text-white flex items-center justify-between"
-                          >
-                            <span>Pure Physical</span>
-                            <span className="text-[9.5px] font-mono text-zinc-400">High · No SMT</span>
-                          </button>
-                          {topology?.has_vcache_ccd && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleAssignPresetForExe(
-                                  g.exe_name,
-                                  g.name,
-                                  { type: "vcache_ccd" },
-                                  true
-                                )
-                              }
-                              className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-violet-500/20 hover:text-violet-200 flex items-center justify-between"
-                            >
-                              <span>3D V-Cache CCD</span>
-                              <span className="text-[9.5px] font-mono text-violet-400/90">X3D</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleAssignPresetForExe(
-                                g.exe_name,
-                                g.name,
-                                { type: "all_p_cores" },
-                                true
-                              )
-                            }
-                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-emerald-500/20 hover:text-emerald-200 flex items-center justify-between"
-                          >
-                            <span>{t("All P-Cores", "Все P-ядра")}</span>
-                            <span className="text-[9.5px] font-mono text-emerald-400/80">SMT ON</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleAssignPresetForExe(
-                                g.exe_name,
-                                g.name,
-                                { type: "golden_cores", top_n: 4 },
-                                true
-                              )
-                            }
-                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-amber-500/20 hover:text-amber-200 flex items-center justify-between"
-                          >
-                            <span>{t("Golden Cores (Top 4)", "Golden Cores (Топ-4)")}</span>
-                            <span className="text-[9.5px] font-mono text-amber-400/80">CPPC2</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleAssignPresetForExe(
-                                g.exe_name,
-                                g.name,
-                                { type: "background_offload" },
-                                false
-                              )
-                            }
-                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800 flex items-center justify-between"
-                          >
-                            <span>{t("Background Offload", "Разгрузка фона")}</span>
-                            <span className="text-[9.5px] font-mono text-zinc-400">E-Cores</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setExeInput(g.exe_name);
-                              setPresetType("custom");
-                              setOpenMenuExe(null);
-                            }}
-                            className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-zinc-800 border-t border-white/[0.06] mt-0.5 pt-1.5"
-                          >
-                            {t("Custom thread mask...", "Своя маска потоков...")}
-                          </button>
-                        </div>
-                      )}
                     </div>
                   </div>
                 );
               })
             )}
           </div>
+          {openMenuApp &&
+            typeof document !== "undefined" &&
+            createPortal(
+              <div
+                ref={menuPortalRef}
+                role="menu"
+                aria-label={t(`Preset menu for ${openMenuApp.name}`, `Пресеты для ${openMenuApp.name}`)}
+                style={{
+                  position: "fixed",
+                  top: menuPos.top,
+                  left: menuPos.left,
+                  width: menuPos.width,
+                  maxHeight: menuPos.maxHeight,
+                }}
+                className="z-[90] overflow-y-auto overscroll-contain rounded-lg border border-zinc-700 bg-[#15161d] p-1 shadow-2xl shadow-black/80 text-left"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    void handleAssignPresetForExe(
+                      openMenuApp.exeName,
+                      openMenuApp.name,
+                      { type: "pure_physical" },
+                      true
+                    )
+                  }
+                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-blue-500/20 hover:text-white flex items-center justify-between"
+                >
+                  <span>Pure Physical</span>
+                  <span className="text-[9.5px] font-mono text-zinc-400">High · No SMT</span>
+                </button>
+                {topology?.has_vcache_ccd && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() =>
+                      void handleAssignPresetForExe(
+                        openMenuApp.exeName,
+                        openMenuApp.name,
+                        { type: "vcache_ccd" },
+                        true
+                      )
+                    }
+                    className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-violet-500/20 hover:text-violet-200 flex items-center justify-between"
+                  >
+                    <span>3D V-Cache CCD</span>
+                    <span className="text-[9.5px] font-mono text-violet-400/90">X3D</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    void handleAssignPresetForExe(
+                      openMenuApp.exeName,
+                      openMenuApp.name,
+                      { type: "all_p_cores" },
+                      true
+                    )
+                  }
+                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-emerald-500/20 hover:text-emerald-200 flex items-center justify-between"
+                >
+                  <span>{t("All P-Cores", "Все P-ядра")}</span>
+                  <span className="text-[9.5px] font-mono text-emerald-400/80">SMT ON</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    void handleAssignPresetForExe(
+                      openMenuApp.exeName,
+                      openMenuApp.name,
+                      { type: "golden_cores", top_n: 4 },
+                      true
+                    )
+                  }
+                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-amber-500/20 hover:text-amber-200 flex items-center justify-between"
+                >
+                  <span>{t("Golden Cores (Top 4)", "Golden Cores (Топ-4)")}</span>
+                  <span className="text-[9.5px] font-mono text-amber-400/80">CPPC2</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    void handleAssignPresetForExe(
+                      openMenuApp.exeName,
+                      openMenuApp.name,
+                      { type: "background_offload" },
+                      false
+                    )
+                  }
+                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800 flex items-center justify-between"
+                >
+                  <span>{t("Background Offload", "Разгрузка фона")}</span>
+                  <span className="text-[9.5px] font-mono text-zinc-400">E-Cores</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setExeInput(openMenuApp.exeName);
+                    setPresetType("custom");
+                    setOpenMenuApp(null);
+                  }}
+                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-zinc-800 border-t border-white/[0.06] mt-0.5 pt-1.5"
+                >
+                  {t("Custom thread mask...", "Своя маска потоков...")}
+                </button>
+              </div>,
+              document.body
+            )}
         </div>
       </div>
     </div>

@@ -1,19 +1,18 @@
 use crate::modules::gpu_interrupts::RegistryActionOutcome;
 use crate::modules::safety_vault::{
-    read_registry_value_raw, to_wide_null, RegistryHive, RegistryValueData, SafetyVault,
+    enumerate_registry_subkeys, enumerate_registry_values, read_reg_string as read_hive_string,
+    read_reg_u32 as read_hive_u32, read_registry_value_raw,
+    registry_key_exists as reg_key_exists_hkey, to_wide_null, RegistryHive, RegistryValueData,
+    SafetyVault,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Disable_DevNode, CM_Enable_DevNode, CM_Locate_DevNodeW, CM_DISABLE_UI_NOT_OK,
     CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
 };
-use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-    REG_SZ,
-};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_SZ};
 
 pub const NIC_CLASS_ROOT: &str =
     "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
@@ -259,7 +258,7 @@ fn is_virtual_component_id(component_id: &str) -> bool {
 }
 
 pub fn scan_network_adapters() -> Result<Vec<NetworkAdapterInfo>, String> {
-    let subkeys = enumerate_subkeys(HKEY_LOCAL_MACHINE, NIC_CLASS_ROOT)?;
+    let subkeys = enumerate_registry_subkeys(HKEY_LOCAL_MACHINE, NIC_CLASS_ROOT)?;
     let mut adapters = Vec::new();
 
     for index_key in subkeys {
@@ -468,10 +467,10 @@ pub fn set_nic_parameter(
     })
 }
 
-pub fn optimize_nic_adapter(
+pub fn optimize_nic_adapter_with_applied(
     registry_subkey: &str,
     safety: &SafetyVault,
-) -> Result<RegistryActionOutcome, String> {
+) -> Result<(RegistryActionOutcome, Vec<(String, String)>), String> {
     validate_nic_subkey(registry_subkey)?;
     let adapters = scan_network_adapters()?;
     let adapter = adapters
@@ -481,17 +480,24 @@ pub fn optimize_nic_adapter(
 
     let non_optimal: Vec<&NicParamInfo> = adapter.params.iter().filter(|p| !p.is_optimal).collect();
     if non_optimal.is_empty() {
-        return Ok(RegistryActionOutcome {
-            dry_run: safety.is_dry_run(),
-            reboot_required: false,
-            message: format!(
-                "{} is already at optimal low-latency settings.",
-                adapter.name
-            ),
-        });
+        return Ok((
+            RegistryActionOutcome {
+                dry_run: safety.is_dry_run(),
+                reboot_required: false,
+                message: format!(
+                    "{} is already at optimal low-latency settings.",
+                    adapter.name
+                ),
+            },
+            Vec::new(),
+        ));
     }
 
     let updated_count = non_optimal.len();
+    let applied_pairs: Vec<(String, String)> = non_optimal
+        .iter()
+        .map(|p| (p.key_name.clone(), p.recommended_value.clone()))
+        .collect();
     let descs: Vec<String> = non_optimal
         .iter()
         .map(|p| format!("Set NIC {} = \"{}\"", p.key_name, p.recommended_value))
@@ -529,11 +535,14 @@ pub fn optimize_nic_adapter(
         )
     };
 
-    Ok(RegistryActionOutcome {
-        dry_run,
-        reboot_required: !dry_run,
-        message,
-    })
+    Ok((
+        RegistryActionOutcome {
+            dry_run,
+            reboot_required: !dry_run,
+            message,
+        },
+        applied_pairs,
+    ))
 }
 
 pub fn validate_nic_guid(guid: &str) -> Result<(), String> {
@@ -771,143 +780,49 @@ pub fn apply_mmcss_gaming_profile(
     })
 }
 
-fn enumerate_subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>, String> {
-    let wide = to_wide_null(subkey);
-    unsafe {
-        let mut hkey = HKEY::default();
-        let status = RegOpenKeyExW(root, PCWSTR(wide.as_ptr()), 0, KEY_READ, &mut hkey);
-        if status != ERROR_SUCCESS {
-            return Err(format!("RegOpenKeyExW failed for {}", subkey));
-        }
-
-        let mut out = Vec::new();
-        let mut index = 0u32;
-        loop {
-            let mut name_buf = [0u16; 256];
-            let mut name_len = name_buf.len() as u32;
-            let enum_status = RegEnumKeyExW(
-                hkey,
-                index,
-                PWSTR(name_buf.as_mut_ptr()),
-                &mut name_len,
-                None,
-                PWSTR::null(),
-                None,
-                None,
-            );
-            if enum_status == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            if enum_status == ERROR_SUCCESS {
-                out.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
-            }
-            index += 1;
-        }
-        let _ = RegCloseKey(hkey);
-        Ok(out)
-    }
-}
-
 fn registry_key_exists(subkey: &str) -> bool {
-    let wide = to_wide_null(subkey);
-    unsafe {
-        let mut hkey = HKEY::default();
-        let ok = RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(wide.as_ptr()),
-            0,
-            KEY_READ,
-            &mut hkey,
-        ) == ERROR_SUCCESS;
-        if ok {
-            let _ = RegCloseKey(hkey);
-        }
-        ok
-    }
+    reg_key_exists_hkey(HKEY_LOCAL_MACHINE, subkey)
 }
 
 fn read_enum_options(enum_subkey: &str) -> Vec<NicParamOption> {
-    let wide = to_wide_null(enum_subkey);
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(wide.as_ptr()),
-            0,
-            KEY_READ,
-            &mut hkey,
-        ) != ERROR_SUCCESS
-        {
-            return Vec::new();
+    let mut options = Vec::new();
+    for (value_name, val_type, data_buf) in
+        enumerate_registry_values(HKEY_LOCAL_MACHINE, enum_subkey, 512)
+    {
+        if val_type != REG_SZ.0 {
+            continue;
         }
-
-        let mut options = Vec::new();
-        let mut index = 0u32;
-        loop {
-            let mut name_buf = [0u16; 128];
-            let mut name_len = name_buf.len() as u32;
-            let mut data_buf = [0u8; 512];
-            let mut data_len = data_buf.len() as u32;
-            let mut val_type = 0u32;
-
-            let status = RegEnumValueW(
-                hkey,
-                index,
-                PWSTR(name_buf.as_mut_ptr()),
-                &mut name_len,
-                None,
-                Some(&mut val_type),
-                Some(data_buf.as_mut_ptr()),
-                Some(&mut data_len),
-            );
-            if status == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            if status == ERROR_SUCCESS && val_type == REG_SZ.0 {
-                let value_name = String::from_utf16_lossy(&name_buf[..name_len as usize])
-                    .trim()
-                    .to_string();
-                let u16s: Vec<u16> = data_buf[..data_len as usize]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .take_while(|&w| w != 0)
-                    .collect();
-                let label = String::from_utf16_lossy(&u16s).trim().to_string();
-                if !value_name.is_empty() && !label.is_empty() {
-                    options.push(NicParamOption {
-                        value: value_name,
-                        label,
-                    });
-                }
-            }
-            index += 1;
+        let u16s: Vec<u16> = data_buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&w| w != 0)
+            .collect();
+        let label = String::from_utf16_lossy(&u16s).trim().to_string();
+        if !value_name.is_empty() && !label.is_empty() {
+            options.push(NicParamOption {
+                value: value_name,
+                label,
+            });
         }
-        let _ = RegCloseKey(hkey);
-
-        options.sort_by(|a, b| {
-            let na = a.value.parse::<i64>().unwrap_or(i64::MAX);
-            let nb = b.value.parse::<i64>().unwrap_or(i64::MAX);
-            na.cmp(&nb).then_with(|| a.value.cmp(&b.value))
-        });
-
-        options
     }
+
+    options.sort_by(|a, b| {
+        let na = a.value.parse::<i64>().unwrap_or(i64::MAX);
+        let nb = b.value.parse::<i64>().unwrap_or(i64::MAX);
+        na.cmp(&nb).then_with(|| a.value.cmp(&b.value))
+    });
+
+    options
 }
 
 fn read_reg_string(subkey: &str, value_name: &str) -> Option<String> {
-    match read_registry_value_raw(RegistryHive::Hklm, subkey, value_name) {
-        Ok(Some(RegistryValueData::String(s))) => Some(s),
-        _ => None,
-    }
+    read_hive_string(RegistryHive::Hklm, subkey, value_name)
 }
 
 fn read_reg_u32(subkey: &str, value_name: &str) -> Option<u32> {
-    match read_registry_value_raw(RegistryHive::Hklm, subkey, value_name) {
-        Ok(Some(RegistryValueData::Dword(v))) => Some(v),
-        _ => None,
-    }
+    read_hive_u32(RegistryHive::Hklm, subkey, value_name)
 }
 
 #[cfg(test)]

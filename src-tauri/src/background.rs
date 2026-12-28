@@ -2,13 +2,10 @@ use crate::commands::run_and_cache_update_check;
 use crate::modules::cpu_manager::enumerate_running_processes;
 use crate::modules::power_plan::query_power_source_status;
 use crate::modules::safety_vault::{consume_reveal_flag, lock_or_recover};
-use crate::modules::settings::{
-    download_and_install_update as download_and_install_update_impl, parse_hotkey_combo,
-    UpdateProgressEvent,
-};
+use crate::modules::settings::{parse_hotkey_combo, UpdateProgressEvent};
 use crate::state::{
-    apply_gaming_mode_state, build_watchdog_step, current_session_stats, release_runtime_guards,
-    schedule_process_exit, state_is_english, AppState,
+    apply_gaming_mode_state, build_watchdog_step, current_session_stats, execute_update_install,
+    reapply_if_gaming_mode_active, state_is_english, AppState,
 };
 use crate::tray::reveal_main_window;
 use std::sync::atomic::Ordering;
@@ -64,7 +61,7 @@ pub fn spawn_global_hotkey_listener(app: AppHandle) {
             let _ = register_current();
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
                 if msg.message == WM_HOTKEY && msg.wParam.0 == 1 {
                     let app_clone = app.clone();
                     tauri::async_runtime::spawn_blocking(move || {
@@ -171,9 +168,9 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                 if pwr_changed {
                     let _ = app_tick.emit("power-source-changed", &pwr_now);
                 }
-                if battery_toggled && manual_gaming && cfg.auto_battery_saver {
+                if battery_toggled && cfg.auto_battery_saver {
                     if let Some(st) = app_tick.try_state::<AppState>() {
-                        apply_gaming_mode_state(&app_tick, &st, true);
+                        let _ = reapply_if_gaming_mode_active(&app_tick, &st);
                     }
                 }
 
@@ -227,7 +224,7 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                         .unwrap_or(false);
                     if profile_changed {
                         if let Some(st) = app_tick.try_state::<AppState>() {
-                            apply_gaming_mode_state(&app_tick, &st, true);
+                            let _ = reapply_if_gaming_mode_active(&app_tick, &st);
                         }
                     } else {
                         let effective_offload = active_profile_now
@@ -282,14 +279,19 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                 } else {
                     let active_game =
                         cpu_tick.tick_watchdog_with_list(&procs, &rules_snapshot, &safety_tick);
+                    let on_battery_saver = cfg.auto_battery_saver && pwr_now.on_battery;
+                    let timer_ms: f64 = if cfg.boost_profile == "laptop" || on_battery_saver {
+                        1.0
+                    } else {
+                        0.5
+                    };
                     if mem_tick.is_auto_during_watched_games() {
-                        let timer_ms = if cfg.boost_profile == "laptop" {
-                            1.0
-                        } else {
-                            0.5
-                        };
                         if let Some(exe) = active_game {
-                            if !game_timer_held {
+                            let desired_100ns = (timer_ms * 10_000.0).round() as u32;
+                            let needs_update = !game_timer_held
+                                || (!safety_tick.is_dry_run()
+                                    && mem_tick.current_hold_100ns() != Some(desired_100ns));
+                            if needs_update {
                                 let _ = mem_tick.set_timer_resolution(
                                     timer_ms,
                                     true,
@@ -299,7 +301,7 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                                 game_timer_held = true;
                             }
                         } else if game_timer_held {
-                            if !current_gaming {
+                            if !*lock_or_recover(&gaming_tick) {
                                 let _ = mem_tick.set_timer_resolution(
                                     timer_ms,
                                     false,
@@ -309,6 +311,16 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                             }
                             game_timer_held = false;
                         }
+                    } else if game_timer_held {
+                        if !*lock_or_recover(&gaming_tick) {
+                            let _ = mem_tick.set_timer_resolution(
+                                timer_ms,
+                                false,
+                                "Auto-timer disabled",
+                                &safety_tick,
+                            );
+                        }
+                        game_timer_held = false;
                     }
                 }
 
@@ -393,7 +405,6 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
     let settings_upd = Arc::clone(&state.settings);
     let cpu_upd = Arc::clone(&state.cpu);
     let gaming_upd = Arc::clone(&state.gaming_mode_active);
-    let upd_flag = Arc::clone(&state.update_in_progress);
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
@@ -464,12 +475,6 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
             if !cur_cfg.auto_install_updates || safety_upd.is_dry_run() {
                 continue;
             }
-            if upd_flag
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                continue;
-            }
 
             let relaunch_minimized = app_upd
                 .get_webview_window("main")
@@ -477,59 +482,18 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                 .map(|vis| !vis)
                 .unwrap_or(true);
 
-            let app_cb = app_upd.clone();
-            let safety_cb = Arc::clone(&safety_upd);
-            let latest_ver = res.latest_version.clone();
-            let install_res = tokio::task::spawn_blocking(move || {
-                download_and_install_update_impl(
-                    &dl_url,
-                    &asset_name,
-                    Some(&sha),
-                    true,
-                    relaunch_minimized,
-                    &safety_cb,
-                    is_en,
-                    |stage, msg, pct, downloaded, total| {
-                        let _ = app_cb.emit(
-                            "update-status",
-                            UpdateProgressEvent {
-                                stage: stage.to_string(),
-                                message: msg.to_string(),
-                                latest_version: latest_ver.clone(),
-                                progress_pct: pct,
-                                downloaded_bytes: downloaded,
-                                total_bytes: total,
-                            },
-                        );
-                    },
-                )
-            })
-            .await;
-
-            match install_res {
-                Ok(Ok(outcome)) if !outcome.dry_run && outcome.launched => {
-                    if let Some(st) = app_upd.try_state::<AppState>() {
-                        release_runtime_guards(&st);
-                    }
-                    schedule_process_exit(app_upd.clone());
+            if let Ok(outcome) = execute_update_install(
+                app_upd.clone(),
+                dl_url,
+                asset_name,
+                Some(sha),
+                relaunch_minimized,
+                false,
+            )
+            .await
+            {
+                if !outcome.dry_run && outcome.launched {
                     break;
-                }
-                Ok(Err(err)) => {
-                    upd_flag.store(false, Ordering::SeqCst);
-                    let _ = app_upd.emit(
-                        "update-status",
-                        UpdateProgressEvent {
-                            stage: "error".to_string(),
-                            message: err,
-                            latest_version: res.latest_version.clone(),
-                            progress_pct: None,
-                            downloaded_bytes: None,
-                            total_bytes: None,
-                        },
-                    );
-                }
-                _ => {
-                    upd_flag.store(false, Ordering::SeqCst);
                 }
             }
         }
