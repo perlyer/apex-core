@@ -70,6 +70,7 @@ interface DashboardPageProps {
   timer: TimerResolutionInfo | null;
   settings: AppSettings | null;
   gamingModeActive: boolean;
+  boostBusy?: boolean;
   dryRun: boolean;
   boostReport: BoostStatusReport | null;
   systemAudit: SystemAuditReport | null;
@@ -154,15 +155,6 @@ function CoreTelemetryEmblem({
       className="relative hidden sm:flex h-[54px] w-[54px] shrink-0 items-center justify-center select-none"
       aria-hidden="true"
     >
-      {state === "live" && (
-        <motion.span
-          initial={{ scale: 0.92, opacity: 0.4 }}
-          animate={{ scale: 1.32, opacity: 0 }}
-          transition={{ duration: 2.6, repeat: Infinity, ease: "easeOut" }}
-          className="absolute inset-1 rounded-full border border-[var(--status-ok)] pointer-events-none"
-        />
-      )}
-
       <svg viewBox="0 0 56 56" className="h-[54px] w-[54px] overflow-visible">
         {/* 12 machined precision dial ticks */}
         {Array.from({ length: 12 }).map((_, i) => {
@@ -331,6 +323,7 @@ export function DashboardPage({
   timer,
   settings,
   gamingModeActive,
+  boostBusy = false,
   dryRun,
   boostReport,
   systemAudit,
@@ -378,6 +371,7 @@ export function DashboardPage({
   const [benchError, setBenchError] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [sessionExportError, setSessionExportError] = useState<string | null>(null);
   const [driftBusy, setDriftBusy] = useState(false);
   const [driftExpanded, setDriftExpanded] = useState(false);
   const [radarOpen, setRadarOpen] = useState(false);
@@ -411,6 +405,14 @@ export function DashboardPage({
       setHistoryOpen(true);
     }
   }, [openHistorySignal, onConsumeHistorySignal]);
+
+  useEffect(() => {
+    const validIds = new Set(sessionHistory.map((s) => s.id));
+    setCompareIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [sessionHistory]);
 
   useEffect(() => {
     if (openRadarSignal && openRadarSignal > 0) {
@@ -591,7 +593,7 @@ export function DashboardPage({
   }, [optimizingPhase]);
 
   async function handleHeroClick() {
-    if (togglingBoost) return;
+    if (togglingBoost || boostBusy) return;
     setTogglingBoost(true);
     try {
       if (!gamingModeActive) {
@@ -608,7 +610,9 @@ export function DashboardPage({
   }
 
   const isBusy =
-    togglingBoost || (optimizingPhase !== null && optimizingPhase < PIPELINE_STAGES.length);
+    togglingBoost ||
+    boostBusy ||
+    (optimizingPhase !== null && optimizingPhase < PIPELINE_STAGES.length);
   const isLiveActive = gamingModeActive && !dryRun;
   const isSimulated = gamingModeActive && dryRun;
   const boostedGames = boostReport?.boosted_games ?? [];
@@ -734,6 +738,7 @@ export function DashboardPage({
       ].join(",")
     );
     const csv = [header, ...rows].join("\n");
+    setSessionExportError(null);
     try {
       await api.saveTextFile(
         t("Export Session History CSV", "Экспорт истории сессий CSV"),
@@ -742,8 +747,10 @@ export function DashboardPage({
         "csv",
         csv
       );
-    } catch {
-      // ignore save dialog errors
+    } catch (err) {
+      setSessionExportError(
+        t(`CSV export failed: ${String(err)}`, `Ошибка экспорта CSV: ${String(err)}`)
+      );
     }
   }
 
@@ -780,15 +787,15 @@ export function DashboardPage({
               transition={{ duration: 0.14, ease: APEX_EASE }}
               className="rounded-lg border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-4 py-3 text-xs space-y-2"
             >
-              <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
                 <div className="flex items-start gap-2.5 min-w-0 flex-1">
                   <AlertTriangle
                     className="h-4 w-4 text-[var(--status-warn-text)] shrink-0 mt-0.5"
                     strokeWidth={1.65}
                     aria-hidden="true"
                   />
-                  <div className="min-w-0">
-                    <div className="font-semibold text-[var(--status-warn-text)]">
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-[var(--status-warn-text)] break-words">
                       {t(
                         `Config Drift Guardian: ${configDrift.length} tweak(s) reset by Windows or driver update`,
                         `Защита конфигурации: сброшено твиков — ${configDrift.length} (обновление ОС/драйвера)`
@@ -803,7 +810,7 @@ export function DashboardPage({
                     </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                   <Button
                     variant="secondary"
                     size="xs"
@@ -903,7 +910,6 @@ export function DashboardPage({
                 <div className="inline-flex items-center gap-2 min-w-0">
                   <StatusDot
                     tone={isLiveActive ? "ok" : isSimulated ? "warn" : "idle"}
-                    pulse={isLiveActive}
                   />
                   <span
                     className={`text-xs font-medium ${
@@ -1012,7 +1018,12 @@ export function DashboardPage({
 
               {isSimulated && (
                 <div>
-                  <Button variant="primary" size="sm" onClick={() => void onSwitchToLiveAndBoost()}>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={togglingBoost || boostBusy}
+                    onClick={() => void onSwitchToLiveAndBoost()}
+                  >
                     <Zap className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                     <span>
                       {t("Switch to Live & Apply Boost", "Переключить в Live и применить Boost")}
@@ -1139,7 +1150,7 @@ export function DashboardPage({
               <Button
                 variant={isLiveActive ? "success" : isSimulated ? "warn" : "primary"}
                 size="md"
-                disabled={togglingBoost}
+                disabled={togglingBoost || boostBusy}
                 onClick={() => void handleHeroClick()}
                 className="min-w-[172px]"
               >
@@ -1351,11 +1362,16 @@ export function DashboardPage({
                   boostedGames.length > 0 ||
                   protectedGames.length > 0 ||
                   offloadedApps.length > 0) && (
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                     {boostReport.active_game_profile && (
-                      <Badge tone="accent" mono>
+                      <Badge
+                        tone="accent"
+                        mono
+                        title={boostReport.active_game_profile.exe_name}
+                        className="max-w-full"
+                      >
                         <Zap className="h-3 w-3 shrink-0" aria-hidden="true" />
-                        <span>
+                        <span className="min-w-0 truncate">
                           {boostReport.active_game_profile.exe_name}
                           {boostReport.active_game_profile.timer_ms_override != null
                             ? ` · ${boostReport.active_game_profile.timer_ms_override.toFixed(3)} ms`
@@ -1372,9 +1388,9 @@ export function DashboardPage({
                       </Badge>
                     )}
                     {boostedGames.map((exe) => (
-                      <Badge key={exe} tone="ok" mono>
+                      <Badge key={exe} tone="ok" mono title={exe} className="max-w-full">
                         <Gamepad2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-                        <span>
+                        <span className="min-w-0 truncate">
                           {exe} ({topology?.has_vcache_ccd ? "X3D" : "Pure Phys"})
                         </span>
                       </Badge>
@@ -1384,20 +1400,21 @@ export function DashboardPage({
                         key={`ac-${exe}`}
                         tone="vcache"
                         mono
+                        className="max-w-full"
                         title={t(
-                          "Anti-Cheat protected: ApexCore optimizes the OS environment without touching the game process",
-                          "Защищено античитом: ApexCore оптимизирует окружение ОС, не трогая процесс игры"
+                          `${exe} — Anti-Cheat protected: ApexCore optimizes the OS environment without touching the game process`,
+                          `${exe} — Защищено античитом: ApexCore оптимизирует окружение ОС, не трогая процесс игры`
                         )}
                       >
                         <Shield className="h-3 w-3 shrink-0" aria-hidden="true" />
-                        <span>
+                        <span className="min-w-0 truncate">
                           {exe} · {t("Anti-Cheat Safe", "Античит")}
                         </span>
                       </Badge>
                     ))}
                     {offloadedApps.length > 0 && (
-                      <Badge tone="info" mono>
-                        <span>
+                      <Badge tone="info" mono className="max-w-full">
+                        <span className="min-w-0 truncate">
                           {t("Offloaded:", "Разгружено:")} {offloadedApps.slice(0, 3).join(", ")}
                           {offloadedApps.length > 3 ? ` +${offloadedApps.length - 3}` : ""}
                         </span>
@@ -1947,6 +1964,19 @@ export function DashboardPage({
             </div>
           </div>
 
+          {sessionExportError && (
+            <div className="rounded-lg border border-[var(--status-err-border)] bg-[var(--status-err-bg)] px-3 py-2 text-xs text-[var(--status-err-text)] flex items-center justify-between gap-2">
+              <span className="min-w-0 break-words">{sessionExportError}</span>
+              <button
+                type="button"
+                onClick={() => setSessionExportError(null)}
+                className="underline text-[11px] shrink-0"
+              >
+                {t("Hide", "Скрыть")}
+              </button>
+            </div>
+          )}
+
           {sessionHistory.length === 0 ? (
             <EmptyState
               icon={<History className="h-5 w-5" strokeWidth={1.65} aria-hidden="true" />}
@@ -2112,13 +2142,13 @@ export function DashboardPage({
                   return (
                     <div
                       key={s.id}
-                      className={`rounded-lg border px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                      className={`rounded-lg border px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs min-w-0 ${
                         isSelected
                           ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
                           : "border-[var(--border-default)] bg-[var(--bg-inset)]"
                       }`}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1 max-w-full">
                         {sessionHistory.length >= 2 && (
                           <button
                             type="button"
@@ -2278,11 +2308,11 @@ export function DashboardPage({
                   return (
                     <Card.Inset
                       key={`${c.product_name}-${c.pid}`}
-                      className="px-3 py-2 text-xs flex flex-wrap items-start justify-between gap-2"
+                      className="px-3 py-2 text-xs flex flex-col sm:flex-row sm:items-start justify-between gap-2"
                     >
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-semibold text-[var(--fg-primary)]">{c.product_name}</span>
+                          <span className="font-semibold text-[var(--fg-primary)] break-words">{c.product_name}</span>
                           <span className="font-mono text-[10.5px] text-[var(--fg-muted)] break-all">
                             {c.exe_name} · PID {c.pid}
                           </span>
@@ -2307,18 +2337,18 @@ export function DashboardPage({
                           {isEn ? c.advice_en : c.advice_ru}
                         </div>
                       </div>
-                      <div className="shrink-0 flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                         <Button
                           variant={isExcluded ? "success" : "secondary"}
                           size="xs"
-                          disabled={isProcBusy}
+                          disabled={radarBusyPid !== null}
                           onClick={() => void handleRadarProtect(c.pid, c.exe_name, isExcluded)}
                         >
                           {isExcluded ? t("Protected", "Защищено") : t("Protect", "Защитить")}
                         </Button>
                         <OffloadActionButtons
                           isOffloaded={isOffloaded}
-                          isBusy={isProcBusy}
+                          isBusy={isProcBusy || radarBusyPid !== null}
                           canRestore={Boolean(onRestoreProcess)}
                           onOffload={() => void handleRadarOffload(c.pid, c.exe_name)}
                           onRestore={() => void handleRadarRestore(c.pid, c.exe_name)}
@@ -2345,10 +2375,10 @@ export function DashboardPage({
                 return (
                   <Card.Inset
                     key={proc.pid}
-                    className="px-3 py-2 flex items-center justify-between gap-3 text-xs"
+                    className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                   >
-                    <div className="min-w-0">
-                      <div className="font-mono font-semibold text-[var(--fg-primary)] truncate">
+                    <div className="min-w-0 flex-1">
+                      <div className="font-mono font-semibold text-[var(--fg-primary)] truncate" title={proc.name}>
                         {proc.name}{" "}
                         <span className="text-[var(--fg-muted)] font-normal">PID {proc.pid}</span>
                       </div>
@@ -2357,18 +2387,18 @@ export function DashboardPage({
                         {proc.priority_label}
                       </div>
                     </div>
-                    <div className="shrink-0 flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                       <Button
                         variant={proc.is_excluded ? "success" : "secondary"}
                         size="xs"
-                        disabled={isProcBusy}
+                        disabled={radarBusyPid !== null}
                         onClick={() => void handleRadarProtect(proc.pid, proc.name, proc.is_excluded)}
                       >
                         {proc.is_excluded ? t("Protected", "Защищено") : t("Protect", "Защитить")}
                       </Button>
                       <OffloadActionButtons
                         isOffloaded={proc.is_offloaded}
-                        isBusy={isProcBusy}
+                        isBusy={isProcBusy || radarBusyPid !== null}
                         canRestore={Boolean(onRestoreProcess)}
                         onOffload={() => void handleRadarOffload(proc.pid, proc.name)}
                         onRestore={() => void handleRadarRestore(proc.pid, proc.name)}

@@ -21,17 +21,20 @@ export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
   mono?: boolean;
 }
 
-export function Badge({ tone = "neutral", mono = false, className, ...props }: BadgeProps) {
+export function Badge({ tone = "neutral", mono = false, className, children, ...props }: BadgeProps) {
+  const isPrimitiveText = typeof children === "string" || typeof children === "number";
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium leading-tight whitespace-nowrap",
+        "inline-flex items-center gap-1 max-w-full min-w-0 rounded border px-2 py-0.5 text-[11px] font-medium leading-tight whitespace-nowrap",
         mono && "font-mono tabular-nums",
         TONE_CLASSES[tone],
         className
       )}
       {...props}
-    />
+    >
+      {isPrimitiveText ? <span className="min-w-0 truncate">{children}</span> : children}
+    </span>
   );
 }
 
@@ -58,7 +61,7 @@ export function StatusDot({
       className={cn(
         "inline-block h-2 w-2 rounded-full shrink-0",
         DOT_CLASSES[tone],
-        pulse && "animate-pulse",
+        pulse && "animate-pulse motion-reduce:animate-none",
         className
       )}
     />

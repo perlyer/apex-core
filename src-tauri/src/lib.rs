@@ -14,7 +14,8 @@ use modules::safety_vault::{
     try_acquire_single_instance, wait_for_pid_exit, SafetyVault,
 };
 use modules::settings::{
-    maybe_run_native_updater_helper, resolve_is_english, SessionHistoryState, SettingsState,
+    cleanup_stale_update_dirs, maybe_run_native_updater_helper, resolve_is_english,
+    SessionHistoryState, SettingsState,
 };
 use state::{restore_runtime_os_state, AppState, BoostStatusReport, SessionStats};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -22,17 +23,22 @@ use std::sync::{Arc, Mutex};
 use tauri::{Manager, RunEvent, WindowEvent};
 use tray::{reveal_main_window, setup_system_tray};
 
-fn parse_wait_pid_arg() -> Option<u32> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if let Some(val) = arg.strip_prefix("--wait-pid=") {
-            if let Ok(pid) = val.trim().parse::<u32>() {
-                return Some(pid);
+fn parse_cli_flag_from<I, T, F>(args: I, flag: &str, mut parse: F) -> Option<T>
+where
+    I: IntoIterator<Item = String>,
+    F: FnMut(&str) -> Option<T>,
+{
+    let prefix = format!("{flag}=");
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            if let Some(parsed) = parse(val.trim()) {
+                return Some(parsed);
             }
-        } else if arg == "--wait-pid" {
-            if let Some(val) = args.next() {
-                if let Ok(pid) = val.trim().parse::<u32>() {
-                    return Some(pid);
+        } else if arg == flag {
+            if let Some(val) = iter.next() {
+                if let Some(parsed) = parse(val.trim()) {
+                    return Some(parsed);
                 }
             }
         }
@@ -40,24 +46,29 @@ fn parse_wait_pid_arg() -> Option<u32> {
     None
 }
 
+fn parse_wait_pid_from<I>(args: I) -> Option<u32>
+where
+    I: IntoIterator<Item = String>,
+{
+    parse_cli_flag_from(args, "--wait-pid", |v| v.parse::<u32>().ok())
+}
+
+fn parse_lang_override_from<I>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    parse_cli_flag_from(args, "--lang", |v| {
+        let norm = v.to_ascii_lowercase();
+        (norm == "en" || norm == "ru").then_some(norm)
+    })
+}
+
+fn parse_wait_pid_arg() -> Option<u32> {
+    parse_wait_pid_from(std::env::args().skip(1))
+}
+
 fn parse_lang_override_arg() -> Option<String> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if let Some(val) = arg.strip_prefix("--lang=") {
-            let norm = val.trim().to_ascii_lowercase();
-            if norm == "en" || norm == "ru" {
-                return Some(norm);
-            }
-        } else if arg == "--lang" {
-            if let Some(val) = args.next() {
-                let norm = val.trim().to_ascii_lowercase();
-                if norm == "en" || norm == "ru" {
-                    return Some(norm);
-                }
-            }
-        }
-    }
-    None
+    parse_lang_override_from(std::env::args().skip(1))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -93,6 +104,7 @@ pub fn run() {
     let lang_override = parse_lang_override_arg();
 
     let safety = Arc::new(SafetyVault::new());
+    cleanup_stale_update_dirs(&safety.base_dir());
     let cpu = Arc::new(CpuManagerState::new(safety.base_dir()));
     let memory = Arc::new(MemoryTimerState::new(safety.base_dir()));
     let power = Arc::new(PowerPlanState::new());
@@ -187,7 +199,7 @@ pub fn run() {
                     .and_then(|b| b.data_directory(webview_dir.clone()).build())
                 {
                     Ok(win) => {
-                        commands::apply_window_appearance_to_webview(
+                        let _ = commands::apply_window_appearance_to_webview(
                             &win,
                             "dark",
                             commands::WindowMaterial::Acrylic,
@@ -341,4 +353,33 @@ pub fn run() {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_lang_override_from, parse_wait_pid_from};
+
+    #[test]
+    fn cli_flag_parsers_handle_inline_and_separate_values() {
+        assert_eq!(
+            parse_wait_pid_from(["--minimized".into(), "--wait-pid=4242".into()]),
+            Some(4242)
+        );
+        assert_eq!(
+            parse_wait_pid_from(["--wait-pid".into(), " 9001 ".into()]),
+            Some(9001)
+        );
+        assert_eq!(parse_wait_pid_from(["--wait-pid".into()]), None);
+        assert_eq!(parse_wait_pid_from(["--wait-pid=abc".into()]), None);
+
+        assert_eq!(
+            parse_lang_override_from(["--lang=RU".into()]),
+            Some("ru".to_string())
+        );
+        assert_eq!(
+            parse_lang_override_from(["--lang".into(), "en".into()]),
+            Some("en".to_string())
+        );
+        assert_eq!(parse_lang_override_from(["--lang=de".into()]), None);
+    }
 }

@@ -168,8 +168,13 @@ export const api = {
 
   // Window & Settings
   showMainWindow: () => callBackend<void>("show_main_window"),
-  setWindowAppearance: (resolvedTheme: "dark" | "light", material: string) =>
-    callBackend<void>("set_window_appearance", { resolvedTheme, material }),
+  setWindowAppearance: (
+    resolvedTheme: "dark" | "light",
+    material: string
+  ): Promise<string | void> =>
+    isTauriRuntime()
+      ? callBackend<string | void>("set_window_appearance", { resolvedTheme, material })
+      : Promise.resolve(material === "mica_alt" ? "mica" : material),
   setCompactMode: (enabled: boolean) => callBackend<void>("set_compact_mode", { enabled }),
   openGithubRepo: (url?: string) => callBackend<void>("open_github_repo", { url }),
   setAutostart: (enabled: boolean) => callBackend<AutostartStatus>("set_autostart", { enabled }),

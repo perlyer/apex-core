@@ -346,6 +346,7 @@ $cpuInfo = Get-CimInstance Win32_Processor | Select-Object -First 1
 $allGpus = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch "Basic Display" }
 $gpuInfo = $allGpus | Where-Object { $_.Name -match "NVIDIA|GeForce|RTX|GTX|Radeon RX|Intel Arc" } | Select-Object -First 1
 if (-not $gpuInfo) { $gpuInfo = $allGpus | Select-Object -First 1 }
+$gpuName = if ($gpuInfo -and $gpuInfo.Name) { $gpuInfo.Name.Trim() } else { "Unknown GPU" }
 $dimmBytes = (Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property Capacity -Sum).Sum
 if ($dimmBytes -and $dimmBytes -gt 0) {
     $ramGb = [Math]::Round($dimmBytes / 1GB)
@@ -381,7 +382,7 @@ if ($offloadMask -eq 0) {
 Write-Host ""
 Write-Host "=== ApexCore Reproducible Hardware Benchmark ($Trials Trials, Median) ===" -ForegroundColor Cyan
 Write-Host ("CPU : {0} ({1}C/{2}T)" -f $cpuInfo.Name.Trim(), $cpuInfo.NumberOfCores, $logicalCount)
-Write-Host ("GPU : {0}" -f $gpuInfo.Name.Trim())
+Write-Host ("GPU : {0}" -f $gpuName)
 Write-Host ("RAM : {0} GB | OS: {1} (Build {2})" -f $ramGb, $osInfo.Caption.Trim(), $osInfo.BuildNumber)
 Write-Host ("Masks: Render=0x{0:X} | SMT Sibling=0x{1:X} | Background Offload=0x{2:X}" -f $renderMask, $siblingMask, $offloadMask)
 Write-Host ("Timers: Hardware Min={0:N3} ms | Hardware Max={1:N3} ms | Pre-Run OS={2:N3} ms" -f $timerSpec.MinMs, $timerSpec.MaxMs, $timerSpec.CurrentMs)
@@ -413,7 +414,7 @@ $res = [ordered]@{
         cpu = $cpuInfo.Name.Trim()
         cores = [int]$cpuInfo.NumberOfCores
         threads = $logicalCount
-        gpu = $gpuInfo.Name.Trim()
+        gpu = $gpuName
         ram_gb = [int]$ramGb
         os = $osInfo.Caption.Trim()
         build = $osInfo.BuildNumber

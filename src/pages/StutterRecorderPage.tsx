@@ -138,6 +138,7 @@ export function StutterRecorderPage({
 }: StutterRecorderPageProps) {
   const { isEn, t } = useLang();
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
+  const [showAllReports, setShowAllReports] = useState(false);
 
   const running = snapshot?.running ?? false;
   const reports = snapshot?.recent_reports ?? [];
@@ -225,16 +226,16 @@ export function StutterRecorderPage({
               onChange={(s) => void onSetSensitivity(s)}
               ariaLabel={t("Detection sensitivity", "Чувствительность детектора")}
               options={[
-                { value: "sensitive", label: t("Sensitive", "Чувств.") },
-                { value: "balanced", label: t("Balanced", "Баланс") },
-                { value: "strict", label: t("Strict", "Строгий") },
+                { value: "sensitive", label: t("Sensitive", "Чувств."), disabled: busy },
+                { value: "balanced", label: t("Balanced", "Баланс"), disabled: busy },
+                { value: "strict", label: t("Strict", "Строгий"), disabled: busy },
               ]}
             />
 
             <Button
               variant="secondary"
               size="xs"
-              disabled={reports.length === 0}
+              disabled={busy || reports.length === 0}
               onClick={() => void onExportReports()}
               title={t("Export stutter reports as JSON", "Экспортировать отчёты в JSON")}
             >
@@ -245,7 +246,7 @@ export function StutterRecorderPage({
             <IconButton
               variant="secondary"
               size="xs"
-              disabled={reports.length === 0 && topDrivers.length === 0}
+              disabled={busy || (reports.length === 0 && topDrivers.length === 0)}
               onClick={() => void onClearReports()}
               aria-label={t("Clear captured reports", "Очистить отчёты")}
               title={t("Clear captured reports", "Очистить отчёты")}
@@ -376,7 +377,7 @@ export function StutterRecorderPage({
           ) : (
             <div className="space-y-3">
               <div className="flex gap-2 overflow-x-auto pb-1">
-                {reports.slice(0, 12).map((rep) => {
+                {(showAllReports ? reports : reports.slice(0, 12)).map((rep) => {
                   const active = selectedReport?.id === rep.id;
                   const top = rep.causes[0];
                   return (
@@ -384,7 +385,7 @@ export function StutterRecorderPage({
                       key={rep.id}
                       type="button"
                       onClick={() => setSelectedReportId(rep.id)}
-                      className={`shrink-0 text-left rounded-lg border px-3 py-2 min-w-[168px] ${
+                      className={`shrink-0 text-left rounded-lg border px-3 py-2 min-w-[168px] max-w-[230px] overflow-hidden ${
                         active
                           ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                           : "border-[var(--border-default)] bg-[var(--bg-inset)] hover:border-[var(--border-strong)]"
@@ -398,7 +399,10 @@ export function StutterRecorderPage({
                           {rep.timestamp}
                         </span>
                       </div>
-                      <div className="text-[11px] text-[var(--fg-primary)] truncate mt-0.5">
+                      <div
+                        className="text-[11px] text-[var(--fg-primary)] truncate mt-0.5"
+                        title={top ? (isEn ? top.title_en : top.title_ru) : rep.trigger_kind}
+                      >
                         {top ? (isEn ? top.title_en : top.title_ru) : rep.trigger_kind}
                       </div>
                       <div className="flex items-center gap-1.5 mt-1.5">
@@ -415,12 +419,23 @@ export function StutterRecorderPage({
                     </button>
                   );
                 })}
+                {reports.length > 12 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllReports((v) => !v)}
+                    className="shrink-0 rounded-lg border border-dashed border-[var(--border-strong)] bg-[var(--bg-inset)] hover:bg-[var(--bg-control)] px-3 py-2 text-xs font-medium text-[var(--accent-text)] whitespace-nowrap"
+                  >
+                    {showAllReports
+                      ? t("Show latest 12", "Показать 12")
+                      : t(`Show all (${reports.length})`, `Показать все (${reports.length})`)}
+                  </button>
+                )}
               </div>
 
               {selectedReport && (
-                <Card.Inset className="p-3.5 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
-                    <div className="flex items-center gap-2 flex-wrap">
+                <Card.Inset className="p-3.5 space-y-3 min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
                       <span className="font-mono text-sm font-semibold tabular-nums text-[var(--status-err-text)]">
                         {selectedReport.frame_ms.toFixed(1)} ms
                       </span>
@@ -429,7 +444,12 @@ export function StutterRecorderPage({
                         {selectedReport.display_hz} Hz
                       </span>
                       {selectedReport.target_exe && (
-                        <Badge tone="accent" mono>
+                        <Badge
+                          tone="accent"
+                          mono
+                          title={selectedReport.target_exe}
+                          className="max-w-full"
+                        >
                           {selectedReport.target_exe}
                         </Badge>
                       )}

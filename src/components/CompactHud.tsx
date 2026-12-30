@@ -12,6 +12,8 @@ import type {
 
 interface CompactHudProps {
   gamingModeActive: boolean;
+  boostBusy?: boolean;
+  purgeBusy?: boolean;
   dryRun: boolean;
   cpuUsage: CpuUsageSnapshot | null;
   memory: MemorySnapshot | null;
@@ -25,6 +27,8 @@ interface CompactHudProps {
 
 export function CompactHud({
   gamingModeActive,
+  boostBusy = false,
+  purgeBusy = false,
   dryRun,
   cpuUsage,
   memory,
@@ -67,7 +71,7 @@ export function CompactHud({
             strokeWidth={1.65}
             aria-hidden="true"
           />
-          <StatusDot tone={isLive ? "ok" : gamingModeActive ? "warn" : "idle"} pulse={isLive} />
+          <StatusDot tone={isLive ? "ok" : gamingModeActive ? "warn" : "idle"} />
           <span
             data-tauri-drag-region
             className="text-xs font-semibold tracking-tight text-[var(--fg-primary)] shrink-0"
@@ -76,7 +80,7 @@ export function CompactHud({
             ApexCore
           </span>
           {activeGame && (
-            <Badge tone="accent" mono className="truncate max-w-[120px]">
+            <Badge tone="accent" mono title={activeGame} className="max-w-[120px]">
               {activeGame}
             </Badge>
           )}
@@ -152,6 +156,7 @@ export function CompactHud({
         <Button
           variant={isLive ? "success" : gamingModeActive ? "warn" : "primary"}
           size="sm"
+          disabled={boostBusy}
           onClick={onToggleBoost}
           className="flex-1"
         >
@@ -166,6 +171,7 @@ export function CompactHud({
         <Button
           variant="secondary"
           size="sm"
+          disabled={purgeBusy}
           onClick={onPurgeStandby}
           title={t("Purge Standby RAM", "Очистить Standby RAM")}
           aria-label={t("Purge Standby RAM", "Очистить Standby RAM")}

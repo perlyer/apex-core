@@ -4,13 +4,14 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
 import { api, isTauriRuntime } from "./tauri";
 
 export type ThemeMode = "system" | "dark" | "light";
-export type ResolvedTheme = "dark" | "light";
+type ResolvedTheme = "dark" | "light";
 export type SurfaceMaterial = "acrylic" | "mica" | "solid";
 
 const THEME_STORAGE_KEY = "apexcore_theme";
@@ -24,7 +25,7 @@ function isSurfaceMaterial(value: string | null): value is SurfaceMaterial {
   return value === "acrylic" || value === "mica" || value === "solid";
 }
 
-export function readStoredThemeMode(): ThemeMode {
+function readStoredThemeMode(): ThemeMode {
   if (typeof window === "undefined") return "system";
   try {
     const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
@@ -34,7 +35,7 @@ export function readStoredThemeMode(): ThemeMode {
   }
 }
 
-export function readStoredMaterial(): SurfaceMaterial {
+function readStoredMaterial(): SurfaceMaterial {
   if (typeof window === "undefined") return "acrylic";
   try {
     const raw = window.localStorage.getItem(MATERIAL_STORAGE_KEY);
@@ -44,14 +45,14 @@ export function readStoredMaterial(): SurfaceMaterial {
   }
 }
 
-export function getSystemTheme(): ResolvedTheme {
+function getSystemTheme(): ResolvedTheme {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
     return "dark";
   }
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-export function resolveThemeMode(mode: ThemeMode): ResolvedTheme {
+function resolveThemeMode(mode: ThemeMode): ResolvedTheme {
   return mode === "system" ? getSystemTheme() : mode;
 }
 
@@ -60,7 +61,7 @@ function mapMaterialToBackend(material: SurfaceMaterial): string {
   return material;
 }
 
-export function applyAppearanceToDocument(
+function applyAppearanceToDocument(
   mode: ThemeMode,
   material: SurfaceMaterial
 ): ResolvedTheme {
@@ -107,6 +108,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [resolved, setResolved] = useState<ResolvedTheme>(() =>
     applyAppearanceToDocument(readStoredThemeMode(), readStoredMaterial())
   );
+  const appearanceReqSeqRef = useRef(0);
 
   const setMode = useCallback(
     (next: ThemeMode) => {
@@ -159,7 +161,25 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    void api.setWindowAppearance(resolved, mapMaterialToBackend(material)).catch(() => {});
+    let cancelled = false;
+    const seq = ++appearanceReqSeqRef.current;
+    void api
+      .setWindowAppearance(resolved, mapMaterialToBackend(material))
+      .then((applied) => {
+        if (cancelled || seq !== appearanceReqSeqRef.current) return;
+        if (typeof applied !== "string") return;
+        const normalized = applied === "mica_alt" ? "mica" : applied;
+        if (isSurfaceMaterial(normalized) && typeof document !== "undefined") {
+          const root = document.documentElement;
+          if (root.dataset.material !== normalized) {
+            root.dataset.material = normalized;
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [resolved, material]);
 
   const value = useMemo<ThemeContextValue>(

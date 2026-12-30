@@ -1,7 +1,7 @@
 use crate::background::notify_hotkey_reload;
 use crate::modules::cpu_manager::{
-    CoreKind, CpuTopology, CpuUsageSnapshot, NoisyProcessInfo, RunningProcessInfo, WatchdogPreset,
-    WatchdogRule, WatchdogStateSnapshot,
+    CoreKind, CpuTopology, CpuUsageSnapshot, NoisyProcessInfo, PhysicalCoreInfo,
+    RunningProcessInfo, WatchdogPreset, WatchdogRule, WatchdogStateSnapshot,
 };
 use crate::modules::diagnostics::{
     build_system_audit, clean_shader_caches as clean_shader_caches_impl,
@@ -42,8 +42,8 @@ use crate::modules::power_plan::{
 };
 use crate::modules::safety_vault::{
     get_autostart_status as get_autostart_status_impl, lock_or_recover, open_external_url,
-    relaunch_as_admin, AuditLogEntry, AutostartStatus, BackupSnapshot, RegistryHive,
-    RegistryValueData, RevertReport, SafetyStatus,
+    read_registry_value_raw, relaunch_as_admin, AuditLogEntry, AutostartStatus, BackupSnapshot,
+    RegistryHive, RegistryValueData, RevertReport, SafetyStatus,
 };
 use crate::modules::settings::{
     apply_builtin_preset_to_state, check_github_updates, decode_share_code, detect_install_kind,
@@ -181,7 +181,8 @@ pub(crate) async fn set_dry_run(enabled: bool, app: AppHandle) -> Result<SafetyS
         let is_en = state_is_english(&state);
         if enabled {
             // Release any active Live OS runtime mutations cleanly BEFORE enabling Dry-Run
-            // so real timer holds, high-perf power plan, and process edits never leak.
+            // so real timer holds, high-perf power plan, ETW sessions, and process edits never leak.
+            state.etw.stop(None);
             state.memory.release_timer_on_exit();
             state.cpu.restore_all_modified_processes(&state.safety);
             let _ = state.power.restore_previous(&state.safety, is_en);
@@ -190,6 +191,10 @@ pub(crate) async fn set_dry_run(enabled: bool, app: AppHandle) -> Result<SafetyS
             state.cpu.clear_dry_run_tracking();
         }
         let status = state.safety.set_dry_run(enabled);
+        let _ = app.emit(
+            "stutter-recorder-changed",
+            state.etw.snapshot(&state.safety),
+        );
         let active = *lock_or_recover(&state.gaming_mode_active);
         if active {
             apply_gaming_mode_state(&app, &state, true);
@@ -352,18 +357,80 @@ pub(crate) fn parse_window_material(raw: &str) -> WindowMaterial {
     }
 }
 
+pub(crate) fn window_material_token(material: WindowMaterial) -> &'static str {
+    match material {
+        WindowMaterial::Solid => "solid",
+        WindowMaterial::Mica | WindowMaterial::MicaAlt => "mica",
+        WindowMaterial::Acrylic => "acrylic",
+    }
+}
+
+pub(crate) fn resolve_effective_window_material(
+    requested: WindowMaterial,
+    win_build: u32,
+    transparency_enabled: bool,
+) -> (WindowMaterial, &'static str) {
+    if requested == WindowMaterial::Solid || !transparency_enabled || win_build < 22_000 {
+        return (WindowMaterial::Solid, "solid");
+    }
+    // Windows 11 21H2 (22000..22621): DWMWA_SYSTEMBACKDROP_TYPE (22621+) is unavailable,
+    // and legacy SWCA Acrylic lags during window drag; fall back to Solid for Acrylic
+    // and standard Mica for Tabbed/MicaAlt.
+    let effective = if win_build < 22_621 {
+        match requested {
+            WindowMaterial::Acrylic => WindowMaterial::Solid,
+            WindowMaterial::MicaAlt => WindowMaterial::Mica,
+            other => other,
+        }
+    } else {
+        requested
+    };
+    (effective, window_material_token(effective))
+}
+
+#[cfg(windows)]
+fn query_windows_build_number() -> u32 {
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(lpVersionInformation: *mut OSVERSIONINFOW) -> i32;
+    }
+
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    if unsafe { RtlGetVersion(&mut info) } == 0 {
+        info.dwBuildNumber
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_transparency_enabled() -> bool {
+    match read_registry_value_raw(
+        RegistryHive::Hkcu,
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "EnableTransparency",
+    ) {
+        Ok(Some(RegistryValueData::Dword(v))) => v != 0,
+        _ => true,
+    }
+}
+
 pub(crate) fn apply_window_appearance_to_webview(
     window: &tauri::WebviewWindow,
     resolved_theme: &str,
     material: WindowMaterial,
-) {
+) -> &'static str {
     let is_dark = !resolved_theme.trim().eq_ignore_ascii_case("light");
     let theme = if is_dark {
         tauri::Theme::Dark
     } else {
         tauri::Theme::Light
     };
-    let _ = window.set_theme(Some(theme));
 
     #[cfg(windows)]
     {
@@ -375,38 +442,12 @@ pub(crate) fn apply_window_appearance_to_webview(
         };
         use windows::Win32::UI::Controls::MARGINS;
 
-        if let Ok(raw_hwnd) = window.hwnd() {
-            let hwnd = HWND(raw_hwnd.0 as *mut c_void);
-            let dark_flag: u32 = if is_dark { 1 } else { 0 };
-            let margins = if material == WindowMaterial::Solid {
-                MARGINS {
-                    cxLeftWidth: 0,
-                    cxRightWidth: 0,
-                    cyTopHeight: 0,
-                    cyBottomHeight: 0,
-                }
-            } else {
-                // Extending DWM frame across the full client area is required on Windows 11 22H2+
-                // so DWMWA_SYSTEMBACKDROP_TYPE (Acrylic / Mica / Tabbed) paints behind WebView2.
-                MARGINS {
-                    cxLeftWidth: -1,
-                    cxRightWidth: -1,
-                    cyTopHeight: -1,
-                    cyBottomHeight: -1,
-                }
-            };
-            unsafe {
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    &dark_flag as *const u32 as *const c_void,
-                    std::mem::size_of::<u32>() as u32,
-                );
-                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-            }
-        }
+        let win_build = query_windows_build_number();
+        let transparency_enabled = is_windows_transparency_enabled();
+        let (effective, effective_token) =
+            resolve_effective_window_material(material, win_build, transparency_enabled);
 
-        let effect_cfg = match material {
+        let effect_cfg = match effective {
             WindowMaterial::Solid => None,
             WindowMaterial::Mica => Some(
                 EffectsBuilder::new()
@@ -428,12 +469,57 @@ pub(crate) fn apply_window_appearance_to_webview(
             ),
             WindowMaterial::Acrylic => Some(EffectsBuilder::new().effect(Effect::Acrylic).build()),
         };
-        let _ = window.set_effects(effect_cfg);
+
+        let win_for_ui = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            let _ = win_for_ui.set_theme(Some(theme));
+            if let Ok(raw_hwnd) = win_for_ui.hwnd() {
+                let hwnd = HWND(raw_hwnd.0);
+                let dark_flag: u32 = if is_dark { 1 } else { 0 };
+                let margins = if effective == WindowMaterial::Solid {
+                    MARGINS {
+                        cxLeftWidth: 0,
+                        cxRightWidth: 0,
+                        cyTopHeight: 0,
+                        cyBottomHeight: 0,
+                    }
+                } else {
+                    // Extending DWM frame across the full client area is required on Windows 11 22H2+
+                    // so DWMWA_SYSTEMBACKDROP_TYPE (Acrylic / Mica / Tabbed) paints behind WebView2.
+                    MARGINS {
+                        cxLeftWidth: -1,
+                        cxRightWidth: -1,
+                        cyTopHeight: -1,
+                        cyBottomHeight: -1,
+                    }
+                };
+                unsafe {
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        &dark_flag as *const u32 as *const c_void,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                }
+            }
+
+            // Always clear any prior DWM backdrop before applying a new one so switching
+            // Acrylic <-> Mica <-> Solid never leaves stale compositor attributes behind.
+            let _ = win_for_ui.set_effects(None);
+            if let Some(cfg) = effect_cfg {
+                let _ = win_for_ui.set_effects(Some(cfg));
+            }
+        });
+
+        effective_token
     }
 
     #[cfg(not(windows))]
     {
+        let _ = window.set_theme(Some(theme));
         let _ = material;
+        "solid"
     }
 }
 
@@ -442,12 +528,14 @@ pub(crate) fn set_window_appearance(
     resolved_theme: String,
     material: String,
     app: AppHandle,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if let Some(window) = app.get_webview_window("main") {
         let parsed = parse_window_material(&material);
-        apply_window_appearance_to_webview(&window, &resolved_theme, parsed);
+        let effective = apply_window_appearance_to_webview(&window, &resolved_theme, parsed);
+        Ok(effective.to_string())
+    } else {
+        Ok("solid".to_string())
     }
-    Ok(())
 }
 
 #[tauri::command]
@@ -1872,6 +1960,35 @@ pub(crate) async fn get_conflict_apps(app: AppHandle) -> Result<Vec<ConflictAppI
     .map_err(|e| format!("get_conflict_apps task failed: {e}"))
 }
 
+fn select_gpu_irq_logical_core(topo: &CpuTopology) -> Option<u32> {
+    let primary_group0_thread = |c: &PhysicalCoreInfo| {
+        c.threads
+            .iter()
+            .find(|t| t.group == 0 && t.logical_index < 64)
+            .map(|t| t.logical_index)
+    };
+    topo.cores
+        .iter()
+        .find(|c| {
+            c.group == 0
+                && c.core_index != 0
+                && c.cppc_rank >= 3
+                && c.core_kind == CoreKind::PCore
+                && primary_group0_thread(c).is_some()
+        })
+        .or_else(|| {
+            topo.cores
+                .iter()
+                .find(|c| c.group == 0 && c.core_index != 0 && primary_group0_thread(c).is_some())
+        })
+        .or_else(|| {
+            topo.cores
+                .iter()
+                .find(|c| c.group == 0 && primary_group0_thread(c).is_some())
+        })
+        .and_then(primary_group0_thread)
+}
+
 #[tauri::command]
 pub(crate) async fn apply_audit_fix(
     action: String,
@@ -1891,18 +2008,9 @@ pub(crate) async fn apply_audit_fix(
                 let reg_path =
                     target.ok_or_else(|| "Missing GPU device registry path".to_string())?;
                 let topo = state.cpu.get_topology();
-                let candidate = topo
-                    .cores
-                    .iter()
-                    .find(|c| {
-                        c.core_index != 0 && c.cppc_rank >= 3 && c.core_kind == CoreKind::PCore
-                    })
-                    .or_else(|| topo.cores.iter().find(|c| c.core_index != 0))
-                    .or_else(|| topo.cores.first());
-                let logical_idx = candidate
-                    .and_then(|c| c.threads.first())
-                    .map(|t| t.logical_index)
-                    .unwrap_or(2);
+                let logical_idx = select_gpu_irq_logical_core(&topo).ok_or_else(|| {
+                    "No Group-0 logical core (< 64) available for GPU IRQ affinity".to_string()
+                })?;
                 apply_device_irq_affinity_helper(
                     &app,
                     &state,
@@ -2048,86 +2156,107 @@ where
 }
 
 #[cfg(windows)]
+unsafe fn run_common_file_dialog(
+    dialog: &windows::Win32::UI::Shell::IFileDialog,
+    owner_hwnd: Option<isize>,
+    extra_options: windows::Win32::UI::Shell::FILEOPENDIALOGOPTIONS,
+    title: &str,
+    filter_name: &str,
+    pattern: &str,
+    dialog_kind: &str,
+) -> Result<Option<String>, String> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST};
+
+    if let Ok(opts) = dialog.GetOptions() {
+        let _ = dialog.SetOptions(
+            opts | extra_options | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM,
+        );
+    }
+
+    let title_w = HSTRING::from(title);
+    let _ = dialog.SetTitle(&title_w);
+
+    let primary_name = HSTRING::from(filter_name);
+    let primary_spec = HSTRING::from(pattern);
+    let all_name = HSTRING::from("All Files (*.*)");
+    let all_spec = HSTRING::from("*.*");
+    let specs = [
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR(primary_name.as_ptr()),
+            pszSpec: PCWSTR(primary_spec.as_ptr()),
+        },
+        COMDLG_FILTERSPEC {
+            pszName: PCWSTR(all_name.as_ptr()),
+            pszSpec: PCWSTR(all_spec.as_ptr()),
+        },
+    ];
+    let _ = dialog.SetFileTypes(&specs);
+    let _ = dialog.SetFileTypeIndex(1);
+
+    let hwnd = owner_hwnd
+        .map(|raw| HWND(raw as *mut std::ffi::c_void))
+        .unwrap_or_default();
+    if let Err(err) = dialog.Show(hwnd) {
+        if err.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0) {
+            return Ok(None);
+        }
+        return Err(format!("File {dialog_kind} dialog failed: {err}"));
+    }
+
+    let item = dialog
+        .GetResult()
+        .map_err(|e| format!("Failed to read {dialog_kind} file path: {e}"))?;
+    Ok(Some(shell_item_to_path(&item)?))
+}
+
+#[cfg(windows)]
 fn win32_pick_file_path(
     owner_hwnd: Option<isize>,
     title: String,
     filter_name: String,
     extensions: Vec<String>,
 ) -> Result<Option<String>, String> {
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::core::Interface;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-        FOS_PATHMUSTEXIST,
+        FileOpenDialog, IFileDialog, IFileOpenDialog, FOS_FILEMUSTEXIST,
     };
 
     let _com_guard = ComStaGuard::init()?;
 
+    let cleaned_exts: Vec<String> = extensions
+        .into_iter()
+        .map(|e| e.trim().trim_start_matches('.').to_string())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .collect();
+    let pattern = if cleaned_exts.is_empty() {
+        "*.*".to_string()
+    } else {
+        cleaned_exts
+            .iter()
+            .map(|e| format!("*.{e}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("Failed to create IFileOpenDialog: {e}"))?;
-
-        if let Ok(opts) = dialog.GetOptions() {
-            let _ = dialog.SetOptions(
-                opts | FOS_FILEMUSTEXIST
-                    | FOS_PATHMUSTEXIST
-                    | FOS_NOCHANGEDIR
-                    | FOS_FORCEFILESYSTEM,
-            );
-        }
-
-        let title_w = HSTRING::from(title);
-        let _ = dialog.SetTitle(&title_w);
-
-        let cleaned_exts: Vec<String> = extensions
-            .into_iter()
-            .map(|e| e.trim().trim_start_matches('.').to_string())
-            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-            .collect();
-        let pattern = if cleaned_exts.is_empty() {
-            "*.*".to_string()
-        } else {
-            cleaned_exts
-                .iter()
-                .map(|e| format!("*.{e}"))
-                .collect::<Vec<_>>()
-                .join(";")
-        };
-
-        let primary_name = HSTRING::from(filter_name);
-        let primary_spec = HSTRING::from(pattern);
-        let all_name = HSTRING::from("All Files (*.*)");
-        let all_spec = HSTRING::from("*.*");
-
-        let specs = [
-            COMDLG_FILTERSPEC {
-                pszName: PCWSTR(primary_name.as_ptr()),
-                pszSpec: PCWSTR(primary_spec.as_ptr()),
-            },
-            COMDLG_FILTERSPEC {
-                pszName: PCWSTR(all_name.as_ptr()),
-                pszSpec: PCWSTR(all_spec.as_ptr()),
-            },
-        ];
-        let _ = dialog.SetFileTypes(&specs);
-        let _ = dialog.SetFileTypeIndex(1);
-
-        let hwnd = owner_hwnd
-            .map(|raw| HWND(raw as *mut std::ffi::c_void))
-            .unwrap_or_default();
-        if let Err(err) = dialog.Show(hwnd) {
-            if err.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0) {
-                return Ok(None);
-            }
-            return Err(format!("File open dialog failed: {err}"));
-        }
-
-        let item = dialog
-            .GetResult()
-            .map_err(|e| format!("Failed to read selected file: {e}"))?;
-        Ok(Some(shell_item_to_path(&item)?))
+        let common: IFileDialog = dialog
+            .cast()
+            .map_err(|e| format!("Failed to cast IFileOpenDialog: {e}"))?;
+        run_common_file_dialog(
+            &common,
+            owner_hwnd,
+            FOS_FILEMUSTEXIST,
+            &title,
+            &filter_name,
+            &pattern,
+            "open",
+        )
     }
 }
 
@@ -2139,78 +2268,46 @@ fn win32_save_file_path(
     filter_name: String,
     extension: String,
 ) -> Result<Option<String>, String> {
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::core::{Interface, HSTRING};
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        FileSaveDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT,
-        FOS_PATHMUSTEXIST,
+        FileSaveDialog, IFileDialog, IFileSaveDialog, FOS_OVERWRITEPROMPT,
     };
 
     let _com_guard = ComStaGuard::init()?;
+
+    let clean_ext = extension.trim().trim_start_matches('.').to_string();
+    let valid_ext = !clean_ext.is_empty() && clean_ext.chars().all(|c| c.is_ascii_alphanumeric());
+    let pattern = if valid_ext {
+        format!("*.{clean_ext}")
+    } else {
+        "*.*".to_string()
+    };
 
     unsafe {
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("Failed to create IFileSaveDialog: {e}"))?;
 
-        if let Ok(opts) = dialog.GetOptions() {
-            let _ = dialog.SetOptions(
-                opts | FOS_OVERWRITEPROMPT
-                    | FOS_PATHMUSTEXIST
-                    | FOS_NOCHANGEDIR
-                    | FOS_FORCEFILESYSTEM,
-            );
-        }
-
-        let title_w = HSTRING::from(title);
-        let _ = dialog.SetTitle(&title_w);
-
         let default_name_w = HSTRING::from(default_name);
         let _ = dialog.SetFileName(&default_name_w);
 
-        let clean_ext = extension.trim().trim_start_matches('.').to_string();
-        if !clean_ext.is_empty() && clean_ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        if valid_ext {
             let ext_w = HSTRING::from(clean_ext.as_str());
             let _ = dialog.SetDefaultExtension(&ext_w);
         }
 
-        let pattern = if clean_ext.is_empty() {
-            "*.*".to_string()
-        } else {
-            format!("*.{clean_ext}")
-        };
-        let primary_name = HSTRING::from(filter_name);
-        let primary_spec = HSTRING::from(pattern);
-        let all_name = HSTRING::from("All Files (*.*)");
-        let all_spec = HSTRING::from("*.*");
-        let specs = [
-            COMDLG_FILTERSPEC {
-                pszName: PCWSTR(primary_name.as_ptr()),
-                pszSpec: PCWSTR(primary_spec.as_ptr()),
-            },
-            COMDLG_FILTERSPEC {
-                pszName: PCWSTR(all_name.as_ptr()),
-                pszSpec: PCWSTR(all_spec.as_ptr()),
-            },
-        ];
-        let _ = dialog.SetFileTypes(&specs);
-        let _ = dialog.SetFileTypeIndex(1);
-
-        let hwnd = owner_hwnd
-            .map(|raw| HWND(raw as *mut std::ffi::c_void))
-            .unwrap_or_default();
-        if let Err(err) = dialog.Show(hwnd) {
-            if err.code() == windows::core::HRESULT::from_win32(ERROR_CANCELLED.0) {
-                return Ok(None);
-            }
-            return Err(format!("File save dialog failed: {err}"));
-        }
-
-        let item = dialog
-            .GetResult()
-            .map_err(|e| format!("Failed to read destination path: {e}"))?;
-        Ok(Some(shell_item_to_path(&item)?))
+        let common: IFileDialog = dialog
+            .cast()
+            .map_err(|e| format!("Failed to cast IFileSaveDialog: {e}"))?;
+        run_common_file_dialog(
+            &common,
+            owner_hwnd,
+            FOS_OVERWRITEPROMPT,
+            &title,
+            &filter_name,
+            &pattern,
+            "save",
+        )
     }
 }
 
@@ -2346,7 +2443,7 @@ pub(crate) fn set_stutter_sensitivity(
 
 #[tauri::command]
 pub(crate) fn clear_stutter_reports(state: State<'_, AppState>) -> StutterRecorderSnapshot {
-    state.etw.clear_reports();
+    state.etw.clear_reports(&state.safety);
     state.etw.snapshot(&state.safety)
 }
 
@@ -2357,7 +2454,11 @@ pub(crate) fn export_stutter_reports_json(state: State<'_, AppState>) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_window_material, reconcile_audit_conflicts, WindowMaterial};
+    use super::{
+        parse_window_material, reconcile_audit_conflicts, resolve_effective_window_material,
+        select_gpu_irq_logical_core, WindowMaterial,
+    };
+    use crate::modules::cpu_manager::{CoreKind, CpuTopology, LogicalThreadInfo, PhysicalCoreInfo};
     use crate::modules::diagnostics::{AuditCheckItem, ConflictAppInfo, SystemAuditReport};
 
     #[test]
@@ -2369,6 +2470,127 @@ mod tests {
         assert_eq!(parse_window_material("tabbed"), WindowMaterial::MicaAlt);
         assert_eq!(parse_window_material("acrylic"), WindowMaterial::Acrylic);
         assert_eq!(parse_window_material("unknown"), WindowMaterial::Acrylic);
+    }
+
+    #[test]
+    fn resolve_effective_window_material_downgrades_win10_21h2_and_transparency_off() {
+        // Windows 10 (build 19045) -> always Solid
+        for req in [
+            WindowMaterial::Solid,
+            WindowMaterial::Mica,
+            WindowMaterial::MicaAlt,
+            WindowMaterial::Acrylic,
+        ] {
+            assert_eq!(
+                resolve_effective_window_material(req, 19_045, true),
+                (WindowMaterial::Solid, "solid")
+            );
+        }
+
+        // Windows 11 22H2+ with transparency disabled -> always Solid
+        assert_eq!(
+            resolve_effective_window_material(WindowMaterial::Acrylic, 22_631, false),
+            (WindowMaterial::Solid, "solid")
+        );
+        assert_eq!(
+            resolve_effective_window_material(WindowMaterial::Mica, 22_631, false),
+            (WindowMaterial::Solid, "solid")
+        );
+
+        // Windows 11 21H2 (22000) -> Acrylic falls back to Solid, MicaAlt to Mica
+        assert_eq!(
+            resolve_effective_window_material(WindowMaterial::Acrylic, 22_000, true),
+            (WindowMaterial::Solid, "solid")
+        );
+        assert_eq!(
+            resolve_effective_window_material(WindowMaterial::MicaAlt, 22_000, true),
+            (WindowMaterial::Mica, "mica")
+        );
+        assert_eq!(
+            resolve_effective_window_material(WindowMaterial::Mica, 22_000, true),
+            (WindowMaterial::Mica, "mica")
+        );
+
+        // Windows 11 22H2+ (22621+) with transparency enabled -> preserves requested backdrop
+        assert_eq!(
+            resolve_effective_window_material(WindowMaterial::Acrylic, 22_621, true),
+            (WindowMaterial::Acrylic, "acrylic")
+        );
+        assert_eq!(
+            resolve_effective_window_material(WindowMaterial::Mica, 22_621, true),
+            (WindowMaterial::Mica, "mica")
+        );
+        assert_eq!(
+            resolve_effective_window_material(WindowMaterial::MicaAlt, 26_100, true),
+            (WindowMaterial::MicaAlt, "mica")
+        );
+        assert_eq!(
+            resolve_effective_window_material(WindowMaterial::Solid, 26_100, true),
+            (WindowMaterial::Solid, "solid")
+        );
+    }
+
+    #[test]
+    fn select_gpu_irq_logical_core_stays_strictly_within_group_zero() {
+        let mk_core =
+            |group: u16, core_index: u8, logical_index: u32, rank: usize| PhysicalCoreInfo {
+                group,
+                core_index,
+                display_index: core_index as usize,
+                core_kind: CoreKind::PCore,
+                efficiency_class: 0,
+                scheduling_class: 0,
+                cppc_rank: rank,
+                is_golden: false,
+                golden_rank: None,
+                ccd_index: group as u8,
+                numa_node_index: 0,
+                l1_cache_kb: 64,
+                l2_cache_kb: 1024,
+                l3_cache_kb: 32768,
+                threads: vec![LogicalThreadInfo {
+                    cpu_set_id: 256 + logical_index,
+                    group,
+                    logical_index,
+                    core_index,
+                    is_smt: false,
+                    efficiency_class: 0,
+                    scheduling_class: 0,
+                    last_level_cache_index: 0,
+                    numa_node_index: 0,
+                    parked: false,
+                    real_time: false,
+                }],
+            };
+
+        let topo = CpuTopology {
+            brand_name: "Test Dual-Group CPU".to_string(),
+            base_mhz: 4000,
+            physical_cores_count: 3,
+            logical_threads_count: 3,
+            p_core_count: 3,
+            e_core_count: 0,
+            is_hybrid: false,
+            cppc_detected: true,
+            smt_enabled: false,
+            has_vcache_ccd: false,
+            vcache_ccd_id: None,
+            ccd_domains: vec![],
+            cores: vec![
+                // Group 1 has a high-rank P-Core listed first, which must NOT be selected
+                mk_core(1, 1, 64, 5),
+                mk_core(0, 0, 0, 1),
+                mk_core(0, 2, 4, 4),
+            ],
+        };
+        assert_eq!(select_gpu_irq_logical_core(&topo), Some(4));
+
+        // Topology with only Group 1 cores -> returns None rather than an invalid >= 64 index
+        let group1_only = CpuTopology {
+            cores: vec![mk_core(1, 1, 64, 5)],
+            ..topo
+        };
+        assert_eq!(select_gpu_irq_logical_core(&group1_only), None);
     }
 
     #[test]

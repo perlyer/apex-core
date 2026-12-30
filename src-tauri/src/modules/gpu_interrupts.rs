@@ -1,6 +1,7 @@
 use crate::modules::safety_vault::{
-    enumerate_registry_subkeys, read_reg_string, read_reg_u32, read_registry_value_raw,
-    registry_key_exists, to_wide_null, RegistryHive, RegistryValueData, SafetyVault,
+    decode_utf16le_nul, enumerate_registry_subkeys, read_reg_string, read_reg_u32,
+    read_registry_value_raw, registry_key_exists, to_wide_null, RegistryHive, RegistryValueData,
+    SafetyVault,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
@@ -692,14 +693,9 @@ fn read_devnode_property_string(devinst: u32, prop_key: &DEVPROPKEY) -> Option<S
         if cr != CR_SUCCESS || prop_type != DEVPROP_TYPE_STRING {
             return None;
         }
-        let u16s: Vec<u16> = buf[..(size as usize).min(buf.len())]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .take_while(|&w| w != 0)
-            .collect();
-        let text = String::from_utf16_lossy(&u16s).trim().to_string();
+        let text = decode_utf16le_nul(&buf[..(size as usize).min(buf.len())])
+            .trim()
+            .to_string();
         if text.is_empty() {
             None
         } else {

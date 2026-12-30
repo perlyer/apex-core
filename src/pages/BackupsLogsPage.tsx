@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -47,8 +47,8 @@ import {
   AnimatedBanner,
   AnimatedModal,
   ToggleSwitch,
-  registerOverlayEscape,
 } from "../components/UiMotion";
+import { useAnchoredPopover } from "../components/ui/useAnchoredPopover";
 import {
   Badge,
   Button,
@@ -249,6 +249,7 @@ export function BackupsLogsPage({
   const [busyPresetId, setBusyPresetId] = useState<string | null>(null);
   const [busyRevert, setBusyRevert] = useState(false);
   const [busyRestoreSnap, setBusyRestoreSnap] = useState<string | null>(null);
+  const [busyExclusion, setBusyExclusion] = useState(false);
   const [shareCodeInput, setShareCodeInput] = useState("");
   const [appPickerOpen, setAppPickerOpen] = useState(false);
   const [appSearch, setAppSearch] = useState("");
@@ -256,18 +257,27 @@ export function BackupsLogsPage({
   const pickerRef = useRef<HTMLDivElement | null>(null);
   const pickerButtonRef = useRef<HTMLButtonElement | null>(null);
   const pickerPortalRef = useRef<HTMLDivElement | null>(null);
-  const [pickerPos, setPickerPos] = useState<{
-    top: number;
-    left: number;
-    width: number;
-    maxHeight: number;
-  }>({ top: 120, left: 240, width: 320, maxHeight: 320 });
   const [recordingHotkey, setRecordingHotkey] = useState(false);
 
   const exclusions = settings?.offload_exclusions ?? [];
 
+  const handleSubTabChange = useCallback((next: SettingsSubTab) => {
+    setSubTab(next);
+    if (next !== "general") {
+      setRecordingHotkey(false);
+      setAppPickerOpen(false);
+    }
+  }, []);
+
   useEffect(() => {
-    if (!recordingHotkey || !settings) return;
+    if (subTab !== "general") {
+      setRecordingHotkey(false);
+      setAppPickerOpen(false);
+    }
+  }, [subTab]);
+
+  useEffect(() => {
+    if (!recordingHotkey || !settings || subTab !== "general") return;
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -283,73 +293,28 @@ export function BackupsLogsPage({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingHotkey, settings, onUpdateSettings]);
+  }, [recordingHotkey, settings, subTab, onUpdateSettings]);
 
-  const closePickerAndRestoreFocus = useCallback(() => {
-    setAppPickerOpen(false);
-    pickerButtonRef.current?.focus();
-  }, []);
-
-  const updatePickerPos = useCallback(() => {
-    const btn = pickerButtonRef.current;
-    if (!btn) return;
-    const rect = btn.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const margin = 12;
-    const width = Math.min(320, Math.max(220, vw - margin * 2));
-    const minLeft = vw >= 820 ? Math.min(224, Math.max(margin, vw - width - margin)) : margin;
-    const maxLeft = Math.max(minLeft, vw - width - margin);
-    const preferredLeft = rect.right - width;
-    const left = Math.max(minLeft, Math.min(preferredLeft, maxLeft));
-
-    const maxHeight = Math.max(160, vh - margin * 2);
-    const measuredH = pickerPortalRef.current?.offsetHeight ?? 280;
-    const popH = Math.min(measuredH, maxHeight);
-    const spaceBelow = vh - rect.bottom - margin;
-    const spaceAbove = rect.top - margin;
-    const openAbove = spaceBelow < popH && spaceAbove > spaceBelow;
-    const rawTop = openAbove ? rect.top - popH - 6 : rect.bottom + 6;
-    const top = Math.max(margin, Math.min(rawTop, Math.max(margin, vh - popH - margin)));
-    setPickerPos({ top, left, width, maxHeight });
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!appPickerOpen) return;
-    updatePickerPos();
-    const raf = requestAnimationFrame(updatePickerPos);
-    return () => cancelAnimationFrame(raf);
-  }, [appPickerOpen, appSearch, installedApps.length, updatePickerPos]);
+  const pickerOpen = appPickerOpen && subTab === "general";
+  const closePicker = useCallback(() => setAppPickerOpen(false), []);
+  const { coords: pickerCoords } = useAnchoredPopover({
+    open: pickerOpen,
+    onClose: closePicker,
+    anchorRef: pickerButtonRef,
+    popoverRef: pickerPortalRef,
+    ignoreOutsideRef: pickerRef,
+    maxWidth: 320,
+    minWidth: 220,
+    defaultHeight: 280,
+    avoidSidebar: true,
+    repositionDeps: [appSearch, installedApps.length],
+  });
 
   useEffect(() => {
-    if (!appPickerOpen) return;
-    if (installedApps.length === 0) {
+    if (pickerOpen && installedApps.length === 0) {
       void onRefreshApps();
     }
-    const unregisterEsc = registerOverlayEscape(closePickerAndRestoreFocus);
-    const onMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (pickerRef.current?.contains(target) || pickerPortalRef.current?.contains(target)) {
-        return;
-      }
-      setAppPickerOpen(false);
-    };
-    const onScroll = (e: Event) => {
-      if (pickerPortalRef.current && e.target instanceof Node && pickerPortalRef.current.contains(e.target)) {
-        return;
-      }
-      updatePickerPos();
-    };
-    window.addEventListener("resize", updatePickerPos);
-    window.addEventListener("scroll", onScroll, true);
-    document.addEventListener("mousedown", onMouseDown);
-    return () => {
-      unregisterEsc();
-      window.removeEventListener("resize", updatePickerPos);
-      window.removeEventListener("scroll", onScroll, true);
-      document.removeEventListener("mousedown", onMouseDown);
-    };
-  }, [appPickerOpen, installedApps.length, onRefreshApps, closePickerAndRestoreFocus, updatePickerPos]);
+  }, [pickerOpen, installedApps.length, onRefreshApps]);
 
   const pickerCandidates = useMemo(() => {
     const q = appSearch.trim().toLowerCase();
@@ -391,31 +356,42 @@ export function BackupsLogsPage({
   }, [appSearch, installedApps]);
 
   async function toggleExclusion(exe: string) {
-    if (!settings) return;
+    if (!settings || busyExclusion) return;
     const norm = exe.trim();
     if (!norm) return;
     const exists = exclusions.some((x) => x.toLowerCase() === norm.toLowerCase());
     const nextList = exists
       ? exclusions.filter((x) => x.toLowerCase() !== norm.toLowerCase())
       : [...exclusions, norm];
-    await onUpdateSettings({ ...settings, offload_exclusions: nextList });
+    setBusyExclusion(true);
+    try {
+      await onUpdateSettings({ ...settings, offload_exclusions: nextList });
+    } finally {
+      setBusyExclusion(false);
+    }
   }
 
   async function handleAddFallbackExe() {
     const cleaned = appSearch.trim();
-    if (!cleaned || !settings) return;
+    if (!cleaned || !settings || busyExclusion) return;
     const withExt = cleaned.toLowerCase().endsWith(".exe") ? cleaned : `${cleaned}.exe`;
-    if (!exclusions.some((x) => x.toLowerCase() === withExt.toLowerCase())) {
-      await onUpdateSettings({
-        ...settings,
-        offload_exclusions: [...exclusions, withExt],
-      });
+    setBusyExclusion(true);
+    try {
+      if (!exclusions.some((x) => x.toLowerCase() === withExt.toLowerCase())) {
+        await onUpdateSettings({
+          ...settings,
+          offload_exclusions: [...exclusions, withExt],
+        });
+      }
+      setAppSearch("");
+      setAppPickerOpen(false);
+    } finally {
+      setBusyExclusion(false);
     }
-    setAppSearch("");
-    setAppPickerOpen(false);
   }
 
   async function handleCheckUpdates() {
+    if (checkingUpdates || installingUpdate) return;
     setCheckingUpdates(true);
     setUpdateInstallStatus(null);
     setUpdateInstallError(null);
@@ -429,7 +405,7 @@ export function BackupsLogsPage({
   }
 
   async function handleInstallUpdate() {
-    if (!updateInfo?.download_url || !updateInfo.asset_name) return;
+    if (installingUpdate || !updateInfo?.download_url || !updateInfo.asset_name) return;
     setUpdateInstallStatus(null);
     setUpdateInstallError(null);
     try {
@@ -445,6 +421,7 @@ export function BackupsLogsPage({
   }
 
   async function handleExportJson() {
+    if (busyProfile) return;
     setBusyProfile(true);
     setProfileStatus(null);
     try {
@@ -472,6 +449,7 @@ export function BackupsLogsPage({
   }
 
   async function handleCopyShareCode() {
+    if (busyProfile) return;
     setBusyProfile(true);
     setProfileStatus(null);
     try {
@@ -493,7 +471,7 @@ export function BackupsLogsPage({
 
   async function handleImportShareCodeClick() {
     const trimmed = shareCodeInput.trim();
-    if (!trimmed) return;
+    if (!trimmed || busyProfile) return;
     setBusyProfile(true);
     setProfileStatus(null);
     try {
@@ -528,6 +506,7 @@ export function BackupsLogsPage({
   }
 
   async function handleImportButtonClick() {
+    if (busyProfile) return;
     setBusyProfile(true);
     setProfileStatus(null);
     try {
@@ -730,7 +709,7 @@ export function BackupsLogsPage({
         )}
       </AnimatedBanner>
 
-      <Tabs value={subTab} onValueChange={setSubTab}>
+      <Tabs value={subTab} onValueChange={handleSubTabChange}>
         <Tabs.List ariaLabel={t("Settings sections", "Разделы настроек")}>
           <Tabs.Trigger
             value="general"
@@ -1044,7 +1023,7 @@ export function BackupsLogsPage({
                   ref={pickerButtonRef}
                   variant="secondary"
                   size="xs"
-                  aria-expanded={appPickerOpen}
+                  aria-expanded={pickerOpen}
                   aria-haspopup="dialog"
                   onClick={() => setAppPickerOpen((v) => !v)}
                 >
@@ -1052,21 +1031,22 @@ export function BackupsLogsPage({
                   <span>{t("Choose App", "Выбрать программу")}</span>
                 </Button>
 
-                {appPickerOpen &&
+                {pickerOpen &&
                   typeof document !== "undefined" &&
                   createPortal(
                     <div
                       ref={pickerPortalRef}
+                      tabIndex={-1}
                       role="dialog"
                       aria-label={t("Choose app to protect", "Выберите приложение для защиты")}
                       style={{
                         position: "fixed",
-                        top: `${pickerPos.top}px`,
-                        left: `${pickerPos.left}px`,
-                        width: `${pickerPos.width}px`,
-                        maxHeight: `${pickerPos.maxHeight}px`,
+                        top: `${pickerCoords.top}px`,
+                        left: `${pickerCoords.left}px`,
+                        width: `${pickerCoords.width}px`,
+                        maxHeight: `${pickerCoords.maxHeight}px`,
                       }}
-                      className="flex flex-col rounded-xl apex-elevated z-[90] p-2.5 space-y-2 overflow-hidden overscroll-contain"
+                      className="flex flex-col rounded-xl apex-elevated z-[90] p-2.5 space-y-2 overflow-hidden overscroll-contain focus:outline-none"
                     >
                       <div className="relative shrink-0">
                         <Search
@@ -1106,8 +1086,9 @@ export function BackupsLogsPage({
                             <button
                               key={item.exe}
                               type="button"
+                              disabled={busyExclusion}
                               onClick={() => void toggleExclusion(item.exe)}
-                              className={`w-full flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left ${
+                              className={`w-full flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left disabled:opacity-45 disabled:cursor-not-allowed ${
                                 active
                                   ? "bg-[var(--accent-soft)] text-[var(--fg-primary)]"
                                   : "hover:bg-[var(--bg-control)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
@@ -1150,8 +1131,9 @@ export function BackupsLogsPage({
                           ) && (
                             <button
                               type="button"
+                              disabled={busyExclusion}
                               onClick={() => void handleAddFallbackExe()}
-                              className="w-full flex items-center gap-2 rounded-md border border-dashed border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-2 text-xs text-[var(--accent-text)]"
+                              className="w-full flex items-center gap-2 rounded-md border border-dashed border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-2 text-xs text-[var(--accent-text)] disabled:opacity-45 disabled:cursor-not-allowed"
                             >
                               <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                               <span className="truncate">
@@ -1181,8 +1163,9 @@ export function BackupsLogsPage({
                     type="button"
                     title={preset.exe}
                     aria-pressed={active}
+                    disabled={busyExclusion}
                     onClick={() => void toggleExclusion(preset.exe)}
-                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium ${
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-45 disabled:cursor-not-allowed ${
                       active
                         ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--fg-primary)]"
                         : "border-[var(--border-default)] bg-[var(--bg-inset)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:border-[var(--border-strong)]"
@@ -1211,8 +1194,9 @@ export function BackupsLogsPage({
                       key={custom}
                       type="button"
                       title={custom}
+                      disabled={busyExclusion}
                       onClick={() => void toggleExclusion(custom)}
-                      className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-medium text-[var(--fg-primary)]"
+                      className="max-w-full min-w-0 inline-flex items-center gap-1.5 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-medium text-[var(--fg-primary)] disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       {info.iconUrl ? (
                         <img
@@ -1415,8 +1399,8 @@ export function BackupsLogsPage({
 
         {/* Sub-tab 3: Rollback Safety Vault & JSON Snapshots */}
         <Tabs.Panel value="rollback">
-          <Card padding="lg" className="flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1 min-w-0">
+          <Card padding="lg" className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0 flex-1">
               <div className="flex items-center gap-2 flex-wrap">
                 <History className="h-4 w-4 text-[var(--status-warn-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
                 <h2 className="apex-card-title text-sm text-[var(--fg-primary)]">
@@ -1461,7 +1445,7 @@ export function BackupsLogsPage({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <Button variant="secondary" size="sm" onClick={onRefresh}>
                 <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
                 <span>{t("Refresh", "Обновить")}</span>
@@ -1492,25 +1476,30 @@ export function BackupsLogsPage({
                   const isOpen = expandedSnap === snap.filename;
                   return (
                     <Card.Inset key={snap.filename} className="overflow-hidden">
-                      <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <div className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
                         <button
                           type="button"
                           aria-expanded={isOpen}
                           onClick={() => setExpandedSnap(isOpen ? null : snap.filename)}
-                          className="flex flex-1 items-center gap-2 text-left min-w-0"
+                          className="flex flex-1 items-start sm:items-center gap-2 text-left min-w-0 w-full"
                         >
                           <motion.span
                             animate={{ rotate: isOpen ? 90 : 0 }}
                             transition={{ duration: 0.14, ease: APEX_EASE }}
-                            className="inline-flex shrink-0"
+                            className="inline-flex shrink-0 mt-0.5 sm:mt-0"
                           >
                             <ChevronRight className="h-4 w-4 text-[var(--fg-muted)]" strokeWidth={1.65} aria-hidden="true" />
                           </motion.span>
-                          <span className="font-mono text-xs text-[var(--fg-primary)] truncate">
-                            {snap.filename}
-                          </span>
-                          <span className="text-[11px] font-mono text-[var(--fg-muted)] shrink-0">
-                            ({snap.entries.length} · {snap.created_at})
+                          <span className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <span
+                              title={snap.filename}
+                              className="font-mono text-xs text-[var(--fg-primary)] break-all sm:truncate sm:max-w-full"
+                            >
+                              {snap.filename}
+                            </span>
+                            <span className="text-[11px] font-mono text-[var(--fg-muted)] break-words">
+                              ({snap.entries.length} · {snap.created_at})
+                            </span>
                           </span>
                         </button>
 
@@ -1519,7 +1508,7 @@ export function BackupsLogsPage({
                           size="xs"
                           disabled={busyRestoreSnap !== null || busyRevert}
                           onClick={() => void handleRestoreSnap(snap.filename)}
-                          className="shrink-0"
+                          className="self-end sm:self-auto shrink-0"
                         >
                           {busyRestoreSnap === snap.filename
                             ? t("Restoring…", "Откат…")
@@ -1647,7 +1636,7 @@ export function BackupsLogsPage({
                     <div className="text-[var(--series-blue-text)] break-all pl-5">
                       {log.api_or_path}
                     </div>
-                    <div className="text-[var(--fg-secondary)] pl-5 font-sans text-xs">
+                    <div className="text-[var(--fg-secondary)] pl-5 font-sans text-xs break-words">
                       {log.details}
                     </div>
                   </div>
@@ -1658,7 +1647,7 @@ export function BackupsLogsPage({
 
           {/* About, GitHub & Auto-Updates */}
           <Card padding="lg" className="space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-start justify-between gap-4">
               <div className="space-y-1.5 min-w-0 flex-1">
                 <div className="flex items-center gap-2 flex-wrap">
                   <GitHubIcon className="h-4 w-4 text-[var(--fg-primary)]" />
@@ -1768,16 +1757,17 @@ export function BackupsLogsPage({
                 )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                 {updateInfo?.update_available && updateInfo.download_url && updateInfo.asset_name && (
                   <Button
                     variant="primary"
                     size="sm"
                     disabled={installingUpdate}
                     onClick={() => void handleInstallUpdate()}
+                    className="max-w-full min-w-0"
                   >
-                    <Download className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
-                    <span>
+                    <Download className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+                    <span className="truncate">
                       {installingUpdate
                         ? t("Updating & Restarting…", "Обновление и перезапуск…")
                         : t(

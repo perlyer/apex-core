@@ -2,6 +2,7 @@ use chrono::Local;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
@@ -24,6 +25,7 @@ use windows::Win32::System::Registry::{
     KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ,
     REG_VALUE_TYPE,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
     WaitForSingleObject, PROCESS_SYNCHRONIZE,
@@ -38,7 +40,53 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const MAX_IN_MEMORY_LOGS: usize = 500;
 const MAX_AUDIT_LOG_BYTES: u64 = 512 * 1024;
 const MAX_REG_ENUM_ITEMS: u32 = 16_384;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(
+        system_information_class: u32,
+        system_information: *mut c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+pub(crate) unsafe fn nt_query_system_information(
+    system_information_class: u32,
+    system_information: *mut c_void,
+    system_information_length: u32,
+    return_length: *mut u32,
+) -> i32 {
+    NtQuerySystemInformation(
+        system_information_class,
+        system_information,
+        system_information_length,
+        return_length,
+    )
+}
+
+pub fn decode_utf16le_nul(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+pub fn system32_exe(name: &str) -> PathBuf {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len > 0 && len < buf.len() {
+        let dir = String::from_utf16_lossy(&buf[..len]);
+        return PathBuf::from(dir).join(name);
+    }
+    PathBuf::from(r"C:\Windows\System32").join(name)
+}
 
 pub(crate) fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -148,14 +196,7 @@ pub fn decode_oem_or_utf8(bytes: &[u8]) -> String {
         return String::new();
     }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        let units: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .take_while(|&u| u != 0)
-            .collect();
-        return String::from_utf16_lossy(&units);
+        return decode_utf16le_nul(&bytes[2..]);
     }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
@@ -1216,10 +1257,23 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     Ok(())
 }
 
-pub fn open_external_url(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://github.com/perlyer/") {
-        return Err("Only official perlyer GitHub links are permitted.".to_string());
+pub fn validate_external_github_url(url: &str) -> Result<(), String> {
+    let trimmed = url;
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !(trimmed == "https://github.com/perlyer/apex-core"
+            || trimmed.starts_with("https://github.com/perlyer/apex-core/"))
+    {
+        return Err("Only official perlyer/apex-core GitHub links are permitted.".to_string());
     }
+    Ok(())
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    validate_external_github_url(url)?;
     let url_wide = to_wide_null(url);
     unsafe {
         let res = ShellExecuteW(
@@ -1308,7 +1362,6 @@ pub fn try_acquire_single_instance(wait_for_relaunch: bool) -> Option<SingleInst
 const AUTOSTART_RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const AUTOSTART_VALUE_NAME: &str = "ApexCore";
 const AUTOSTART_TASK_NAME: &str = "ApexCore";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AutostartStatus {
@@ -1445,7 +1498,7 @@ pub fn parse_task_xml_info(xml: &str) -> (bool, Option<String>) {
 }
 
 fn query_scheduled_task_info() -> Option<(bool, bool, Option<String>)> {
-    let out = Command::new("schtasks.exe")
+    let out = Command::new(system32_exe("schtasks.exe"))
         .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -1543,8 +1596,9 @@ pub fn run_elevated_process(exe: &str, params: &str, timeout_ms: u32) -> Result<
 
 fn run_schtasks_create(xml_path: &Path, is_admin: bool) -> Result<(), String> {
     let xml_str = normalize_win_path(xml_path);
+    let schtasks_path = system32_exe("schtasks.exe");
     if is_admin {
-        let out = Command::new("schtasks.exe")
+        let out = Command::new(&schtasks_path)
             .args([
                 "/Create",
                 "/TN",
@@ -1569,7 +1623,8 @@ fn run_schtasks_create(xml_path: &Path, is_admin: bool) -> Result<(), String> {
             "/Create /TN \"{}\" /XML \"{}\" /F",
             AUTOSTART_TASK_NAME, xml_str
         );
-        let code = run_elevated_process("schtasks.exe", &params, 30_000).map_err(|_| {
+        let schtasks_str = normalize_win_path(&schtasks_path);
+        let code = run_elevated_process(&schtasks_str, &params, 30_000).map_err(|_| {
             "Administrator permission (UAC) is required to enable elevated Windows Autostart."
                 .to_string()
         })?;
@@ -1583,8 +1638,9 @@ fn run_schtasks_create(xml_path: &Path, is_admin: bool) -> Result<(), String> {
 }
 
 fn run_schtasks_delete(is_admin: bool) -> Result<(), String> {
+    let schtasks_path = system32_exe("schtasks.exe");
     let code = if is_admin {
-        let out = Command::new("schtasks.exe")
+        let out = Command::new(&schtasks_path)
             .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -1592,7 +1648,8 @@ fn run_schtasks_delete(is_admin: bool) -> Result<(), String> {
         out.status.code().unwrap_or(1) as u32
     } else {
         let params = format!("/Delete /TN \"{}\" /F", AUTOSTART_TASK_NAME);
-        run_elevated_process("schtasks.exe", &params, 30_000).map_err(|_| {
+        let schtasks_str = normalize_win_path(&schtasks_path);
+        run_elevated_process(&schtasks_str, &params, 30_000).map_err(|_| {
             "Administrator permission (UAC) is required to remove the elevated autostart task."
                 .to_string()
         })?
@@ -1965,16 +2022,7 @@ fn read_registry_value_with_type(
                 ]);
                 RegistryValueData::Qword(v)
             }
-            REG_SZ => {
-                let u16s: Vec<u16> = buf
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|c| u16::from_le_bytes(*c))
-                    .take_while(|&w| w != 0)
-                    .collect();
-                RegistryValueData::String(String::from_utf16_lossy(&u16s))
-            }
+            REG_SZ => RegistryValueData::String(decode_utf16le_nul(&buf)),
             _ => RegistryValueData::Binary(buf),
         };
 
@@ -2271,5 +2319,33 @@ mod tests {
         let from_num: RegistryValueData =
             serde_json::from_str(r#"{"kind":"Qword","value":42}"#).unwrap();
         assert_eq!(from_num, RegistryValueData::Qword(42));
+    }
+
+    #[test]
+    fn decode_utf16le_nul_handles_empty_interior_nul_and_odd_tail() {
+        assert_eq!(decode_utf16le_nul(&[]), "");
+        assert_eq!(decode_utf16le_nul(b"A"), "");
+        // "Hi\0X" with trailing odd byte
+        let bytes = [b'H', 0, b'i', 0, 0, 0, b'X', 0, 0xFF];
+        assert_eq!(decode_utf16le_nul(&bytes), "Hi");
+        let odd = [b'O', 0, b'K', 0, 0x42];
+        assert_eq!(decode_utf16le_nul(&odd), "OK");
+    }
+
+    #[test]
+    fn validate_external_github_url_enforces_strict_repo_scope() {
+        assert!(validate_external_github_url("https://github.com/perlyer/apex-core").is_ok());
+        assert!(
+            validate_external_github_url("https://github.com/perlyer/apex-core/releases").is_ok()
+        );
+        assert!(validate_external_github_url("https://github.com/perlyer/other-repo").is_err());
+        assert!(
+            validate_external_github_url("https://github.com/perlyer/apex-core/../evil").is_err()
+        );
+        assert!(validate_external_github_url(
+            "https://github.com/perlyer/apex-core/releases?a=1 b"
+        )
+        .is_err());
+        assert!(validate_external_github_url("https://github.com/perlyer/apex-core\r\n").is_err());
     }
 }

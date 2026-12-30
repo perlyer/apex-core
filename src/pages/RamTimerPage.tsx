@@ -205,8 +205,14 @@ export function RamTimerPage({
     }
   }
 
-  const inUseSeries = history.map((h) => h.in_use_mb);
-  const standbySeries = history.map((h) => h.standby_total_mb);
+  const { inUsePoints, standbyPoints } = useMemo(() => {
+    const inUse = history.map((h) => h.in_use_mb);
+    const standby = history.map((h) => h.standby_total_mb);
+    return {
+      inUsePoints: buildPolyline(inUse, totalMb, 600, 110),
+      standbyPoints: buildPolyline(standby, totalMb, 600, 110),
+    };
+  }, [history, totalMb]);
   const hoveredSnap = hoverIdx !== null ? history[hoverIdx] ?? null : null;
 
   return (
@@ -377,7 +383,7 @@ export function RamTimerPage({
               {t("Collecting live telemetry samples…", "Сбор живой телеметрии…")}
             </div>
           ) : (
-            <div className="flex items-stretch gap-2">
+            <div className="flex items-stretch gap-2 min-w-0">
               <div className="flex flex-col justify-between text-[10px] font-mono tabular-nums text-[var(--fg-muted)] py-0.5 shrink-0">
                 <span>{(totalMb / 1024).toFixed(0)}G</span>
                 <span>{(totalMb / 2048).toFixed(0)}G</span>
@@ -385,7 +391,9 @@ export function RamTimerPage({
               </div>
               <svg
                 viewBox="0 0 600 110"
-                className="w-full h-28 overflow-visible cursor-crosshair"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+                className="flex-1 min-w-0 h-28 overflow-hidden cursor-crosshair"
                 onMouseMove={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
                   const ratio = Math.max(
@@ -411,25 +419,25 @@ export function RamTimerPage({
                 <line x1="0" y1="83" x2="600" y2="83" stroke="var(--border-subtle)" strokeDasharray="3 3" />
                 <polygon
                   fill="url(#ram-inuse-fill)"
-                  points={`0,110 ${buildPolyline(inUseSeries, totalMb, 600, 110)} 600,110`}
+                  points={`0,110 ${inUsePoints} 600,110`}
                 />
                 <polygon
                   fill="url(#ram-standby-fill)"
-                  points={`0,110 ${buildPolyline(standbySeries, totalMb, 600, 110)} 600,110`}
+                  points={`0,110 ${standbyPoints} 600,110`}
                 />
                 <polyline
                   fill="none"
                   stroke="var(--series-blue)"
                   strokeWidth="1.9"
                   strokeLinejoin="round"
-                  points={buildPolyline(inUseSeries, totalMb, 600, 110)}
+                  points={inUsePoints}
                 />
                 <polyline
                   fill="none"
                   stroke="var(--status-warn)"
                   strokeWidth="1.9"
                   strokeLinejoin="round"
-                  points={buildPolyline(standbySeries, totalMb, 600, 110)}
+                  points={standbyPoints}
                 />
                 {hoverIdx !== null && history.length > 1 && (
                   <line

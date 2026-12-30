@@ -551,6 +551,26 @@ pub fn schedule_process_exit(app: AppHandle) {
     });
 }
 
+pub fn compute_effective_timer_ms(
+    profile: &str,
+    on_battery_saver: bool,
+    game_profile: Option<&ActiveGameProfile>,
+) -> f64 {
+    let base = game_profile
+        .and_then(|p| p.timer_ms_override)
+        .filter(|v| v.is_finite() && *v >= 0.5 && *v <= 15.625)
+        .unwrap_or(if profile == "laptop" || on_battery_saver {
+            1.0
+        } else {
+            0.5
+        });
+    if on_battery_saver {
+        base.max(1.0)
+    } else {
+        base
+    }
+}
+
 pub fn apply_gaming_mode_state(
     app: &AppHandle,
     state: &AppState,
@@ -596,18 +616,11 @@ fn apply_gaming_mode_state_locked(
     };
     *lock_or_recover(&state.active_game_profile) = active_game_profile.clone();
 
-    let mut desired_timer_ms = active_game_profile
-        .as_ref()
-        .and_then(|p| p.timer_ms_override)
-        .filter(|v| *v >= 0.5 && *v <= 15.625)
-        .unwrap_or(if is_laptop || on_battery_saver {
-            1.0
-        } else {
-            0.5
-        });
-    if on_battery_saver {
-        desired_timer_ms = desired_timer_ms.max(1.0);
-    }
+    let desired_timer_ms = compute_effective_timer_ms(
+        &cfg.boost_profile,
+        on_battery_saver,
+        active_game_profile.as_ref(),
+    );
 
     let effective_power_boost = if on_battery_saver {
         false
@@ -1023,4 +1036,47 @@ fn apply_gaming_mode_state_locked(
     let _ = app.emit("gaming-mode-changed", enabled);
     let _ = app.emit("boost-status-changed", &report);
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_effective_timer_ms;
+    use crate::modules::cpu_manager::ActiveGameProfile;
+
+    fn profile_with_timer(ms: Option<f64>) -> ActiveGameProfile {
+        ActiveGameProfile {
+            exe_name: "cs2.exe".to_string(),
+            timer_ms_override: ms,
+            power_plan_override: None,
+            offload_background: None,
+        }
+    }
+
+    #[test]
+    fn compute_effective_timer_ms_respects_profile_override_and_battery_floor() {
+        assert!((compute_effective_timer_ms("esports", false, None) - 0.5).abs() < 1e-9);
+        assert!((compute_effective_timer_ms("laptop", false, None) - 1.0).abs() < 1e-9);
+        assert!((compute_effective_timer_ms("esports", true, None) - 1.0).abs() < 1e-9);
+
+        let fast_override = profile_with_timer(Some(0.5));
+        assert!(
+            (compute_effective_timer_ms("laptop", false, Some(&fast_override)) - 0.5).abs() < 1e-9
+        );
+        // Battery saver floors per-game overrides below 1.0 ms back to 1.0 ms.
+        assert!(
+            (compute_effective_timer_ms("esports", true, Some(&fast_override)) - 1.0).abs() < 1e-9
+        );
+
+        let relaxed_override = profile_with_timer(Some(2.0));
+        assert!(
+            (compute_effective_timer_ms("esports", true, Some(&relaxed_override)) - 2.0).abs()
+                < 1e-9
+        );
+
+        for invalid in [0.1, 0.0, -1.0, 20.0, f64::NAN, f64::INFINITY] {
+            let bad = profile_with_timer(Some(invalid));
+            assert!((compute_effective_timer_ms("esports", false, Some(&bad)) - 0.5).abs() < 1e-9);
+            assert!((compute_effective_timer_ms("laptop", false, Some(&bad)) - 1.0).abs() < 1e-9);
+        }
+    }
 }

@@ -4,8 +4,9 @@ use crate::modules::power_plan::query_power_source_status;
 use crate::modules::safety_vault::{consume_reveal_flag, lock_or_recover};
 use crate::modules::settings::{parse_hotkey_combo, UpdateProgressEvent};
 use crate::state::{
-    apply_gaming_mode_state, build_watchdog_step, current_session_stats, execute_update_install,
-    reapply_if_gaming_mode_active, state_is_english, AppState,
+    apply_gaming_mode_state, build_watchdog_step, compute_effective_timer_ms,
+    current_session_stats, execute_update_install, reapply_if_gaming_mode_active, state_is_english,
+    AppState,
 };
 use crate::tray::reveal_main_window;
 use std::sync::atomic::Ordering;
@@ -13,6 +14,57 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 
 const WM_APEX_RELOAD_HOTKEY: u32 = 0x8001; // WM_APP + 1
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutopilotAction {
+    None,
+    Engage,
+    Revert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct AutopilotState {
+    engaged: bool,
+    manual_suppressed: bool,
+}
+
+fn step_autopilot(
+    mut state: AutopilotState,
+    auto_boost_enabled: bool,
+    manual_changed: bool,
+    manual_gaming: bool,
+    game_detected: bool,
+) -> (AutopilotState, AutopilotAction) {
+    if manual_changed {
+        if !manual_gaming {
+            state.engaged = false;
+            state.manual_suppressed = true;
+        } else {
+            state.manual_suppressed = false;
+        }
+    }
+
+    if !auto_boost_enabled {
+        state.engaged = false;
+        state.manual_suppressed = false;
+        return (state, AutopilotAction::None);
+    }
+
+    if game_detected {
+        if !manual_gaming && !state.engaged && !state.manual_suppressed {
+            state.engaged = true;
+            return (state, AutopilotAction::Engage);
+        }
+    } else {
+        state.manual_suppressed = false;
+        if state.engaged {
+            state.engaged = false;
+            return (state, AutopilotAction::Revert);
+        }
+    }
+
+    (state, AutopilotAction::None)
+}
 
 pub fn notify_hotkey_reload(state: &AppState) {
     let tid = state.hotkey_thread_id.load(Ordering::SeqCst);
@@ -107,7 +159,7 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
     let manual_seq_bg = Arc::clone(&state.manual_toggle_seq);
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
-        let mut autopilot_engaged = false;
+        let mut autopilot_state = AutopilotState::default();
         let mut game_timer_held = false;
         let mut last_manual_seq = manual_seq_bg.load(Ordering::SeqCst);
 
@@ -126,12 +178,6 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                 let cur_seq = seq_tick.load(Ordering::SeqCst);
                 let manual_changed = cur_seq != last_manual_seq;
                 let manual_gaming = *lock_or_recover(&gaming_tick);
-                if manual_changed && !manual_gaming {
-                    autopilot_engaged = false;
-                }
-                if !cfg.auto_boost_enabled {
-                    autopilot_engaged = false;
-                }
                 last_manual_seq = cur_seq;
 
                 // Sample backend DPC during active Boost so session history works even while hidden in tray
@@ -178,30 +224,38 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                 let rules_snapshot = cpu_tick.get_watchdog_state().rules;
                 let procs = enumerate_running_processes(&rules_snapshot).unwrap_or_default();
 
-                if cfg.auto_boost_enabled {
-                    if let Some(exe) = cpu_tick.detect_any_running_game_in_list(
-                        &procs,
-                        &rules_snapshot,
-                        cfg.smart_game_detect,
-                    ) {
-                        if !manual_gaming && !autopilot_engaged {
-                            if let Some(st) = app_tick.try_state::<AppState>() {
-                                apply_gaming_mode_state(&app_tick, &st, true);
-                                autopilot_engaged = true;
-                                safety_tick.record_log(
-                                    "autopilot",
-                                    "Auto-Boost Engaged",
-                                    &exe,
-                                    safety_tick.is_dry_run(),
-                                    true,
-                                    format!("Detected game {}, Boost engaged automatically.", exe),
-                                );
-                            }
+                let detected_game = cpu_tick.detect_any_running_game_in_list(
+                    &procs,
+                    &rules_snapshot,
+                    cfg.smart_game_detect,
+                );
+                let (next_ap_state, ap_action) = step_autopilot(
+                    autopilot_state,
+                    cfg.auto_boost_enabled,
+                    manual_changed,
+                    manual_gaming,
+                    detected_game.is_some(),
+                );
+                autopilot_state = next_ap_state;
+                match ap_action {
+                    AutopilotAction::Engage => {
+                        if let (Some(exe), Some(st)) =
+                            (detected_game.as_deref(), app_tick.try_state::<AppState>())
+                        {
+                            apply_gaming_mode_state(&app_tick, &st, true);
+                            safety_tick.record_log(
+                                "autopilot",
+                                "Auto-Boost Engaged",
+                                exe,
+                                safety_tick.is_dry_run(),
+                                true,
+                                format!("Detected game {}, Boost engaged automatically.", exe),
+                            );
                         }
-                    } else if autopilot_engaged {
+                    }
+                    AutopilotAction::Revert => {
                         if let Some(st) = app_tick.try_state::<AppState>() {
                             apply_gaming_mode_state(&app_tick, &st, false);
-                            autopilot_engaged = false;
                             safety_tick.record_log(
                                 "autopilot",
                                 "Auto-Boost Reverted",
@@ -212,6 +266,7 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                             );
                         }
                     }
+                    AutopilotAction::None => {}
                 }
 
                 let current_gaming = *lock_or_recover(&gaming_tick);
@@ -225,6 +280,13 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                     if profile_changed {
                         if let Some(st) = app_tick.try_state::<AppState>() {
                             let _ = reapply_if_gaming_mode_active(&app_tick, &st);
+                            if st.etw.is_running() {
+                                let hint_exe = active_profile_now
+                                    .as_ref()
+                                    .map(|p| p.exe_name.clone())
+                                    .or_else(|| detected_game.clone());
+                                st.etw.set_active_game_hint(hint_exe);
+                            }
                         }
                     } else {
                         let effective_offload = active_profile_now
@@ -287,12 +349,24 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                 } else {
                     let active_game =
                         cpu_tick.tick_watchdog_with_list(&procs, &rules_snapshot, &safety_tick);
+                    let active_profile_now =
+                        cpu_tick.resolve_active_game_profile_in_list(&procs, &rules_snapshot);
+                    if let Some(st) = app_tick.try_state::<AppState>() {
+                        if st.etw.is_running() {
+                            let hint_exe = active_profile_now
+                                .as_ref()
+                                .map(|p| p.exe_name.clone())
+                                .or_else(|| active_game.clone())
+                                .or_else(|| detected_game.clone());
+                            st.etw.set_active_game_hint(hint_exe);
+                        }
+                    }
                     let on_battery_saver = cfg.auto_battery_saver && pwr_now.on_battery;
-                    let timer_ms: f64 = if cfg.boost_profile == "laptop" || on_battery_saver {
-                        1.0
-                    } else {
-                        0.5
-                    };
+                    let timer_ms = compute_effective_timer_ms(
+                        &cfg.boost_profile,
+                        on_battery_saver,
+                        active_profile_now.as_ref(),
+                    );
                     if mem_tick.is_auto_during_watched_games() {
                         if let Some(exe) = active_game {
                             let desired_100ns = (timer_ms * 10_000.0).round() as u32;
@@ -332,12 +406,12 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                     }
                 }
 
-                (autopilot_engaged, game_timer_held, last_manual_seq)
+                (autopilot_state, game_timer_held, last_manual_seq)
             })
             .await;
 
             if let Ok((ap, gt, seq)) = next_flags {
-                autopilot_engaged = ap;
+                autopilot_state = ap;
                 game_timer_held = gt;
                 last_manual_seq = seq;
             }
@@ -506,4 +580,76 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{step_autopilot, AutopilotAction, AutopilotState};
+
+    #[test]
+    fn manual_disable_suppresses_autopilot_until_game_exits_or_manual_reenable() {
+        let mut st = AutopilotState::default();
+
+        // Game launches -> autopilot engages
+        let (next, act) = step_autopilot(st, true, false, false, true);
+        st = next;
+        assert_eq!(act, AutopilotAction::Engage);
+        assert!(st.engaged);
+        assert!(!st.manual_suppressed);
+
+        // User manually turns Boost OFF while game is still running -> suppressed, no re-engage
+        let (next, act) = step_autopilot(st, true, true, false, true);
+        st = next;
+        assert_eq!(act, AutopilotAction::None);
+        assert!(!st.engaged);
+        assert!(st.manual_suppressed);
+
+        // Subsequent ticks while game stays open must NOT fight the user
+        let (next, act) = step_autopilot(st, true, false, false, true);
+        st = next;
+        assert_eq!(act, AutopilotAction::None);
+        assert!(!st.engaged);
+        assert!(st.manual_suppressed);
+
+        // Game exits -> suppression clears
+        let (next, act) = step_autopilot(st, true, false, false, false);
+        st = next;
+        assert_eq!(act, AutopilotAction::None);
+        assert!(!st.manual_suppressed);
+
+        // Next game session -> autopilot engages again
+        let (next, act) = step_autopilot(st, true, false, false, true);
+        st = next;
+        assert_eq!(act, AutopilotAction::Engage);
+        assert!(st.engaged);
+
+        // Game exits while engaged -> autopilot reverts
+        let (next, act) = step_autopilot(st, true, false, true, false);
+        st = next;
+        assert_eq!(act, AutopilotAction::Revert);
+        assert!(!st.engaged);
+    }
+
+    #[test]
+    fn manual_enable_clears_suppression_without_double_engaging() {
+        let st = AutopilotState {
+            engaged: false,
+            manual_suppressed: true,
+        };
+        let (next, act) = step_autopilot(st, true, true, true, true);
+        assert_eq!(act, AutopilotAction::None);
+        assert!(!next.manual_suppressed);
+        assert!(!next.engaged);
+    }
+
+    #[test]
+    fn manual_disable_when_no_game_running_does_not_block_future_launch() {
+        let (st, act) = step_autopilot(AutopilotState::default(), true, true, false, false);
+        assert_eq!(act, AutopilotAction::None);
+        assert!(!st.manual_suppressed);
+
+        let (st, act) = step_autopilot(st, true, false, false, true);
+        assert_eq!(act, AutopilotAction::Engage);
+        assert!(st.engaged);
+    }
 }

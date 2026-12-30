@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
@@ -15,8 +15,9 @@ import {
   Sun,
   X,
 } from "lucide-react";
+import { version as PKG_VERSION } from "../../package.json";
 import { BrandMark, GitHubIcon } from "./BrandMark";
-import { APEX_EASE, registerOverlayEscape } from "./UiMotion";
+import { APEX_EASE, registerOverlayEscape, useDialogFocus } from "./UiMotion";
 import { IconButton, SegmentedControl, StatusDot } from "./ui";
 import { useLang, type AppLang } from "../lib/i18n";
 import { useTheme } from "../lib/theme";
@@ -95,11 +96,14 @@ export function Sidebar({
 }: SidebarProps) {
   const { lang, t } = useLang();
   const { mode: themeMode, material, cycleMode, cycleMaterial } = useTheme();
+  const drawerRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     if (!mobileOpen || !onCloseMobile) return;
     return registerOverlayEscape(onCloseMobile);
   }, [mobileOpen, onCloseMobile]);
+
+  useDialogFocus(Boolean(mobileOpen), drawerRef);
 
   const ThemeIcon = themeMode === "system" ? Monitor : themeMode === "dark" ? Moon : Sun;
   const themeTooltip =
@@ -156,8 +160,8 @@ export function Sidebar({
                 <span className="apex-card-title text-[14px] text-[var(--fg-primary)]" translate="no">
                   ApexCore
                 </span>
-                <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-[var(--bg-control)] border border-[var(--border-subtle)] text-[var(--fg-muted)]">
-                  {appVersion ?? "0.3.1"}
+                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-control)] border border-[var(--border-subtle)] text-[var(--fg-muted)]">
+                  {appVersion ?? PKG_VERSION}
                 </span>
               </div>
               <p className="text-[10.5px] text-[var(--fg-muted)] leading-none mt-1 truncate" translate="no">
@@ -207,7 +211,7 @@ export function Sidebar({
                           layoutId={isDrawer ? "apex-nav-pill-drawer" : "apex-nav-pill-desktop"}
                           transition={{ type: "spring", stiffness: 520, damping: 38, mass: 0.8 }}
                           aria-hidden="true"
-                          className="absolute inset-0 rounded-[7px] bg-[var(--nav-active-bg)] border border-[var(--nav-active-border)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                          className="absolute inset-0 rounded-[7px] bg-[var(--nav-active-bg)] border border-[var(--nav-active-border)] shadow-[var(--shadow-control)]"
                         />
                       )}
                       <Icon
@@ -340,9 +344,12 @@ export function Sidebar({
               className="fixed inset-0 z-[70] bg-[var(--bg-overlay)] backdrop-blur-xs md:hidden"
             />
             <motion.aside
+              ref={drawerRef}
               role="dialog"
               aria-modal="true"
               aria-label={t("Navigation menu", "Меню навигации")}
+              data-modal-active={mobileOpen ? "true" : undefined}
+              tabIndex={-1}
               initial={{ x: -240 }}
               animate={{ x: 0 }}
               exit={{ x: -240 }}

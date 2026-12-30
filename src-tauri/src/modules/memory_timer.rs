@@ -45,6 +45,7 @@ extern "system" {
 }
 
 const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
+const PDH_RETRY_COOLDOWN_SECS: u64 = 30;
 pub const KERNEL_SESSION_SUBKEY: &str =
     "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\kernel";
 
@@ -271,9 +272,11 @@ struct TimerHoldState {
 
 pub struct MemoryTimerState {
     pdh: Mutex<Option<PdhMemoryQuery>>,
+    pdh_last_retry: Mutex<Option<Instant>>,
     config_path: PathBuf,
     auto_purge: Mutex<AutoPurgeConfig>,
     last_auto_purge: Mutex<Option<Instant>>,
+    timer_op_lock: Mutex<()>,
     timer_hold: Mutex<TimerHoldState>,
     session_reclaimed_mb: AtomicU64,
 }
@@ -287,11 +290,19 @@ impl MemoryTimerState {
             .unwrap_or_default();
 
         let initial_auto_timer = auto_purge.auto_during_watched_games;
+        let initial_pdh = PdhMemoryQuery::new();
+        let initial_retry = if initial_pdh.is_none() {
+            Some(Instant::now())
+        } else {
+            None
+        };
         Self {
-            pdh: Mutex::new(PdhMemoryQuery::new()),
+            pdh: Mutex::new(initial_pdh),
+            pdh_last_retry: Mutex::new(initial_retry),
             config_path,
             auto_purge: Mutex::new(auto_purge),
             last_auto_purge: Mutex::new(None),
+            timer_op_lock: Mutex::new(()),
             timer_hold: Mutex::new(TimerHoldState {
                 os_active: false,
                 os_requested_100ns: None,
@@ -350,7 +361,22 @@ impl MemoryTimerState {
         let pagefile_used_mb = pagefile_total_mb.saturating_sub(pagefile_avail_mb);
 
         let pdh_reading = {
-            let pdh_guard = lock_or_recover(&self.pdh);
+            let mut pdh_guard = lock_or_recover(&self.pdh);
+            if pdh_guard.is_none() {
+                let should_retry = {
+                    let mut last = lock_or_recover(&self.pdh_last_retry);
+                    let due = last
+                        .map(|t| t.elapsed() >= Duration::from_secs(PDH_RETRY_COOLDOWN_SECS))
+                        .unwrap_or(true);
+                    if due {
+                        *last = Some(Instant::now());
+                    }
+                    due
+                };
+                if should_retry {
+                    *pdh_guard = PdhMemoryQuery::new();
+                }
+            }
             pdh_guard.as_ref().and_then(|q| q.read_mb())
         };
 
@@ -401,15 +427,30 @@ impl MemoryTimerState {
         cfg.free_threshold_mb = cfg.free_threshold_mb.max(128);
         cfg.cooldown_secs = cfg.cooldown_secs.max(10);
 
+        if safety.is_dry_run() {
+            safety.record_log(
+                "memory",
+                "Updated Smart Auto-Purge Guard (Dry-Run)",
+                "AutoPurgeConfig",
+                true,
+                true,
+                format!(
+                    "[SIMULATED] enabled={}, Standby > {} MB AND Free < {} MB (cooldown {}s)",
+                    cfg.enabled, cfg.standby_threshold_mb, cfg.free_threshold_mb, cfg.cooldown_secs
+                ),
+            );
+            return Ok(self.get_auto_purge_config());
+        }
+
+        self.persist_auto_purge_locked(&cfg)?;
         *lock_or_recover(&self.auto_purge) = cfg.clone();
         lock_or_recover(&self.timer_hold).auto_during_watched_games = cfg.auto_during_watched_games;
-        self.persist_auto_purge_locked(&cfg)?;
 
         safety.record_log(
             "memory",
             "Updated Smart Auto-Purge Guard",
             "AutoPurgeConfig",
-            safety.is_dry_run(),
+            false,
             true,
             format!(
                 "enabled={}, Standby > {} MB AND Free < {} MB (cooldown {}s)",
@@ -615,6 +656,13 @@ impl MemoryTimerState {
         reason: &str,
         safety: &SafetyVault,
     ) -> Result<TimerResolutionInfo, String> {
+        if !desired_ms.is_finite() || desired_ms <= 0.0 {
+            return Err(format!(
+                "Invalid desired timer resolution: {desired_ms} ms (must be finite and > 0)."
+            ));
+        }
+
+        let _op_guard = lock_or_recover(&self.timer_op_lock);
         let info = self.query_timer_resolution()?;
         let clamped_ms =
             desired_ms.clamp(info.max_ms.min(info.min_ms), info.max_ms.max(info.min_ms));
@@ -734,6 +782,7 @@ impl MemoryTimerState {
     /// Cleanly releases any active real OS `NtSetTimerResolution` hold when the application exits,
     /// enters Dry-Run mode, or when Gaming Mode / Watchdog game triggers deactivate.
     pub fn release_timer_on_exit(&self) {
+        let _op_guard = lock_or_recover(&self.timer_op_lock);
         let requested = {
             let mut hold = lock_or_recover(&self.timer_hold);
             hold.sim_active = false;
@@ -875,5 +924,43 @@ mod tests {
         assert!(!should_trigger_auto_purge(&cfg, 2048, 256));
         // High standby AND low free RAM -> true
         assert!(should_trigger_auto_purge(&cfg, 8192, 512));
+    }
+
+    #[test]
+    fn set_timer_resolution_rejects_non_finite_and_non_positive_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "apexcore_mem_nan_{}",
+            Local::now().format("%Y%m%d%H%M%S%f")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let safety = SafetyVault::with_base_dir(dir.clone());
+        let state = MemoryTimerState::new(dir.clone());
+        assert!(state
+            .set_timer_resolution(f64::NAN, true, "nan", &safety)
+            .is_err());
+        assert!(state
+            .set_timer_resolution(f64::INFINITY, true, "inf", &safety)
+            .is_err());
+        assert!(state
+            .set_timer_resolution(0.0, true, "zero", &safety)
+            .is_err());
+        assert!(state
+            .set_timer_resolution(-0.5, true, "neg", &safety)
+            .is_err());
+
+        safety.set_dry_run(true);
+        let next = AutoPurgeConfig {
+            enabled: true,
+            standby_threshold_mb: 2048,
+            free_threshold_mb: 512,
+            cooldown_secs: 30,
+            auto_during_watched_games: false,
+        };
+        let returned = state
+            .set_auto_purge_config(next, &safety)
+            .expect("dry-run auto purge config should succeed");
+        assert!(!returned.enabled);
+        assert!(!dir.join("memory_timer_config.json").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -260,9 +260,7 @@ impl DriftGuardState {
                     let actual_opt = read_registry_value_raw(*hive, subkey, value_name)
                         .ok()
                         .flatten();
-                    let matches = actual_opt
-                        .as_ref()
-                        .is_some_and(|a| reg_values_eq(a, expected));
+                    let matches = actual_opt.as_ref().is_some_and(|a| a == expected);
                     if !matches {
                         drifted.push(DriftedTweakItem {
                             id: rec.id,
@@ -395,16 +393,6 @@ impl DriftGuardState {
             reboot_required: needs_reboot,
             message: msg,
         }
-    }
-}
-
-fn reg_values_eq(a: &RegistryValueData, b: &RegistryValueData) -> bool {
-    match (a, b) {
-        (RegistryValueData::Dword(x), RegistryValueData::Dword(y)) => x == y,
-        (RegistryValueData::Qword(x), RegistryValueData::Qword(y)) => x == y,
-        (RegistryValueData::String(x), RegistryValueData::String(y)) => x == y,
-        (RegistryValueData::Binary(x), RegistryValueData::Binary(y)) => x == y,
-        _ => false,
     }
 }
 

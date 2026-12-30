@@ -36,15 +36,26 @@ jobs:
       - name: Install Frontend Dependencies
         run: npm ci
 
-      - name: Verify Tag Matches tauri.conf.json Version
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Verify Tag Matches Manifest Versions
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}".TrimStart("v")
           $confVer = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ($tag -ne $confVer) {
-            throw "Tag version ($tag) does not match tauri.conf.json version ($confVer)"
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $cargoRaw = Get-Content src-tauri/Cargo.toml -Raw
+          if ($cargoRaw -notmatch '(?ms)^\[package\]\s*.*?^\s*version\s*=\s*"([^"]+)"') {
+            throw "Could not parse [package] version from src-tauri/Cargo.toml"
           }
+          $cargoVer = $Matches[1]
+          if ($confVer -ne $cargoVer -or $confVer -ne $pkgVer) {
+            throw "Manifest version mismatch: tauri.conf.json=$confVer, Cargo.toml=$cargoVer, package.json=$pkgVer"
+          }
+          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}".TrimStart("v")
+            if ($tag -ne $confVer) {
+              throw "Tag version ($tag) does not match manifest versions (tauri.conf.json=$confVer, Cargo.toml=$cargoVer, package.json=$pkgVer)"
+            }
+          }
+          Write-Host "Verified manifest version parity: $confVer"
 
       - name: Frontend Typecheck
         run: npm run typecheck
@@ -52,44 +63,78 @@ jobs:
       - name: Rust Unit Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Build Tauri Bundle
-        run: npm run tauri -- build --target x86_64-pc-windows-msvc
-
-      - name: Optional Authenticode Signing
+      - name: Prepare Optional Authenticode Signing
         shell: pwsh
         env:
           WINDOWS_SIGN_PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_B64 }}
-          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_B64)) {
             Write-Host "Skipping Authenticode signing (WINDOWS_SIGN_PFX_B64 secret not configured)."
             exit 0
           }
           $pfxPath = Join-Path $env:RUNNER_TEMP "apexcore-codesign.pfx"
-          try {
-            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_B64))
-            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
-              Where-Object { $_.FullName -like "*\x64\signtool.exe" } |
-              Sort-Object FullName -Descending |
-              Select-Object -First 1 -ExpandProperty FullName
-            if (-not $signtool) {
-              throw "signtool.exe not found on runner"
-            }
-            $targets = @(
-              Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue
-              Get-ChildItem "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue
-              Get-Item "src-tauri/target/x86_64-pc-windows-msvc/release/ApexCore.exe" -ErrorAction SilentlyContinue
-            ) | Where-Object { $_ -ne $null }
-            foreach ($file in $targets) {
-              Write-Host "Signing $($file.FullName)"
-              & $signtool sign /f $pfxPath /p $env:WINDOWS_SIGN_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $file.FullName
-              if ($LASTEXITCODE -ne 0) {
-                throw "signtool failed for $($file.FullName)"
+          $signScript = Join-Path $env:RUNNER_TEMP "apexcore-sign.ps1"
+          $signConf = Join-Path $env:RUNNER_TEMP "tauri.sign.conf.json"
+
+          [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_SIGN_PFX_B64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\x64\signtool.exe" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found on runner"
+          }
+
+          $helperBody = @'
+          param([Parameter(Mandatory=$true)][string]$FilePath)
+          $ErrorActionPreference = "Stop"
+          Write-Host "Signing $FilePath"
+          & $env:APEXCORE_SIGNTOOL sign /f $env:APEXCORE_SIGN_PFX /p $env:WINDOWS_SIGN_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $FilePath
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool failed with exit code $LASTEXITCODE for $FilePath"
+          }
+          '@
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($signScript, $helperBody, $utf8NoBom)
+
+          $overrideObj = @{
+            bundle = @{
+              windows = @{
+                signCommand = @{
+                  cmd = "pwsh"
+                  args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $signScript, "%1")
+                }
               }
             }
-          } finally {
-            if (Test-Path $pfxPath) {
-              Remove-Item -Force $pfxPath
+          }
+          [System.IO.File]::WriteAllText($signConf, ($overrideObj | ConvertTo-Json -Depth 6), $utf8NoBom)
+
+          "APEXCORE_SIGN_PFX=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "APEXCORE_SIGNTOOL=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "APEXCORE_SIGN_CONFIG=$signConf" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build Tauri Bundle
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:APEXCORE_SIGN_CONFIG) -and (Test-Path $env:APEXCORE_SIGN_CONFIG)) {
+            npm run tauri -- build --target x86_64-pc-windows-msvc --config "$env:APEXCORE_SIGN_CONFIG"
+          } else {
+            npm run tauri -- build --target x86_64-pc-windows-msvc
+          }
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Cleanup Temporary Signing Files
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($f in @("apexcore-codesign.pfx", "apexcore-sign.ps1", "tauri.sign.conf.json")) {
+            $p = Join-Path $env:RUNNER_TEMP $f
+            if (Test-Path $p) {
+              Remove-Item -Force $p
             }
           }
 
@@ -103,16 +148,7 @@ jobs:
           if (Test-Path $portable) {
             Copy-Item $portable "release-artifacts/ApexCore-portable-x64.exe"
           }
-          $sums = @()
-          Get-ChildItem release-artifacts -File | Where-Object { $_.Extension -ne ".sha256" -and $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)" | Out-File -Encoding ascii "$($_.FullName).sha256"
-            $sums += "$hash  $($_.Name)"
-          }
-          $sums | Out-File -Encoding ascii "release-artifacts/SHA256SUMS.txt"
-          if ((Get-Item "release-artifacts/SHA256SUMS.txt").Length -lt 64) {
-            throw "SHA256SUMS.txt is empty"
-          }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/generate-sha256sums.ps1 -ArtifactsDir release-artifacts
           Get-ChildItem release-artifacts
 
       - name: Create Draft Release with Installers & Checksums

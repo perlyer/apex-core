@@ -1,3 +1,5 @@
+import { useId } from "react";
+
 interface BrandMarkProps {
   size?: number;
   boostActive?: boolean;
@@ -9,7 +11,9 @@ export function BrandMark({
   boostActive = false,
   className = "",
 }: BrandMarkProps) {
-  const accentTop = boostActive ? "#34d399" : "var(--accent-top)";
+  const rawId = useId();
+  const gradId = `apex-core-die-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const accentTop = boostActive ? "var(--status-ok-text)" : "var(--accent-top)";
   const accentBottom = boostActive ? "var(--status-ok)" : "var(--accent)";
 
   return (
@@ -23,7 +27,7 @@ export function BrandMark({
         aria-hidden="true"
       >
         <defs>
-          <linearGradient id="apex-core-die" x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={accentTop} />
             <stop offset="100%" stopColor={accentBottom} />
           </linearGradient>
@@ -43,7 +47,7 @@ export function BrandMark({
           width="10"
           height="10"
           rx="2.4"
-          fill="url(#apex-core-die)"
+          fill={`url(#${gradId})`}
         />
         <rect
           x="2.5"

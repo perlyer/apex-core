@@ -362,7 +362,7 @@ export function CommandPalette({
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-lg max-h-[calc(100dvh-2rem)] flex flex-col rounded-xl apex-elevated overflow-hidden focus:outline-none"
           >
-            <div className="flex items-center gap-2.5 border-b border-[var(--border-default)] px-3.5 py-2.5 shrink-0">
+            <div className="flex items-center gap-2.5 border-b border-[var(--border-default)] px-3.5 py-2.5 shrink-0 transition-colors focus-within:border-[var(--accent)] focus-within:shadow-[inset_0_-1px_0_0_var(--accent)] focus-within:bg-[var(--bg-control)]/40">
               <Search className="h-4 w-4 text-[var(--fg-muted)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
               <input
                 type="text"
@@ -380,54 +380,64 @@ export function CommandPalette({
               </kbd>
             </div>
 
-            <div role="listbox" className="max-h-80 overflow-y-auto overscroll-contain p-1.5 space-y-2">
+            <div
+              role="listbox"
+              aria-label={t("Commands", "Команды")}
+              className="max-h-80 overflow-y-auto overscroll-contain p-1.5 space-y-2"
+            >
               {grouped.length === 0 ? (
                 <div className="py-8 text-center text-xs text-[var(--fg-muted)]">
                   {t("No matching commands.", "Команды не найдены.")}
                 </div>
               ) : (
-                grouped.map((section) => (
-                  <div key={section.key}>
-                    <div className="px-2.5 py-1 apex-micro-badge text-[var(--fg-muted)]">
-                      {isEn ? section.titleEn : section.titleRu}
+                grouped.map((section) => {
+                  const groupHeadingId = `command-palette-group-${section.key}`;
+                  return (
+                    <div key={section.key} role="group" aria-labelledby={groupHeadingId}>
+                      <div
+                        id={groupHeadingId}
+                        className="px-2.5 py-1 apex-micro-badge text-[var(--fg-muted)]"
+                      >
+                        {isEn ? section.titleEn : section.titleRu}
+                      </div>
+                      <div className="space-y-0.5">
+                        {section.items.map(({ action, flatIndex }) => {
+                          const selected = flatIndex === activeIdx;
+                          return (
+                            <button
+                              key={action.id}
+                              role="option"
+                              aria-selected={selected}
+                              ref={(el) => {
+                                itemRefs.current[flatIndex] = el;
+                              }}
+                              type="button"
+                              onMouseEnter={() => setActiveIdx(flatIndex)}
+                              onFocus={() => setActiveIdx(flatIndex)}
+                              onClick={() => {
+                                action.run();
+                                onClose();
+                              }}
+                              className={`w-full flex items-center justify-between gap-3 rounded-[7px] px-2.5 py-2 text-left text-xs ${
+                                selected
+                                  ? "bg-[var(--nav-active-bg)] text-[var(--fg-primary)] font-medium"
+                                  : "text-[var(--fg-secondary)] hover:bg-[var(--bg-control)] hover:text-[var(--fg-primary)]"
+                              }`}
+                            >
+                              <span className="inline-flex items-center gap-2.5 min-w-0">
+                                <ActionIcon kind={action.icon} />
+                                <span className="truncate">{isEn ? action.labelEn : action.labelRu}</span>
+                              </span>
+                              {action.active && (
+                                <Check className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" strokeWidth={2} aria-hidden="true" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
-                    <div className="space-y-0.5">
-                      {section.items.map(({ action, flatIndex }) => {
-                        const selected = flatIndex === activeIdx;
-                        return (
-                          <button
-                            key={action.id}
-                            role="option"
-                            aria-selected={selected}
-                            ref={(el) => {
-                              itemRefs.current[flatIndex] = el;
-                            }}
-                            type="button"
-                            onMouseEnter={() => setActiveIdx(flatIndex)}
-                            onFocus={() => setActiveIdx(flatIndex)}
-                            onClick={() => {
-                              action.run();
-                              onClose();
-                            }}
-                            className={`w-full flex items-center justify-between gap-3 rounded-[7px] px-2.5 py-2 text-left text-xs ${
-                              selected
-                                ? "bg-[var(--nav-active-bg)] text-[var(--fg-primary)] font-medium"
-                                : "text-[var(--fg-secondary)] hover:bg-[var(--bg-control)] hover:text-[var(--fg-primary)]"
-                            }`}
-                          >
-                            <span className="inline-flex items-center gap-2.5 min-w-0">
-                              <ActionIcon kind={action.icon} />
-                              <span className="truncate">{isEn ? action.labelEn : action.labelRu}</span>
-                            </span>
-                            {action.active && (
-                              <Check className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" strokeWidth={2} aria-hidden="true" />
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 

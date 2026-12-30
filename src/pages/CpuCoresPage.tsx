@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -18,12 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
-import {
-  APEX_EASE,
-  AnimatedBanner,
-  ToggleSwitch,
-  registerOverlayEscape,
-} from "../components/UiMotion";
+import { APEX_EASE, AnimatedBanner, ToggleSwitch } from "../components/UiMotion";
 import {
   Badge,
   Button,
@@ -36,6 +31,7 @@ import {
   StatusDot,
   Tabs,
 } from "../components/ui";
+import { useAnchoredPopover } from "../components/ui/useAnchoredPopover";
 import { useLang } from "../lib/i18n";
 import type {
   CpuTopology,
@@ -118,16 +114,27 @@ export function CpuCoresPage({
   const [appTab, setAppTab] = useState<AppFilterTab>("all");
   const [feedback, setFeedback] = useState<string | null>(null);
   const [scanningGames, setScanningGames] = useState(false);
+  const [savingRule, setSavingRule] = useState(false);
+  const [deletingRuleId, setDeletingRuleId] = useState<string | null>(null);
   const [openMenuApp, setOpenMenuApp] = useState<{ exeName: string; name: string } | null>(null);
-  const [menuPos, setMenuPos] = useState<{
-    top: number;
-    left: number;
-    width: number;
-    maxHeight: number;
-  }>({ top: 0, left: 0, width: 224, maxHeight: 280 });
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const menuPortalRef = useRef<HTMLDivElement | null>(null);
   const [hoveredDpcIdx, setHoveredDpcIdx] = useState<number | null>(null);
+
+  const closeMenu = useCallback(() => setOpenMenuApp(null), []);
+
+  const handleSubTabChange = useCallback((next: CpuSubTab) => {
+    if (next !== "watchdog") {
+      setOpenMenuApp(null);
+    }
+    setSubTab(next);
+  }, []);
+
+  useEffect(() => {
+    if (subTab !== "watchdog" && openMenuApp !== null) {
+      setOpenMenuApp(null);
+    }
+  }, [subTab, openMenuApp]);
 
   useEffect(() => {
     const count = topology?.logical_threads_count ?? 0;
@@ -162,66 +169,20 @@ export function CpuCoresPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const closeMenuAndRestoreFocus = useCallback(() => {
-    setOpenMenuApp(null);
-    menuTriggerRef.current?.focus();
-  }, []);
-
-  const repositionMenu = useCallback(() => {
-    const btn = menuTriggerRef.current;
-    if (!btn) return;
-    const rect = btn.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    if (rect.bottom < 0 || rect.top > vh) {
-      setOpenMenuApp(null);
-      return;
-    }
-    const margin = 12;
-    const width = Math.min(224, Math.max(180, vw - margin * 2));
-    const maxHeight = Math.max(140, vh - margin * 2);
-    const menuH = Math.min(menuPortalRef.current?.offsetHeight ?? 200, maxHeight);
-    const left = Math.max(margin, Math.min(rect.right - width, vw - width - margin));
-    const spaceBelow = vh - rect.bottom - margin;
-    const spaceAbove = rect.top - margin;
-    const openAbove = spaceBelow < menuH && spaceAbove > spaceBelow;
-    const rawTop = openAbove ? rect.top - menuH - 6 : rect.bottom + 6;
-    const top = Math.max(margin, Math.min(rawTop, Math.max(margin, vh - menuH - margin)));
-    setMenuPos({ top, left, width, maxHeight });
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!openMenuApp) return;
-    repositionMenu();
-    const raf = requestAnimationFrame(repositionMenu);
-    return () => cancelAnimationFrame(raf);
-  }, [openMenuApp, repositionMenu]);
-
-  useEffect(() => {
-    if (!openMenuApp) return;
-    const unregisterEsc = registerOverlayEscape(closeMenuAndRestoreFocus);
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (menuTriggerRef.current?.contains(target)) return;
-      if (menuPortalRef.current?.contains(target)) return;
-      setOpenMenuApp(null);
-    };
-    const onScroll = (e: Event) => {
-      if (menuPortalRef.current && e.target instanceof Node && menuPortalRef.current.contains(e.target)) {
-        return;
-      }
-      repositionMenu();
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("resize", repositionMenu);
-    window.addEventListener("scroll", onScroll, true);
-    return () => {
-      unregisterEsc();
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("resize", repositionMenu);
-      window.removeEventListener("scroll", onScroll, true);
-    };
-  }, [openMenuApp, closeMenuAndRestoreFocus, repositionMenu]);
+  const menuActive = Boolean(openMenuApp) && subTab === "watchdog";
+  const { coords: menuPos } = useAnchoredPopover({
+    open: menuActive,
+    onClose: closeMenu,
+    anchorRef: menuTriggerRef,
+    popoverRef: menuPortalRef,
+    maxWidth: 224,
+    minWidth: 180,
+    defaultHeight: 200,
+    avoidSidebar: false,
+    closeOnOutsideScroll: false,
+    closeWhenAnchorOffscreen: true,
+    menuNavigation: true,
+  });
 
   const ruleByExe = useMemo(() => {
     const map = new Map<string, WatchdogRule>();
@@ -316,6 +277,8 @@ export function CpuCoresPage({
     preset: WatchdogPreset,
     timerFlag: boolean
   ) {
+    if (savingRule) return;
+    setSavingRule(true);
     const existing = ruleByExe.get(exeName.toLowerCase());
     try {
       await onSaveRule({
@@ -344,6 +307,8 @@ export function CpuCoresPage({
     } catch (err) {
       setOpenMenuApp(null);
       setFeedback(t(`Failed to save rule: ${String(err)}`, `Ошибка сохранения правила: ${String(err)}`));
+    } finally {
+      setSavingRule(false);
     }
   }
 
@@ -413,7 +378,7 @@ export function CpuCoresPage({
 
   async function handleAddRule(e: React.FormEvent) {
     e.preventDefault();
-    if (!exeInput.trim()) return;
+    if (savingRule || !exeInput.trim()) return;
     const preset = buildCurrentPreset();
     if (!preset) {
       setFeedback(
@@ -437,6 +402,7 @@ export function CpuCoresPage({
       offload_background:
         offloadOverride === "on" ? true : offloadOverride === "off" ? false : null,
     };
+    setSavingRule(true);
     try {
       await onSaveRule(rule);
       setFeedback(
@@ -453,6 +419,18 @@ export function CpuCoresPage({
       setFeedback(
         t(`Failed to save rule: ${String(err)}`, `Ошибка сохранения правила: ${String(err)}`)
       );
+    } finally {
+      setSavingRule(false);
+    }
+  }
+
+  async function handleDeleteRuleClick(ruleId: string) {
+    if (deletingRuleId !== null) return;
+    setDeletingRuleId(ruleId);
+    try {
+      await onDeleteRule(ruleId);
+    } finally {
+      setDeletingRuleId(null);
     }
   }
 
@@ -578,6 +556,7 @@ export function CpuCoresPage({
                   </span>
                   <svg
                     viewBox="0 0 120 24"
+                    aria-hidden="true"
                     className="w-24 h-5 overflow-visible cursor-crosshair shrink-0"
                     onMouseMove={(e) => {
                       const rect = e.currentTarget.getBoundingClientRect();
@@ -671,7 +650,7 @@ export function CpuCoresPage({
       </AnimatedBanner>
 
       {/* Sub-tabs: Topology & Core Matrix vs Watchdog & Games */}
-      <Tabs value={subTab} onValueChange={setSubTab}>
+      <Tabs value={subTab} onValueChange={handleSubTabChange}>
         <Tabs.List ariaLabel={t("CPU sections", "Разделы CPU")}>
           <Tabs.Trigger
             value="topology"
@@ -1033,15 +1012,20 @@ export function CpuCoresPage({
                         <div className="flex items-center gap-1 shrink-0">
                           <ToggleSwitch
                             checked={rule.enabled}
+                            disabled={savingRule}
                             onChange={(next) => {
-                              void onSaveRule({ ...rule, enabled: next }).catch((err) =>
-                                setFeedback(
-                                  t(
-                                    `Failed to update rule: ${String(err)}`,
-                                    `Ошибка обновления правила: ${String(err)}`
+                              if (savingRule) return;
+                              setSavingRule(true);
+                              void onSaveRule({ ...rule, enabled: next })
+                                .catch((err) =>
+                                  setFeedback(
+                                    t(
+                                      `Failed to update rule: ${String(err)}`,
+                                      `Ошибка обновления правила: ${String(err)}`
+                                    )
                                   )
                                 )
-                              );
+                                .finally(() => setSavingRule(false));
                             }}
                             accent="accent"
                             ariaLabel={t(
@@ -1061,7 +1045,8 @@ export function CpuCoresPage({
                           <IconButton
                             variant="ghost"
                             size="xs"
-                            onClick={() => void onDeleteRule(rule.id)}
+                            disabled={deletingRuleId !== null}
+                            onClick={() => void handleDeleteRuleClick(rule.id)}
                             aria-label={t(`Delete rule ${rule.exe_name}`, `Удалить правило ${rule.exe_name}`)}
                             title={t("Delete rule", "Удалить правило")}
                           >
@@ -1224,9 +1209,9 @@ export function CpuCoresPage({
                   </Select>
                 </div>
 
-                <Button type="submit" variant="primary" size="sm" className="w-full">
+                <Button type="submit" variant="primary" size="sm" disabled={savingRule} className="w-full">
                   <Plus className="h-3.5 w-3.5" strokeWidth={1.7} aria-hidden="true" />
-                  <span>{t("Save Rule", "Сохранить правило")}</span>
+                  <span>{savingRule ? t("Saving…", "Сохранение…") : t("Save Rule", "Сохранить правило")}</span>
                 </Button>
               </form>
             </Card>
@@ -1406,13 +1391,15 @@ export function CpuCoresPage({
                 )}
               </div>
 
-              {openMenuApp &&
+              {menuActive &&
+                openMenuApp &&
                 typeof document !== "undefined" &&
                 createPortal(
                   <div
                     ref={menuPortalRef}
                     role="menu"
                     aria-label={t(`Preset menu for ${openMenuApp.name}`, `Пресеты для ${openMenuApp.name}`)}
+                    tabIndex={-1}
                     style={{
                       position: "fixed",
                       top: menuPos.top,

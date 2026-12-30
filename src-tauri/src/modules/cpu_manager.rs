@@ -1,6 +1,6 @@
 use crate::modules::safety_vault::{
-    lock_or_recover, read_registry_value_raw, write_json_atomic, RegistryHive, RegistryValueData,
-    SafetyVault,
+    lock_or_recover, nt_query_system_information, read_registry_value_raw, write_json_atomic,
+    RegistryHive, RegistryValueData, SafetyVault,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, MAX_PATH, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -23,9 +24,10 @@ use windows::Win32::System::SystemInformation::{
     PROCESSOR_RELATIONSHIP, SYSTEM_CPU_SET_INFORMATION, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows::Win32::System::Threading::{
-    GetPriorityClass, GetProcessAffinityMask, OpenProcess, SetPriorityClass,
-    SetProcessAffinityMask, SetProcessDefaultCpuSets, ABOVE_NORMAL_PRIORITY_CLASS,
-    BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    GetPriorityClass, GetProcessAffinityMask, OpenProcess, QueryFullProcessImageNameW,
+    SetPriorityClass, SetProcessAffinityMask, SetProcessDefaultCpuSets,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+    IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, REALTIME_PRIORITY_CLASS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -195,8 +197,114 @@ fn is_faceit_ac_running(procs: &[RunningProcessInfo]) -> bool {
     })
 }
 
+fn is_faceit_ac_running_live() -> bool {
+    let mut found = false;
+    let _ = for_each_toolhelp_process(|_pid, _threads, name| {
+        let l = name.to_ascii_lowercase();
+        if l == "faceitservice.exe" || l == "faceitclient.exe" {
+            found = true;
+        }
+    });
+    found
+}
+
 fn is_protected_in_context(exe: &str, faceit_running: bool) -> bool {
     is_anticheat_protected_exe(exe) || (faceit_running && exe.eq_ignore_ascii_case("cs2.exe"))
+}
+
+pub fn validate_manual_preset_target(
+    requested_exe: &str,
+    live_exe: &str,
+    faceit_running: bool,
+) -> Result<(), String> {
+    if is_protected_in_context(requested_exe, faceit_running)
+        || is_protected_in_context(live_exe, faceit_running)
+    {
+        return Err(format!(
+            "Anti-Cheat Safe: skipped OpenProcess write on protected process {live_exe}."
+        ));
+    }
+    if !live_exe.eq_ignore_ascii_case(requested_exe.trim()) {
+        return Err(format!(
+            "Process mismatch: PID now belongs to '{live_exe}' instead of '{}'. Refresh process list and retry.",
+            requested_exe.trim()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+    if pid <= 4 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        );
+        let _ = CloseHandle(handle);
+        if ok.is_ok() && size > 0 {
+            let full = String::from_utf16_lossy(&buf[..size as usize]);
+            Some(PathBuf::from(full))
+        } else {
+            None
+        }
+    }
+}
+
+struct ToolhelpSnapshotGuard(HANDLE);
+
+impl Drop for ToolhelpSnapshotGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Shared Win32 Toolhelp32 process iterator with RAII `CloseHandle` cleanup.
+pub(crate) fn for_each_toolhelp_process<F>(mut visitor: F) -> Result<(), String>
+where
+    F: FnMut(u32, u32, String),
+{
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            .map_err(|e| format!("CreateToolhelp32Snapshot failed: {e}"))?;
+        let _guard = ToolhelpSnapshotGuard(snapshot);
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let pid = entry.th32ProcessID;
+                if pid > 4 {
+                    let raw_name = &entry.szExeFile;
+                    let len = raw_name
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(raw_name.len())
+                        .min(MAX_PATH as usize);
+                    let name = String::from_utf16_lossy(&raw_name[..len]);
+                    visitor(pid, entry.cntThreads, name);
+                }
+
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn is_streamer_protected_exe(exe_name: &str) -> bool {
@@ -325,13 +433,13 @@ fn detect_foreground_fullscreen_pid() -> Option<u32> {
         if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
             return None;
         }
-        let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
-        let mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        let mon_w = (mi.rcMonitor.right as i64) - (mi.rcMonitor.left as i64);
+        let mon_h = (mi.rcMonitor.bottom as i64) - (mi.rcMonitor.top as i64);
         if mon_w <= 0 || mon_h <= 0 {
             return None;
         }
-        let win_w = rect.right - rect.left;
-        let win_h = rect.bottom - rect.top;
+        let win_w = (rect.right as i64) - (rect.left as i64);
+        let win_h = (rect.bottom as i64) - (rect.top as i64);
         if win_w * 100 >= mon_w * 95 && win_h * 100 >= mon_h * 95 {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -341,16 +449,6 @@ fn detect_foreground_fullscreen_pid() -> Option<u32> {
         }
         None
     }
-}
-
-#[link(name = "ntdll")]
-extern "system" {
-    fn NtQuerySystemInformation(
-        system_information_class: u32,
-        system_information: *mut c_void,
-        system_information_length: u32,
-        return_length: *mut u32,
-    ) -> i32;
 }
 
 const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS: u32 = 8;
@@ -390,6 +488,8 @@ pub struct LogicalThreadInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhysicalCoreInfo {
+    #[serde(default)]
+    pub group: u16,
     pub core_index: u8,
     #[serde(default)]
     pub display_index: usize,
@@ -752,16 +852,35 @@ impl CpuManagerState {
         }
 
         let mut rules = lock_or_recover(&self.rules);
-        if let Some(existing) = rules
+        let mut next_rules = rules.clone();
+        if let Some(existing) = next_rules
             .iter_mut()
             .find(|r| r.id == rule.id || r.exe_name.eq_ignore_ascii_case(&rule.exe_name))
         {
             rule.id = existing.id.clone();
             *existing = rule.clone();
         } else {
-            rules.push(rule.clone());
+            next_rules.push(rule.clone());
         }
-        self.save_rules_locked(&rules)?;
+
+        if safety.is_dry_run() {
+            safety.record_log(
+                "cpu",
+                "Saved Watchdog Rule (Dry-Run)",
+                &rule.exe_name,
+                true,
+                true,
+                format!(
+                    "[SIMULATED] Preset: {} (enabled={}) — watchdog_rules.json untouched",
+                    rule.preset.label(),
+                    rule.enabled
+                ),
+            );
+            return Ok(rules.clone());
+        }
+
+        self.save_rules_locked(&next_rules)?;
+        *rules = next_rules.clone();
         // Clear applied PID cache so updated rule applies immediately
         lock_or_recover(&self.applied_pids).clear();
 
@@ -769,11 +888,11 @@ impl CpuManagerState {
             "cpu",
             "Saved Watchdog Rule",
             &rule.exe_name,
-            safety.is_dry_run(),
+            false,
             true,
             format!("Preset: {} (enabled={})", rule.preset.label(), rule.enabled),
         );
-        Ok(rules.clone())
+        Ok(next_rules)
     }
 
     pub fn delete_rule(
@@ -782,17 +901,31 @@ impl CpuManagerState {
         safety: &SafetyVault,
     ) -> Result<Vec<WatchdogRule>, String> {
         let mut rules = lock_or_recover(&self.rules);
-        rules.retain(|r| r.id != rule_id);
-        self.save_rules_locked(&rules)?;
+        if safety.is_dry_run() {
+            safety.record_log(
+                "cpu",
+                "Deleted Watchdog Rule (Dry-Run)",
+                rule_id,
+                true,
+                true,
+                "[SIMULATED] Would remove rule from watchdog_rules.json".to_string(),
+            );
+            return Ok(rules.clone());
+        }
+
+        let mut next_rules = rules.clone();
+        next_rules.retain(|r| r.id != rule_id);
+        self.save_rules_locked(&next_rules)?;
+        *rules = next_rules.clone();
         safety.record_log(
             "cpu",
             "Deleted Watchdog Rule",
             rule_id,
-            safety.is_dry_run(),
+            false,
             true,
             "Removed rule from watchdog_rules.json".to_string(),
         );
-        Ok(rules.clone())
+        Ok(next_rules)
     }
 
     pub fn replace_all_rules(
@@ -821,15 +954,30 @@ impl CpuManagerState {
         }
 
         let mut rules = lock_or_recover(&self.rules);
+        if safety.is_dry_run() {
+            safety.record_log(
+                "cpu",
+                "Imported Watchdog Rules (Dry-Run)",
+                "watchdog_rules.json",
+                true,
+                true,
+                format!(
+                    "[SIMULATED] Would load {} rule(s) from imported profile bundle",
+                    sanitized.len()
+                ),
+            );
+            return Ok(rules.clone());
+        }
+
+        self.save_rules_locked(&sanitized)?;
         *rules = sanitized.clone();
-        self.save_rules_locked(&rules)?;
         lock_or_recover(&self.applied_pids).clear();
 
         safety.record_log(
             "cpu",
             "Imported Watchdog Rules",
             "watchdog_rules.json",
-            safety.is_dry_run(),
+            false,
             true,
             format!(
                 "Loaded {} rule(s) from imported profile bundle",
@@ -1063,7 +1211,7 @@ impl CpuManagerState {
                 let mut mods = lock_or_recover(&self.modified_pids);
                 let bg_pids: Vec<u32> = mods
                     .iter()
-                    .filter(|(_, s)| !s.is_game)
+                    .filter(|(_, s)| !s.is_game && !s.manual)
                     .map(|(pid, _)| *pid)
                     .collect();
                 bg_pids
@@ -1385,7 +1533,8 @@ impl CpuManagerState {
         preset: &WatchdogPreset,
         safety: &SafetyVault,
     ) -> Result<String, String> {
-        if is_anticheat_protected_exe(exe_name) {
+        let faceit_running = is_faceit_ac_running_live();
+        if is_protected_in_context(exe_name, faceit_running) {
             let msg = format!(
                 "Anti-Cheat Safe: skipped OpenProcess write on protected process {exe_name} (PID {pid})."
             );
@@ -1399,9 +1548,37 @@ impl CpuManagerState {
             );
             return Err(msg);
         }
+
+        let effective_exe = if !safety.is_dry_run() {
+            let Some(live_path) = query_process_image_path(pid) else {
+                return Err(format!(
+                    "Process PID {pid} ({exe_name}) exited or cannot be inspected read-only."
+                ));
+            };
+            let live_exe = live_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if let Err(err) = validate_manual_preset_target(exe_name, &live_exe, faceit_running) {
+                safety.record_log(
+                    "cpu",
+                    "Anti-Cheat Safe (Skipped OpenProcess Write)",
+                    &format!("PID {pid} ({live_exe})"),
+                    false,
+                    true,
+                    err.clone(),
+                );
+                return Err(err);
+            }
+            live_exe
+        } else {
+            exe_name.to_string()
+        };
+
         let topo = self.get_topology();
         let is_game = !matches!(preset, WatchdogPreset::BackgroundOffload);
-        match apply_process_rule_capturing(pid, exe_name, preset, &topo, safety, is_game) {
+        match apply_process_rule_capturing(pid, &effective_exe, preset, &topo, safety, is_game) {
             Ok((msg, orig)) => {
                 if !safety.is_dry_run() {
                     let mut mods = lock_or_recover(&self.modified_pids);
@@ -1561,7 +1738,7 @@ pub fn scan_cpu_topology() -> Result<CpuTopology, String> {
     }
 
     let mut cores = Vec::with_capacity(grouped.len());
-    for ((_group, core_idx), mut threads) in grouped {
+    for ((group, core_idx), mut threads) in grouped {
         threads.sort_by_key(|t| t.logical_index);
         for (pos, t) in threads.iter_mut().enumerate() {
             t.is_smt = pos > 0;
@@ -1580,6 +1757,7 @@ pub fn scan_cpu_topology() -> Result<CpuTopology, String> {
             .unwrap_or_default();
 
         cores.push(PhysicalCoreInfo {
+            group,
             core_index: core_idx,
             display_index: 0,
             core_kind,
@@ -1597,13 +1775,14 @@ pub fn scan_cpu_topology() -> Result<CpuTopology, String> {
         });
     }
 
-    // Rank physical cores descending by (efficiency_class, scheduling_class), tie-break ascending core_index
+    // Rank physical cores descending by (efficiency_class, scheduling_class), tie-break ascending (group, core_index)
     let mut rank_order: Vec<usize> = (0..cores.len()).collect();
     rank_order.sort_by(|&a, &b| {
         cores[b]
             .efficiency_class
             .cmp(&cores[a].efficiency_class)
             .then_with(|| cores[b].scheduling_class.cmp(&cores[a].scheduling_class))
+            .then_with(|| cores[a].group.cmp(&cores[b].group))
             .then_with(|| cores[a].core_index.cmp(&cores[b].core_index))
     });
 
@@ -1616,37 +1795,15 @@ pub fn scan_cpu_topology() -> Result<CpuTopology, String> {
         }
     }
 
-    // Re-sort physical cores in physical core_index order and assign sequential display indices
-    cores.sort_by_key(|c| c.core_index);
+    // Re-sort physical cores in (group, core_index) order and assign sequential display indices
+    cores.sort_by_key(|c| (c.group, c.core_index));
     for (idx, core) in cores.iter_mut().enumerate() {
         core.display_index = idx;
     }
 
-    // Group into CCD / L3 domains and detect asymmetric 3D V-Cache CCD (AMD Dual-CCD X3D)
-    let mut ccd_map: BTreeMap<u8, (u32, Vec<u8>)> = BTreeMap::new();
-    for core in &cores {
-        let entry = ccd_map
-            .entry(core.ccd_index)
-            .or_insert((core.l3_cache_kb, Vec::new()));
-        entry.0 = entry.0.max(core.l3_cache_kb);
-        entry.1.push(core.core_index);
-    }
-
-    let min_l3 = ccd_map.values().map(|(l3, _)| *l3).min().unwrap_or(0);
-    let max_l3 = ccd_map.values().map(|(l3, _)| *l3).max().unwrap_or(0);
-    let asymmetric_vcache = ccd_map.len() >= 2 && min_l3 > 0 && max_l3 >= min_l3.saturating_mul(2);
-
-    let ccd_domains: Vec<CcdDomain> = ccd_map
-        .into_iter()
-        .map(|(id, (l3_cache_kb, core_indices))| CcdDomain {
-            id,
-            l3_cache_kb,
-            core_indices,
-            is_vcache: asymmetric_vcache && l3_cache_kb == max_l3,
-        })
-        .collect();
-
-    let vcache_ccd_id = ccd_domains.iter().find(|d| d.is_vcache).map(|d| d.id);
+    // Group into CCD / L3 domains keyed by (group, raw_llc_index) so >64-thread multi-group CPUs
+    // never collide across processor groups, and detect asymmetric 3D V-Cache CCD (Dual-CCD X3D).
+    let (ccd_domains, vcache_ccd_id) = build_ccd_domains(&mut cores);
     let has_vcache_ccd = vcache_ccd_id.is_some();
 
     let p_core_count = cores
@@ -1675,6 +1832,45 @@ pub fn scan_cpu_topology() -> Result<CpuTopology, String> {
         ccd_domains,
         cores,
     })
+}
+
+fn build_ccd_domains(cores: &mut [PhysicalCoreInfo]) -> (Vec<CcdDomain>, Option<u8>) {
+    let mut key_to_domain_id: BTreeMap<(u16, u8), u8> = BTreeMap::new();
+    for core in cores.iter() {
+        let next_id = key_to_domain_id.len().min(u8::MAX as usize) as u8;
+        key_to_domain_id
+            .entry((core.group, core.ccd_index))
+            .or_insert(next_id);
+    }
+
+    let mut ccd_map: BTreeMap<u8, (u32, Vec<u8>)> = BTreeMap::new();
+    for core in cores.iter_mut() {
+        let domain_id = *key_to_domain_id
+            .get(&(core.group, core.ccd_index))
+            .unwrap_or(&core.ccd_index);
+        core.ccd_index = domain_id;
+        let entry = ccd_map
+            .entry(domain_id)
+            .or_insert((core.l3_cache_kb, Vec::new()));
+        entry.0 = entry.0.max(core.l3_cache_kb);
+        entry.1.push(core.core_index);
+    }
+
+    let min_l3 = ccd_map.values().map(|(l3, _)| *l3).min().unwrap_or(0);
+    let max_l3 = ccd_map.values().map(|(l3, _)| *l3).max().unwrap_or(0);
+    let asymmetric_vcache = ccd_map.len() >= 2 && min_l3 > 0 && max_l3 >= min_l3.saturating_mul(2);
+
+    let ccd_domains: Vec<CcdDomain> = ccd_map
+        .into_iter()
+        .map(|(id, (l3_cache_kb, core_indices))| CcdDomain {
+            id,
+            l3_cache_kb,
+            core_indices,
+            is_vcache: asymmetric_vcache && l3_cache_kb == max_l3,
+        })
+        .collect();
+    let vcache_ccd_id = ccd_domains.iter().find(|d| d.is_vcache).map(|d| d.id);
+    (ccd_domains, vcache_ccd_id)
 }
 
 fn read_cpu_brand_name() -> String {
@@ -1883,7 +2079,7 @@ fn read_raw_perf_counters(logical_count: usize) -> Result<Vec<PerfSample>, Strin
     let mut ret_len = 0u32;
 
     let status = unsafe {
-        NtQuerySystemInformation(
+        nt_query_system_information(
             SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS,
             infos.as_mut_ptr() as *mut c_void,
             byte_len,
@@ -2282,52 +2478,24 @@ pub fn enumerate_running_processes(
     rules: &[WatchdogRule],
 ) -> Result<Vec<RunningProcessInfo>, String> {
     let mut results = Vec::new();
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-            .map_err(|e| format!("CreateToolhelp32Snapshot failed: {e}"))?;
+    for_each_toolhelp_process(|pid, thread_count, name| {
+        let (priority_label, affinity_mask, memory_mb) = query_process_details(pid);
+        let matched_rule_id = rules
+            .iter()
+            .find(|r| r.exe_name.eq_ignore_ascii_case(&name))
+            .map(|r| r.id.clone());
 
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                let pid = entry.th32ProcessID;
-                if pid > 4 {
-                    let raw_name = &entry.szExeFile;
-                    let len = raw_name
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(raw_name.len())
-                        .min(MAX_PATH as usize);
-                    let name = String::from_utf16_lossy(&raw_name[..len]);
-
-                    let (priority_label, affinity_mask, memory_mb) = query_process_details(pid);
-                    let matched_rule_id = rules
-                        .iter()
-                        .find(|r| r.exe_name.eq_ignore_ascii_case(&name))
-                        .map(|r| r.id.clone());
-
-                    results.push(RunningProcessInfo {
-                        pid,
-                        name,
-                        thread_count: entry.cntThreads,
-                        memory_mb,
-                        priority_label,
-                        affinity_mask_hex: affinity_mask.map(|m| format!("0x{:X}", m)),
-                        affinity_mask,
-                        matched_rule_id,
-                    });
-                }
-
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snapshot);
-    }
+        results.push(RunningProcessInfo {
+            pid,
+            name,
+            thread_count,
+            memory_mb,
+            priority_label,
+            affinity_mask_hex: affinity_mask.map(|m| format!("0x{:X}", m)),
+            affinity_mask,
+            matched_rule_id,
+        });
+    })?;
 
     results.sort_by(|a, b| {
         b.memory_mb
@@ -2460,6 +2628,7 @@ mod tests {
             }],
             cores: vec![
                 PhysicalCoreInfo {
+                    group: 0,
                     core_index: 0,
                     display_index: 0,
                     core_kind: CoreKind::PCore,
@@ -2503,6 +2672,7 @@ mod tests {
                     ],
                 },
                 PhysicalCoreInfo {
+                    group: 0,
                     core_index: 2,
                     display_index: 1,
                     core_kind: CoreKind::PCore,
@@ -2546,6 +2716,7 @@ mod tests {
                     ],
                 },
                 PhysicalCoreInfo {
+                    group: 0,
                     core_index: 4,
                     display_index: 2,
                     core_kind: CoreKind::ECore,
@@ -2574,6 +2745,7 @@ mod tests {
                     }],
                 },
                 PhysicalCoreInfo {
+                    group: 0,
                     core_index: 5,
                     display_index: 3,
                     core_kind: CoreKind::ECore,
@@ -2759,5 +2931,153 @@ mod tests {
             .expect("dry-run apply_preset_to_pid should succeed");
         assert!(msg.contains("SIMULATED"));
         assert!(!state.is_pid_offloaded(99999));
+    }
+
+    #[test]
+    fn validate_manual_preset_target_enforces_faceit_and_pid_image_match() {
+        assert!(validate_manual_preset_target("cs2.exe", "cs2.exe", false).is_ok());
+        assert!(validate_manual_preset_target("cs2.exe", "cs2.exe", true).is_err());
+        assert!(validate_manual_preset_target(
+            "wallpaper32.exe",
+            "VALORANT-Win64-Shipping.exe",
+            false
+        )
+        .is_err());
+        assert!(validate_manual_preset_target("chrome.exe", "discord.exe", false).is_err());
+    }
+
+    #[test]
+    fn dry_run_upsert_and_delete_rule_do_not_mutate_disk_or_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "apexcore_wd_dry_{}",
+            Local::now().format("%Y%m%d%H%M%S%f")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let safety = SafetyVault::with_base_dir(dir.clone());
+        let state = CpuManagerState::new(dir.clone());
+
+        let rule = WatchdogRule {
+            id: "r-live".to_string(),
+            exe_name: "cs2.exe".to_string(),
+            preset: WatchdogPreset::PurePhysical,
+            enabled: true,
+            trigger_gaming_timer: true,
+            last_applied: None,
+            last_pid: None,
+            timer_ms_override: None,
+            power_plan_override: None,
+            offload_background: None,
+        };
+        let live_rules = state
+            .upsert_rule(rule.clone(), &safety)
+            .expect("live upsert should succeed");
+        assert_eq!(live_rules.len(), 1);
+        let disk_before = fs::read_to_string(dir.join("watchdog_rules.json")).unwrap();
+
+        safety.set_dry_run(true);
+        let mut dry_rule = rule;
+        dry_rule.id = "r-dry".to_string();
+        dry_rule.exe_name = "dota2.exe".to_string();
+        let after_upsert = state
+            .upsert_rule(dry_rule, &safety)
+            .expect("dry-run upsert should succeed");
+        assert_eq!(after_upsert.len(), 1);
+        assert_eq!(
+            fs::read_to_string(dir.join("watchdog_rules.json")).unwrap(),
+            disk_before
+        );
+
+        let after_delete = state
+            .delete_rule("r-live", &safety)
+            .expect("dry-run delete should succeed");
+        assert_eq!(after_delete.len(), 1);
+        assert_eq!(
+            fs::read_to_string(dir.join("watchdog_rules.json")).unwrap(),
+            disk_before
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_boost_preserves_manual_offload_when_auto_bg_offload_disabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "apexcore_manual_offload_{}",
+            Local::now().format("%Y%m%d%H%M%S%f")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let safety = SafetyVault::with_base_dir(dir.clone());
+        let state = CpuManagerState::new(dir.clone());
+        state.set_watchdog_enabled(true, &safety);
+
+        lock_or_recover(&state.modified_pids).insert(
+            77777,
+            OriginalProcessState {
+                exe_name: "wallpaper64.exe".to_string(),
+                original_priority_class: NORMAL_PRIORITY_CLASS.0,
+                original_affinity_mask: None,
+                is_game: false,
+                manual: true,
+            },
+        );
+        let procs = vec![RunningProcessInfo {
+            pid: 77777,
+            name: "wallpaper64.exe".to_string(),
+            thread_count: 8,
+            memory_mb: 120.0,
+            priority_label: "Below Normal".to_string(),
+            affinity_mask: None,
+            affinity_mask_hex: None,
+            matched_rule_id: None,
+        }];
+        let _ = state.tick_smart_boost_with_list(&procs, &[], false, false, &[], false, &safety);
+        assert!(
+            state.is_pid_offloaded(77777),
+            "Manual offload must survive !smart_bg_offload tick"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_group_ccd_domains_do_not_collide_across_processor_groups() {
+        let mut cores = vec![
+            PhysicalCoreInfo {
+                group: 0,
+                core_index: 0,
+                display_index: 0,
+                core_kind: CoreKind::PCore,
+                efficiency_class: 0,
+                scheduling_class: 1,
+                cppc_rank: 1,
+                is_golden: false,
+                golden_rank: None,
+                ccd_index: 0,
+                numa_node_index: 0,
+                l1_cache_kb: 64,
+                l2_cache_kb: 1024,
+                l3_cache_kb: 32768,
+                threads: Vec::new(),
+            },
+            PhysicalCoreInfo {
+                group: 1,
+                core_index: 0,
+                display_index: 1,
+                core_kind: CoreKind::PCore,
+                efficiency_class: 0,
+                scheduling_class: 1,
+                cppc_rank: 2,
+                is_golden: false,
+                golden_rank: None,
+                ccd_index: 0,
+                numa_node_index: 1,
+                l1_cache_kb: 64,
+                l2_cache_kb: 1024,
+                l3_cache_kb: 32768,
+                threads: Vec::new(),
+            },
+        ];
+        let (domains, _) = build_ccd_domains(&mut cores);
+        assert_eq!(domains.len(), 2);
+        assert_eq!(cores[0].ccd_index, 0);
+        assert_eq!(cores[1].ccd_index, 1);
     }
 }

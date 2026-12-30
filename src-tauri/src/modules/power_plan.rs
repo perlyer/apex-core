@@ -1,5 +1,7 @@
 use crate::modules::gpu_interrupts::RegistryActionOutcome;
-use crate::modules::safety_vault::{lock_or_recover, PowerSettingBackupEntry, SafetyVault};
+use crate::modules::safety_vault::{
+    decode_utf16le_nul, lock_or_recover, PowerSettingBackupEntry, SafetyVault,
+};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -30,6 +32,7 @@ pub const SUB_PCIE_STR: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
 pub const SETTING_PCIE_ASPM_STR: &str = "ee12f906-d277-404b-b6da-e5fa1a576df5";
 pub const SUB_PROCESSOR_STR: &str = "54533251-82be-4824-96c1-47b60b740d00";
 pub const SETTING_CPMINCORES_STR: &str = "0cc5b647-c1df-4637-891a-dec35c318583";
+pub const ACTIVE_POWER_SCHEME_BASELINE_ID: &str = "active_power_scheme";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct PowerSourceStatus {
@@ -252,6 +255,28 @@ impl PowerPlanState {
             };
         }
 
+        if permanent {
+            let baseline_entry = PowerSettingBackupEntry {
+                id: ACTIVE_POWER_SCHEME_BASELINE_ID.to_string(),
+                scheme_guid: current_guid_str.clone(),
+                subgroup_guid: String::new(),
+                setting_guid: String::new(),
+                original_ac_index: 0,
+                captured_at: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                description: format!("Original Active Power Scheme ({current_name})"),
+            };
+            if let Err(err) = safety.record_power_baseline(baseline_entry) {
+                return PowerPlanStatus {
+                    boost_applied: false,
+                    detail: if is_en {
+                        format!("Failed to backup power scheme baseline: {err}")
+                    } else {
+                        format!("Не удалось сохранить бэкап схемы питания: {err}")
+                    },
+                };
+            }
+        }
+
         let err = unsafe { PowerSetActiveScheme(None, Some(&target_guid)) };
         if err == ERROR_SUCCESS {
             if !permanent {
@@ -377,6 +402,9 @@ pub fn format_guid(g: &GUID) -> String {
 
 pub fn parse_guid(s: &str) -> Option<GUID> {
     let clean = s.trim().trim_matches(|c| c == '{' || c == '}');
+    if !clean.is_ascii() {
+        return None;
+    }
     let parts: Vec<&str> = clean.split('-').collect();
     if parts.len() != 5
         || parts[0].len() != 8
@@ -476,14 +504,9 @@ fn read_scheme_friendly_name(scheme: &GUID) -> Option<String> {
         {
             return None;
         }
-        let units: Vec<u16> = buf[..(size as usize).min(buf.len())]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .take_while(|&u| u != 0)
-            .collect();
-        let name = String::from_utf16_lossy(&units).trim().to_string();
+        let name = decode_utf16le_nul(&buf[..(size as usize).min(buf.len())])
+            .trim()
+            .to_string();
         if name.is_empty() {
             None
         } else {
@@ -658,8 +681,41 @@ pub fn restore_power_baseline(safety: &SafetyVault) -> (usize, usize, Vec<String
     let mut failed = 0usize;
     let mut messages = Vec::new();
     let active = get_active_scheme_guid();
+    let mut final_active_scheme = active;
 
     for entry in &entries {
+        if entry.id == ACTIVE_POWER_SCHEME_BASELINE_ID {
+            if dry_run {
+                restored += 1;
+                messages.push(format!(
+                    "[SIMULATED] Restore {} -> {}",
+                    entry.description, entry.scheme_guid
+                ));
+                continue;
+            }
+            let Some(orig_scheme) = parse_guid(&entry.scheme_guid) else {
+                failed += 1;
+                messages.push(format!("FAILED invalid scheme GUID in {}", entry.id));
+                continue;
+            };
+            let err = unsafe { PowerSetActiveScheme(None, Some(&orig_scheme)) };
+            if err == ERROR_SUCCESS {
+                restored += 1;
+                final_active_scheme = Some(orig_scheme);
+                messages.push(format!(
+                    "Restored {} -> {}",
+                    entry.description, entry.scheme_guid
+                ));
+            } else {
+                failed += 1;
+                messages.push(format!(
+                    "FAILED restoring {} (WIN32_ERROR {})",
+                    entry.description, err.0
+                ));
+            }
+            continue;
+        }
+
         if dry_run {
             restored += 1;
             messages.push(format!(
@@ -703,7 +759,7 @@ pub fn restore_power_baseline(safety: &SafetyVault) -> (usize, usize, Vec<String
     }
 
     if !dry_run {
-        if let Some(scheme) = active {
+        if let Some(scheme) = final_active_scheme {
             let _ = unsafe { PowerSetActiveScheme(None, Some(&scheme)) };
         }
         if failed == 0 {
@@ -821,6 +877,42 @@ mod tests {
         let parsed = parse_guid(&formatted).expect("should parse valid guid");
         assert_eq!(parsed, GUID_HIGH_PERFORMANCE);
         assert!(parse_guid("not-a-guid").is_none());
+        // Multi-byte UTF-8 with matching 8-4-4-4-12 byte lengths must return None without panicking
+        assert!(parse_guid("12345678-1234-1234-a€-123456789012").is_none());
+        assert!(parse_guid("12345678-1234-1234-1234-a€123456789").is_none());
+    }
+
+    #[test]
+    fn active_power_scheme_baseline_entry_roundtrips_and_simulates_revert() {
+        let dir = std::env::temp_dir().join(format!(
+            "apexcore_pwr_base_{}",
+            Local::now().format("%Y%m%d%H%M%S%f")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let safety = SafetyVault::with_base_dir(dir.clone());
+        let entry = PowerSettingBackupEntry {
+            id: ACTIVE_POWER_SCHEME_BASELINE_ID.to_string(),
+            scheme_guid: GUID_HIGH_PERFORMANCE_STR.to_string(),
+            subgroup_guid: String::new(),
+            setting_guid: String::new(),
+            original_ac_index: 0,
+            captured_at: "2026-12-30 12:00:00".to_string(),
+            description: "Original Active Power Scheme (Balanced)".to_string(),
+        };
+        safety
+            .record_power_baseline(entry.clone())
+            .expect("record power scheme baseline");
+        let loaded = safety.get_power_baseline();
+        assert_eq!(loaded, vec![entry]);
+
+        safety.set_dry_run(true);
+        let (restored, failed, msgs) = restore_power_baseline(&safety);
+        assert_eq!(restored, 1);
+        assert_eq!(failed, 0);
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains(GUID_HIGH_PERFORMANCE_STR) && m.contains("SIMULATED")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

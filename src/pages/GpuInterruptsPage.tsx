@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
@@ -46,6 +46,12 @@ import type {
 
 type GpuSubTab = "pcie" | "system" | "network" | "shaders";
 
+interface GpuNavRequest {
+  subTab: GpuSubTab;
+  targetId?: string;
+  seq: number;
+}
+
 interface GpuInterruptsPageProps {
   devices: PciDeviceInfo[];
   nicAdapters: NetworkAdapterInfo[];
@@ -54,8 +60,8 @@ interface GpuInterruptsPageProps {
   features: GamingFeaturesStatus | null;
   topology: CpuTopology | null;
   shaderCaches: ShaderCacheSummary | null;
-  openNetProbeSignal?: number;
-  onConsumeNetProbeSignal?: () => void;
+  gpuNavRequest?: GpuNavRequest | null;
+  onConsumeGpuNavRequest?: () => void;
   onRefresh: () => void;
   onRefreshShaderCaches: () => Promise<void>;
   onCleanShaderCaches: (targetIds?: string[], staleOnly?: boolean) => Promise<ShaderCleanResult>;
@@ -191,8 +197,8 @@ export function GpuInterruptsPage({
   features,
   topology,
   shaderCaches,
-  openNetProbeSignal,
-  onConsumeNetProbeSignal,
+  gpuNavRequest,
+  onConsumeGpuNavRequest,
   onRefresh,
   onRefreshShaderCaches,
   onCleanShaderCaches,
@@ -212,7 +218,8 @@ export function GpuInterruptsPage({
   onSetCoreParking,
 }: GpuInterruptsPageProps) {
   const { isEn, t } = useLang();
-  const [subTab, setSubTab] = useState<GpuSubTab>("pcie");
+  const [subTab, setSubTab] = useState<GpuSubTab>(() => gpuNavRequest?.subTab ?? "pcie");
+  const navScrollTimerRef = useRef<number | null>(null);
   const [filterCat, setFilterCat] = useState<"all" | PciDeviceCategory>("all");
   const [editingDevice, setEditingDevice] = useState<PciDeviceInfo | null>(null);
   const [selectedCores, setSelectedCores] = useState<number[]>([]);
@@ -232,17 +239,35 @@ export function GpuInterruptsPage({
   const [probeBaseline, setProbeBaseline] = useState<NetProbeReport | null>(null);
 
   useEffect(() => {
-    if (openNetProbeSignal && openNetProbeSignal > 0) {
-      onConsumeNetProbeSignal?.();
-      setSubTab("network");
-      const id = window.setTimeout(() => {
-        document
-          .getElementById("net-probe-section")
-          ?.scrollIntoView({ behavior: "smooth", block: "center" });
-      }, 60);
-      return () => window.clearTimeout(id);
+    return () => {
+      if (navScrollTimerRef.current !== null) {
+        window.clearTimeout(navScrollTimerRef.current);
+        navScrollTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!gpuNavRequest) return;
+    const { subTab: targetSubTab, targetId } = gpuNavRequest;
+    setSubTab(targetSubTab);
+    onConsumeGpuNavRequest?.();
+    if (navScrollTimerRef.current !== null) {
+      window.clearTimeout(navScrollTimerRef.current);
+      navScrollTimerRef.current = null;
     }
-  }, [openNetProbeSignal, onConsumeNetProbeSignal]);
+    navScrollTimerRef.current = window.setTimeout(() => {
+      navScrollTimerRef.current = null;
+      if (targetId) {
+        document.getElementById(targetId)?.scrollIntoView({
+          behavior: "smooth",
+          block: "center",
+        });
+      } else {
+        document.querySelector("main")?.scrollTo({ top: 0 });
+      }
+    }, 60);
+  }, [gpuNavRequest, onConsumeGpuNavRequest]);
 
   async function handleRunProbe() {
     if (probeBusy) return;
@@ -295,7 +320,7 @@ export function GpuInterruptsPage({
   }
 
   async function handleRestartNicClick(netCfgInstanceId: string) {
-    if (!netCfgInstanceId) return;
+    if (!netCfgInstanceId || busyNicKey !== null) return;
     setErrorMsg(null);
     setBusyNicKey(`restart:${netCfgInstanceId}`);
     try {
@@ -309,6 +334,7 @@ export function GpuInterruptsPage({
   }
 
   async function handlePowerTuningAction(key: string, fn: () => Promise<RegistryActionOutcome>) {
+    if (busyPowerKey !== null) return;
     setErrorMsg(null);
     setBusyPowerKey(key);
     try {
@@ -326,6 +352,7 @@ export function GpuInterruptsPage({
     paramName: string,
     value: string
   ) {
+    if (busyNicKey !== null) return;
     setErrorMsg(null);
     setBusyNicKey(`${registrySubkey}\\${paramName}`);
     try {
@@ -339,6 +366,7 @@ export function GpuInterruptsPage({
   }
 
   async function handleOptimizeNicClick(registrySubkey: string) {
+    if (busyNicKey !== null) return;
     setErrorMsg(null);
     setBusyNicKey(registrySubkey);
     try {
@@ -358,20 +386,29 @@ export function GpuInterruptsPage({
 
   const recommendedFreePCore = useMemo(() => {
     if (!topology || topology.cores.length === 0) return 2;
+    const group0Cores = topology.cores.filter((c) =>
+      c.threads.some((th) => th.logical_index >= 0 && th.logical_index < 64)
+    );
     const candidate =
-      topology.cores.find((c) => c.core_index !== 0 && c.cppc_rank >= 3 && c.core_kind === "p_core") ??
-      topology.cores.find((c) => c.core_index !== 0) ??
-      topology.cores[0];
-    return candidate.threads[0]?.logical_index ?? 2;
+      group0Cores.find((c) => c.core_index !== 0 && c.cppc_rank >= 3 && c.core_kind === "p_core") ??
+      group0Cores.find((c) => c.core_index !== 0) ??
+      group0Cores[0];
+    const firstGroup0Thread = candidate?.threads.find(
+      (th) => th.logical_index >= 0 && th.logical_index < 64
+    );
+    return firstGroup0Thread?.logical_index ?? 2;
   }, [topology]);
 
   function openAffinityEditor(dev: PciDeviceInfo) {
     setEditingDevice(dev);
-    const current = decodeMaskCores(dev.assignment_mask, dev.assignment_mask_hex);
+    const current = decodeMaskCores(dev.assignment_mask, dev.assignment_mask_hex).filter(
+      (idx) => idx >= 0 && idx < 64
+    );
     setSelectedCores(current.length > 0 ? current : [recommendedFreePCore]);
   }
 
   function toggleCoreSelection(logicalIndex: number) {
+    if (logicalIndex < 0 || logicalIndex >= 64) return;
     setSelectedCores((prev) =>
       prev.includes(logicalIndex)
         ? prev.filter((c) => c !== logicalIndex)
@@ -556,9 +593,9 @@ export function GpuInterruptsPage({
                       dev.is_discrete_gpu ? "border-[var(--accent-border)]" : ""
                     }
                   >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="space-y-1 min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap min-w-0">
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0 flex-1 max-w-full">
+                        <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
                           <CategoryIcon cat={dev.category} />
                           <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] break-words min-w-0">
                             {dev.name}
@@ -566,8 +603,11 @@ export function GpuInterruptsPage({
                           {dev.is_discrete_gpu && (
                             <Badge tone="accent">{t("Discrete GPU", "Дискретный GPU")}</Badge>
                           )}
-                          <Badge mono>
-                            VEN_{dev.vendor_id} · DEV_{dev.device_id} · {dev.service || "pci"}
+                          <Badge
+                            mono
+                            title={`VEN_${dev.vendor_id} · DEV_${dev.device_id} · ${dev.service || "pci"}`}
+                          >
+                            {`VEN_${dev.vendor_id} · DEV_${dev.device_id} · ${dev.service || "pci"}`}
                           </Badge>
                           {dev.pcie_link_width != null && (
                             <Badge
@@ -593,8 +633,11 @@ export function GpuInterruptsPage({
                             </Badge>
                           )}
                           {dev.driver_version && (
-                            <Badge mono title={t("Installed Windows driver version", "Версия драйвера Windows")}>
-                              drv {dev.driver_version}
+                            <Badge
+                              mono
+                              title={`${t("Installed Windows driver version", "Версия драйвера Windows")}: ${dev.driver_version}`}
+                            >
+                              {`drv ${dev.driver_version}`}
                             </Badge>
                           )}
                         </div>
@@ -603,7 +646,7 @@ export function GpuInterruptsPage({
                         </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
                         <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-inset)] px-2.5 py-1">
                           <span className="text-xs text-[var(--fg-secondary)]">MSI</span>
                           <Button
@@ -1001,11 +1044,21 @@ export function GpuInterruptsPage({
               <span className="text-xs font-mono text-[var(--fg-secondary)] tabular-nums">
                 {t("Mask:", "Маска:")} 0x
                 {selectedCores
+                  .filter((c) => c >= 0 && c < 64)
                   .reduce((acc, c) => acc | (1n << BigInt(c)), 0n)
                   .toString(16)
                   .toUpperCase()}
               </span>
             </div>
+
+            {(topology?.logical_threads_count ?? 0) > 64 && (
+              <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-inset)] px-3 py-2 text-[11.5px] text-[var(--fg-secondary)]">
+                {t(
+                  "Windows 64-bit IRQ Affinity Policy targets Processor Group 0 (CPU 0–63); threads 64+ are disabled.",
+                  "64-битная политика IRQ Affinity в Windows поддерживает Group 0 (CPU 0–63); потоки 64+ отключены."
+                )}
+              </div>
+            )}
 
             <AnimatePresence initial={false}>
               {selectedCores.includes(0) && (
@@ -1038,13 +1091,23 @@ export function GpuInterruptsPage({
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 max-h-64 overflow-y-auto overscroll-contain">
                 {(topology?.cores ?? []).map((core) =>
                   core.threads.map((th) => {
-                    const active = selectedCores.includes(th.logical_index);
+                    const outOfGroup0 = th.logical_index < 0 || th.logical_index >= 64;
+                    const active = !outOfGroup0 && selectedCores.includes(th.logical_index);
                     return (
                       <button
                         key={th.logical_index}
                         type="button"
+                        disabled={outOfGroup0}
+                        title={
+                          outOfGroup0
+                            ? t(
+                                "Unavailable: Windows 64-bit IRQ mask supports CPU 0–63 (Group 0) only",
+                                "Недоступно: 64-битная маска IRQ Windows поддерживает только CPU 0–63 (Group 0)"
+                              )
+                            : undefined
+                        }
                         onClick={() => toggleCoreSelection(th.logical_index)}
-                        className={`rounded-md border px-2.5 py-2 text-left text-xs font-mono ${
+                        className={`rounded-md border px-2.5 py-2 text-left text-xs font-mono disabled:opacity-40 disabled:cursor-not-allowed ${
                           active
                             ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--fg-primary)] font-semibold"
                             : "border-[var(--border-default)] bg-[var(--bg-inset)] text-[var(--fg-secondary)] hover:border-[var(--border-strong)]"
@@ -1348,7 +1411,7 @@ function MmcssAndBusPowerSection({
             <Button
               variant={c.optimal || c.key === "mpo" ? "secondary" : "primary"}
               size="xs"
-              disabled={busyKey === c.key}
+              disabled={busyKey !== null}
               onClick={c.onClick}
               className="w-full"
             >
@@ -1410,7 +1473,7 @@ function NicTuningSection({
 
             return (
               <Card.Inset key={adapter.registry_subkey} className="p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap min-w-0">
                       <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] break-words min-w-0">
@@ -1431,14 +1494,13 @@ function NicTuningSection({
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full sm:shrink-0">
                     <Button
                       variant="secondary"
                       size="xs"
                       disabled={
                         !adapter.net_cfg_instance_id ||
-                        adapterBusy ||
-                        busyNicKey === `restart:${adapter.net_cfg_instance_id}`
+                        busyNicKey !== null
                       }
                       onClick={() => void onRestart(adapter.net_cfg_instance_id)}
                       title={
@@ -1466,7 +1528,7 @@ function NicTuningSection({
                       <Button
                         variant="primary"
                         size="xs"
-                        disabled={adapterBusy}
+                        disabled={busyNicKey !== null}
                         onClick={() => void onOptimize(adapter.registry_subkey)}
                       >
                         <Sparkles className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
@@ -1493,8 +1555,6 @@ function NicTuningSection({
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
                     {adapter.params.map((param) => {
-                      const paramBusy =
-                        busyNicKey === `${adapter.registry_subkey}\\${param.key_name}`;
                       const label = isEn ? param.label_en : param.label_ru;
                       const desc = isEn ? param.description_en : param.description_ru;
 
@@ -1535,7 +1595,7 @@ function NicTuningSection({
                             <Select
                               aria-label={label}
                               value={param.current_value}
-                              disabled={paramBusy || adapterBusy}
+                              disabled={busyNicKey !== null}
                               onChange={(e) =>
                                 void onParamChange(
                                   adapter.registry_subkey,
@@ -1560,7 +1620,7 @@ function NicTuningSection({
                               <Button
                                 variant="secondary"
                                 size="xs"
-                                disabled={paramBusy || adapterBusy}
+                                disabled={busyNicKey !== null}
                                 onClick={() =>
                                   void onParamChange(
                                     adapter.registry_subkey,
@@ -1613,7 +1673,7 @@ function ShaderCacheSection({
 
   return (
     <Card id="shader-cache-section" padding="lg" className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
             <HardDrive className="h-4 w-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
@@ -1642,7 +1702,7 @@ function ShaderCacheSection({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap shrink-0">
+        <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
           <Button variant="secondary" size="xs" disabled={busyRefresh || busyClean} onClick={onRefresh}>
             <RefreshCw
               className={`h-3.5 w-3.5 ${busyRefresh ? "animate-spin" : ""}`}

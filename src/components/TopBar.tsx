@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -14,8 +14,9 @@ import {
   TerminalSquare,
   Zap,
 } from "lucide-react";
-import { APEX_EASE, registerOverlayEscape } from "./UiMotion";
+import { APEX_EASE } from "./UiMotion";
 import { Button, IconButton, StatusDot } from "./ui";
+import { useAnchoredPopover } from "./ui/useAnchoredPopover";
 import { useLang } from "../lib/i18n";
 import type {
   AppSettings,
@@ -32,6 +33,7 @@ interface TopBarProps {
   safety: SafetyStatus | null;
   settings: AppSettings | null;
   gamingModeActive: boolean;
+  boostBusy?: boolean;
   powerSource?: PowerSourceStatus | null;
   updateInfo?: UpdateCheckResult | null;
   updateStage?: UpdateProgressEvent | null;
@@ -49,7 +51,6 @@ interface TopBarProps {
 }
 
 const REBOOT_POPOVER_WIDTH = 264;
-const EDGE_MARGIN = 12;
 
 export function TopBar({
   title,
@@ -57,6 +58,7 @@ export function TopBar({
   safety,
   settings,
   gamingModeActive,
+  boostBusy = false,
   powerSource,
   updateInfo,
   updateStage,
@@ -74,64 +76,29 @@ export function TopBar({
 }: TopBarProps) {
   const { t } = useLang();
   const [rebootOpen, setRebootOpen] = useState(false);
-  const [rebootPos, setRebootPos] = useState<{
-    top: number;
-    left: number;
-    width: number;
-    maxHeight: number;
-  }>({ top: 52, left: 12, width: REBOOT_POPOVER_WIDTH, maxHeight: 360 });
   const rebootBtnRef = useRef<HTMLButtonElement>(null);
   const rebootPopRef = useRef<HTMLDivElement>(null);
-
-  const closeRebootPopover = useCallback(() => {
-    setRebootOpen(false);
-    rebootBtnRef.current?.focus();
-  }, []);
-
-  const updateRebootPos = useCallback(() => {
-    const btn = rebootBtnRef.current;
-    if (!btn) return;
-    const rect = btn.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const width = Math.min(REBOOT_POPOVER_WIDTH, Math.max(200, vw - EDGE_MARGIN * 2));
-    const maxHeight = Math.max(140, vh - rect.bottom - EDGE_MARGIN * 2);
-    const popH = Math.min(rebootPopRef.current?.offsetHeight ?? 200, maxHeight);
-    const desiredLeft = rect.right - width;
-    const left = Math.max(EDGE_MARGIN, Math.min(desiredLeft, vw - width - EDGE_MARGIN));
-    const top = Math.max(
-      EDGE_MARGIN,
-      Math.min(rect.bottom + 6, Math.max(EDGE_MARGIN, vh - popH - EDGE_MARGIN))
-    );
-    setRebootPos({ top, left, width, maxHeight });
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!rebootOpen) return;
-    updateRebootPos();
-    const raf = requestAnimationFrame(updateRebootPos);
-    return () => cancelAnimationFrame(raf);
-  }, [rebootOpen, updateRebootPos, pendingRebootTweaks.length]);
+  const closeReboot = useCallback(() => setRebootOpen(false), []);
 
   useEffect(() => {
-    if (!rebootOpen) return;
-    const unregisterEsc = registerOverlayEscape(closeRebootPopover);
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (rebootBtnRef.current?.contains(target)) return;
-      if (rebootPopRef.current?.contains(target)) return;
+    if (pendingRebootTweaks.length === 0 && rebootOpen) {
       setRebootOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("resize", updateRebootPos);
-    window.addEventListener("scroll", updateRebootPos, true);
-    return () => {
-      unregisterEsc();
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("resize", updateRebootPos);
-      window.removeEventListener("scroll", updateRebootPos, true);
-    };
-  }, [rebootOpen, closeRebootPopover, updateRebootPos]);
+    }
+  }, [pendingRebootTweaks.length, rebootOpen]);
+
+  const effectiveRebootOpen = rebootOpen && pendingRebootTweaks.length > 0;
+  const { coords: rebootPos } = useAnchoredPopover({
+    open: effectiveRebootOpen,
+    onClose: closeReboot,
+    anchorRef: rebootBtnRef,
+    popoverRef: rebootPopRef,
+    maxWidth: REBOOT_POPOVER_WIDTH,
+    minWidth: 200,
+    defaultHeight: 200,
+    avoidSidebar: false,
+    closeOnOutsideScroll: false,
+    repositionDeps: [pendingRebootTweaks.length],
+  });
 
   const isElevated = safety?.is_elevated ?? false;
   const dryRun = safety?.dry_run ?? false;
@@ -157,15 +124,15 @@ export function TopBar({
   );
 
   return (
-    <header className="relative z-30 h-[52px] shrink-0 bg-[var(--bg-chrome)] px-4 lg:px-5 flex items-center justify-between gap-3">
-      <div className="flex items-center gap-2.5 min-w-0 flex-1 overflow-hidden">
+    <header className="relative z-30 h-[52px] shrink-0 bg-[var(--bg-chrome)] px-3 sm:px-4 lg:px-5 flex items-center justify-between gap-2 sm:gap-3">
+      <div className="flex items-center gap-2 sm:gap-2.5 min-w-[96px] flex-1">
         {onOpenMobileMenu && (
           <IconButton
             variant="secondary"
             size="xs"
             onClick={onOpenMobileMenu}
             aria-label={t("Open navigation menu", "Открыть меню навигации")}
-            className="md:hidden"
+            className="md:hidden shrink-0"
           >
             <Menu className="h-4 w-4" strokeWidth={1.65} aria-hidden="true" />
           </IconButton>
@@ -177,7 +144,7 @@ export function TopBar({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 3 }}
             transition={{ duration: 0.13, ease: APEX_EASE }}
-            className="apex-card-title text-[15px] text-[var(--fg-primary)] truncate"
+            className="apex-card-title text-[15px] text-[var(--fg-primary)] truncate min-w-0"
           >
             {title}
           </motion.h1>
@@ -191,16 +158,16 @@ export function TopBar({
                 : "border-[var(--status-ok-border)] bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]"
             }`}
           >
-            <StatusDot tone={dryRun ? "warn" : "ok"} pulse={!dryRun} />
+            <StatusDot tone={dryRun ? "warn" : "ok"} />
             {dryRun ? "DRY-RUN" : "BOOST LIVE"}
           </span>
         )}
       </div>
 
-      <div className="flex items-center justify-end gap-1.5 shrink-0">
+      <div className="flex items-center justify-end gap-1 sm:gap-1.5 shrink-0">
         {powerSource?.has_battery && powerSource.on_battery && (
           <span
-            className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-2 h-7 text-[11px] font-mono tabular-nums text-[var(--status-warn-text)]"
+            className="hidden sm:inline-flex items-center gap-1 rounded-[7px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-2 h-7 text-[11px] font-mono tabular-nums text-[var(--status-warn-text)]"
             title={t(
               "Running on battery — Battery Auto-Saver uses 1.0 ms timer & keeps OS power plan",
               "Работа от батареи — авто-экономия использует таймер 1.0 мс и схему ОС"
@@ -224,9 +191,10 @@ export function TopBar({
               size="xs"
               onClick={() => setRebootOpen((v) => !v)}
               aria-label={rebootLabel}
-              aria-expanded={rebootOpen}
+              aria-expanded={effectiveRebootOpen}
               aria-haspopup="dialog"
               title={rebootLabel}
+              className="px-2 sm:px-2.5"
             >
               <RotateCw className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
               <span className="hidden xl:inline">{t("Reboot", "Рестарт")}</span>
@@ -235,11 +203,12 @@ export function TopBar({
             {typeof document !== "undefined" &&
               createPortal(
                 <AnimatePresence>
-                  {rebootOpen && (
+                  {effectiveRebootOpen && (
                     <motion.div
                       ref={rebootPopRef}
                       role="dialog"
                       aria-label={t("Pending Reboot Changes", "Ждут перезагрузки Windows")}
+                      tabIndex={-1}
                       initial={{ opacity: 0, y: -4, scale: 0.98 }}
                       animate={{ opacity: 1, y: 0, scale: 1 }}
                       exit={{ opacity: 0, y: -4, scale: 0.98 }}
@@ -300,9 +269,10 @@ export function TopBar({
             onClick={onInstallUpdate}
             title={updateInfo?.message}
             aria-label={updateInfo?.message ?? t("Install available update", "Установить обновление")}
+            className="px-2 sm:px-2.5"
           >
             <Download className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
-            <span>
+            <span className="hidden sm:inline">
               {busyStage
                 ? updateStage?.stage === "verifying"
                   ? "SHA-256…"
@@ -335,13 +305,13 @@ export function TopBar({
             onClick={onOpenCommandPalette}
             title={paletteLabel}
             aria-label={paletteLabel}
-            className="h-7 px-2.5 rounded-[7px] border border-[var(--border-default)] bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] hover:border-[var(--border-strong)] shadow-[var(--shadow-control)] inline-flex items-center gap-2 text-[11.5px] text-[var(--fg-muted)]"
+            className="h-7 px-2 sm:px-2.5 rounded-[7px] border border-[var(--border-default)] bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] hover:border-[var(--border-strong)] shadow-[var(--shadow-control)] inline-flex items-center gap-2 text-[11.5px] text-[var(--fg-muted)]"
           >
             <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} aria-hidden="true" />
             <span className="hidden lg:inline text-[var(--fg-secondary)]">
               {t("Search commands…", "Команды…")}
             </span>
-            <kbd className="hidden sm:inline font-mono text-[10px] px-1 py-0.2 rounded bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-[var(--fg-muted)]">
+            <kbd className="hidden sm:inline font-mono text-[10px] px-1 py-0.5 rounded bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-[var(--fg-muted)]">
               Ctrl+K
             </kbd>
           </button>
@@ -352,18 +322,19 @@ export function TopBar({
           size="xs"
           onClick={onToggleDryRun}
           aria-pressed={dryRun}
+          aria-label={dryRun ? "Dry-Run" : "Live"}
           title={t(
             "Dry-Run simulates registry writes without modifying Windows",
             "Dry-Run симулирует записи в реестр без изменений ОС"
           )}
-          className="font-mono"
+          className="font-mono px-2 sm:px-2.5"
         >
           {dryRun ? (
             <TerminalSquare className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
           ) : (
             <Lock className="h-3.5 w-3.5 text-[var(--fg-muted)]" strokeWidth={1.65} aria-hidden="true" />
           )}
-          <span>{dryRun ? "Dry-Run" : "Live"}</span>
+          <span className="hidden sm:inline">{dryRun ? "Dry-Run" : "Live"}</span>
         </Button>
 
         <IconButton
@@ -374,6 +345,7 @@ export function TopBar({
           aria-label={silentLabel}
           aria-pressed={silent}
           title={silentLabel}
+          className="hidden sm:inline-flex"
         >
           <BellOff className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
         </IconButton>
@@ -385,6 +357,7 @@ export function TopBar({
             onClick={onToggleCompactMode}
             title={compactHudLabel}
             aria-label={compactHudLabel}
+            className="hidden md:inline-flex"
           >
             <PictureInPicture2 className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
           </IconButton>
@@ -394,11 +367,17 @@ export function TopBar({
           <Button
             variant={gamingModeActive ? "success" : "primary"}
             size="xs"
+            disabled={boostBusy}
             onClick={onToggleGamingMode}
             aria-pressed={gamingModeActive}
+            aria-label={gamingModeActive ? t("Boost ON", "Boost ВКЛ") : "Boost"}
+            title={gamingModeActive ? t("Disable Boost", "Выключить Boost") : t("Enable Boost", "Включить Boost")}
+            className="px-2 sm:px-2.5"
           >
             <Zap className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
-            <span>{gamingModeActive ? t("Boost ON", "Boost ВКЛ") : "Boost"}</span>
+            <span className="hidden sm:inline">
+              {gamingModeActive ? t("Boost ON", "Boost ВКЛ") : "Boost"}
+            </span>
           </Button>
         )}
       </div>

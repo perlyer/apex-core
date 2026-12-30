@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react"
 import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { listen } from "@tauri-apps/api/event";
 import { AlertCircle } from "lucide-react";
+import { version as PKG_VERSION } from "../package.json";
 import { BootSplash } from "./components/BootSplash";
 import { Sidebar } from "./components/Sidebar";
 import { ToastContainer, type ToastMessage } from "./components/Toast";
@@ -108,7 +109,12 @@ export default function App() {
   const [openBenchSignal, setOpenBenchSignal] = useState(0);
   const [openHistorySignal, setOpenHistorySignal] = useState(0);
   const [openRadarSignal, setOpenRadarSignal] = useState(0);
-  const [openNetProbeSignal, setOpenNetProbeSignal] = useState(0);
+  const [gpuNavRequest, setGpuNavRequest] = useState<{
+    subTab: "pcie" | "system" | "network" | "shaders";
+    targetId?: string;
+    seq: number;
+  } | null>(null);
+  const gpuNavSeqRef = useRef(0);
   const [compactMode, setCompactMode] = useState(false);
   const [frametimeOpen, setFrametimeOpen] = useState(false);
   const [frametimeLoaded, setFrametimeLoaded] = useState(false);
@@ -130,7 +136,8 @@ export default function App() {
 
   const [safety, setSafety] = useState<SafetyStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [appVersion, setAppVersion] = useState("0.3.1");
+  const settingsRef = useRef<AppSettings | null>(null);
+  const [appVersion, setAppVersion] = useState(PKG_VERSION);
   const [autostartStatus, setAutostartStatus] = useState<AutostartStatus | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateStage, setUpdateStage] = useState<UpdateProgressEvent | null>(null);
@@ -153,6 +160,14 @@ export default function App() {
   const [snapshots, setSnapshots] = useState<BackupSnapshot[]>([]);
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [gamingMode, setGamingMode] = useState(false);
+  const [boostBusy, setBoostBusy] = useState(false);
+  const [purgeBusy, setPurgeBusy] = useState(false);
+  const boostBusyRef = useRef(false);
+  const compactBusyRef = useRef(false);
+  const dryRunBusyRef = useRef(false);
+  const purgeBusyRef = useRef(false);
+  const safetySeqRef = useRef(0);
+  const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [boostReport, setBoostReport] = useState<BoostStatusReport | null>(null);
   const [systemAudit, setSystemAudit] = useState<SystemAuditReport | null>(null);
   const [pendingRebootTweaks, setPendingRebootTweaks] = useState<string[]>([]);
@@ -167,8 +182,9 @@ export default function App() {
   const silentModeRef = useRef(false);
 
   useEffect(() => {
+    settingsRef.current = settings;
     silentModeRef.current = Boolean(settings?.silent_mode);
-  }, [settings?.silent_mode]);
+  }, [settings]);
 
   const dismissToast = useCallback((id: string) => {
     const timer = toastTimersRef.current.get(id);
@@ -287,10 +303,18 @@ export default function App() {
   const consumeBenchSignal = useCallback(() => setOpenBenchSignal(0), []);
   const consumeHistorySignal = useCallback(() => setOpenHistorySignal(0), []);
   const consumeRadarSignal = useCallback(() => setOpenRadarSignal(0), []);
-  const consumeNetProbeSignal = useCallback(() => setOpenNetProbeSignal(0), []);
+  const consumeGpuNavRequest = useCallback(() => setGpuNavRequest(null), []);
+  const requestGpuSection = useCallback(
+    (subTab: "pcie" | "system" | "network" | "shaders", targetId?: string) => {
+      setActiveTab("gpu");
+      setGpuNavRequest({ subTab, targetId, seq: ++gpuNavSeqRef.current });
+    },
+    []
+  );
 
   const refreshSafetyAndLogs = useCallback(async () => {
     if (!isTauriRuntime()) return;
+    const seq = ++safetySeqRef.current;
     try {
       const [s, snaps, audit, rebootList] = await Promise.all([
         api.getSafetyStatus(),
@@ -298,12 +322,15 @@ export default function App() {
         api.getAuditLogs(),
         api.getPendingRebootTweaks().catch(() => []),
       ]);
+      if (seq !== safetySeqRef.current) return;
       setSafety(s);
       setSnapshots(snaps);
       setLogs(audit);
       setPendingRebootTweaks(rebootList);
     } catch (err) {
-      pushToastRef.current("red", String(err));
+      if (seq === safetySeqRef.current) {
+        pushToastRef.current("red", String(err));
+      }
     }
   }, []);
 
@@ -429,6 +456,10 @@ export default function App() {
       setGamingMode(report.active);
     });
 
+    register<AppSettings>("settings-changed", (next) => {
+      setSettings(next);
+    });
+
     register<UpdateCheckResult>("update-available", (info) => {
       setUpdateInfo(info);
       pushToastRef.current("green", info.message);
@@ -547,6 +578,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     if (activeTab === "backups") {
       void refreshSafetyAndLogs();
       if (installedApps.length === 0) {
@@ -554,11 +586,11 @@ export default function App() {
       }
       if (builtinPresets.length === 0 && isTauriRuntime()) {
         void api
-        .listBuiltinPresets()
-        .then((list) => {
-          if (Array.isArray(list)) setBuiltinPresets(list);
-        })
-        .catch(() => {});
+          .listBuiltinPresets()
+          .then((list) => {
+            if (!cancelled && Array.isArray(list)) setBuiltinPresets(list);
+          })
+          .catch(() => {});
       }
     } else if (activeTab === "cpu" && installedApps.length === 0) {
       void refreshInstalledApps();
@@ -567,9 +599,14 @@ export default function App() {
     } else if (activeTab === "stutter" && isTauriRuntime()) {
       void api
         .getStutterRecorderSnapshot()
-        .then(setStutterRecorder)
+        .then((snap) => {
+          if (!cancelled) setStutterRecorder(snap);
+        })
         .catch(() => {});
     }
+    return () => {
+      cancelled = true;
+    };
   }, [
     activeTab,
     installedApps.length,
@@ -605,47 +642,76 @@ export default function App() {
     };
   }, [activeTab, compactMode, stutterRecorder?.running]);
 
+  const previewMessage = useCallback(
+    (actionLabelEn: string, actionLabelRu: string) =>
+      tr(
+        `Preview mode: "${actionLabelEn}" requires the desktop app.`,
+        `Режим предпросмотра: «${actionLabelRu}» доступно в настольном приложении.`
+      ),
+    [tr]
+  );
+
   const guardPreview = useCallback(
     (actionLabelEn: string, actionLabelRu: string): boolean => {
       if (isTauriRuntime()) return false;
-      pushToast(
-        "amber",
-        tr(
-          `Preview mode: "${actionLabelEn}" requires the desktop app.`,
-          `Режим предпросмотра: «${actionLabelRu}» доступно в настольном приложении.`
-        )
-      );
+      pushToast("amber", previewMessage(actionLabelEn, actionLabelRu));
       return true;
     },
-    [pushToast, tr]
+    [previewMessage, pushToast]
   );
+
+  const requireTauri = useCallback(
+    (actionLabelEn: string, actionLabelRu: string) => {
+      if (guardPreview(actionLabelEn, actionLabelRu)) {
+        throw previewMessage(actionLabelEn, actionLabelRu);
+      }
+    },
+    [guardPreview, previewMessage]
+  );
+
+  function enqueueSettingsMutation(
+    updater: (current: AppSettings) => AppSettings | null,
+    onSaved?: (saved: AppSettings) => Promise<void> | void
+  ): Promise<void> {
+    const task = settingsQueueRef.current.then(async () => {
+      const current = settingsRef.current;
+      if (!current) return;
+      const next = updater(current);
+      if (!next) return;
+      try {
+        const saved = await api.updateAppSettings(next);
+        settingsRef.current = saved;
+        setSettings(saved);
+        if (onSaved) {
+          await onSaved(saved);
+        }
+        await refreshSafetyAndLogs();
+      } catch (err) {
+        pushToastRef.current("red", String(err));
+      }
+    });
+    settingsQueueRef.current = task.catch(() => {});
+    return task;
+  }
 
   async function handleUpdateSettings(next: AppSettings) {
     if (guardPreview("Save settings", "Сохранение настроек")) return;
-    try {
-      const saved = await api.updateAppSettings(next);
-      setSettings(saved);
-      await refreshSafetyAndLogs();
-    } catch (err) {
-      pushToast("red", String(err));
-    }
+    await enqueueSettingsMutation(() => next);
   }
 
   async function handleToggleAutoBoost() {
     if (guardPreview("Autopilot", "Автопилот")) return;
-    if (!settings) return;
-    try {
-      const next = !settings.auto_boost_enabled;
-      const saved = await api.updateAppSettings({ ...settings, auto_boost_enabled: next });
-      setSettings(saved);
-      await refreshSafetyAndLogs();
-      pushToast(
-        "green",
-        next ? tr("Autopilot enabled", "Автопилот включён") : tr("Autopilot disabled", "Автопилот выключен")
-      );
-    } catch (err) {
-      pushToast("red", String(err));
-    }
+    await enqueueSettingsMutation(
+      (cur) => ({ ...cur, auto_boost_enabled: !cur.auto_boost_enabled }),
+      (saved) => {
+        pushToast(
+          "green",
+          saved.auto_boost_enabled
+            ? tr("Autopilot enabled", "Автопилот включён")
+            : tr("Autopilot disabled", "Автопилот выключен")
+        );
+      }
+    );
   }
 
   async function handleChangeLanguage(nextLang: AppLang) {
@@ -658,47 +724,32 @@ export default function App() {
       }
       return;
     }
-    if (!settings || settings.language === nextLang) return;
-    try {
-      const saved = await api.updateAppSettings({ ...settings, language: nextLang });
-      setSettings(saved);
-      setBoostReport(await api.getBoostStatus());
-      await refreshSafetyAndLogs();
-    } catch (err) {
-      pushToast("red", String(err));
-    }
+    await enqueueSettingsMutation(
+      (cur) => (cur.language === nextLang ? null : { ...cur, language: nextLang }),
+      async () => {
+        setBoostReport(await api.getBoostStatus());
+      }
+    );
   }
 
   async function handleToggleSilentMode() {
     if (guardPreview("Silent Mode", "Тихий режим")) return;
-    if (!settings) return;
-    try {
-      const next = !settings.silent_mode;
-      const saved = await api.updateAppSettings({ ...settings, silent_mode: next });
-      setSettings(saved);
-      await refreshSafetyAndLogs();
-    } catch (err) {
-      pushToast("red", String(err));
-    }
+    await enqueueSettingsMutation((cur) => ({ ...cur, silent_mode: !cur.silent_mode }));
   }
 
   async function handleToggleStreamerMode() {
     if (guardPreview("Streamer Mode", "Режим стримера")) return;
-    if (!settings) return;
-    try {
-      const next = !settings.streamer_mode;
-      const saved = await api.updateAppSettings({ ...settings, streamer_mode: next });
-      setSettings(saved);
-      await refreshSafetyAndLogs();
-      pushToast(
-        "green",
-        next
-          ? tr("Streamer Mode enabled (OBS protected)", "Режим стримера включён (OBS защищён)")
-          : tr("Streamer Mode disabled", "Режим стримера выключен")
-      );
-    } catch (err) {
-      pushToast("red", String(err));
-    }
+    await enqueueSettingsMutation(
+      (cur) => ({ ...cur, streamer_mode: !cur.streamer_mode }),
+      (saved) => {
+        pushToast(
+          "green",
+          saved.streamer_mode
+            ? tr("Streamer Mode enabled (OBS protected)", "Режим стримера включён (OBS защищён)")
+            : tr("Streamer Mode disabled", "Режим стримера выключен")
+        );
+      }
+    );
   }
 
   async function handleToggleAutostart(next: boolean) {
@@ -753,7 +804,8 @@ export default function App() {
 
   async function handleToggleDryRun() {
     if (guardPreview("Dry-Run toggle", "Переключение Dry-Run")) return;
-    if (!safety) return;
+    if (!safety || dryRunBusyRef.current) return;
+    dryRunBusyRef.current = true;
     try {
       const updated = await api.setDryRun(!safety.dry_run);
       setSafety(updated);
@@ -769,12 +821,16 @@ export default function App() {
       );
     } catch (err) {
       pushToast("red", String(err));
+    } finally {
+      dryRunBusyRef.current = false;
     }
   }
 
   async function handleSwitchToLiveAndBoost() {
     if (guardPreview("Switch to Live & Boost", "Включить Live и Boost")) return;
-    if (!safety) return;
+    if (!safety || boostBusyRef.current) return;
+    boostBusyRef.current = true;
+    setBoostBusy(true);
     try {
       const updated = await api.setDryRun(false);
       setSafety(updated);
@@ -788,6 +844,9 @@ export default function App() {
       pushToast("green", report.summary);
     } catch (err) {
       pushToast("red", String(err));
+    } finally {
+      boostBusyRef.current = false;
+      setBoostBusy(false);
     }
   }
 
@@ -901,26 +960,27 @@ export default function App() {
 
   async function handleProtectProcess(exeName: string) {
     if (guardPreview("Protect process", "Защита процесса")) return;
-    if (!settings) return;
-    try {
-      const exists = settings.offload_exclusions.some(
-        (x) => x.toLowerCase() === exeName.toLowerCase()
-      );
-      const nextList = exists
-        ? settings.offload_exclusions.filter((x) => x.toLowerCase() !== exeName.toLowerCase())
-        : [...settings.offload_exclusions, exeName];
-      const saved = await api.updateAppSettings({ ...settings, offload_exclusions: nextList });
-      setSettings(saved);
-      await Promise.all([refreshSafetyAndLogs(), refreshConflictsAndAudit()]);
-      pushToast(
-        "green",
-        exists
-          ? tr(`Removed ${exeName} from exclusions`, `${exeName} убран из исключений`)
-          : tr(`Protected ${exeName} from background offload`, `${exeName} защищён от разгрузки`)
-      );
-    } catch (err) {
-      pushToast("red", String(err));
-    }
+    let wasExcluded = false;
+    await enqueueSettingsMutation(
+      (cur) => {
+        wasExcluded = cur.offload_exclusions.some(
+          (x) => x.toLowerCase() === exeName.toLowerCase()
+        );
+        const nextList = wasExcluded
+          ? cur.offload_exclusions.filter((x) => x.toLowerCase() !== exeName.toLowerCase())
+          : [...cur.offload_exclusions, exeName];
+        return { ...cur, offload_exclusions: nextList };
+      },
+      async () => {
+        await refreshConflictsAndAudit();
+        pushToast(
+          "green",
+          wasExcluded
+            ? tr(`Removed ${exeName} from exclusions`, `${exeName} убран из исключений`)
+            : tr(`Protected ${exeName} from background offload`, `${exeName} защищён от разгрузки`)
+        );
+      }
+    );
   }
 
   async function handleDismissPendingReboot() {
@@ -957,15 +1017,6 @@ export default function App() {
     }
   }
 
-  const previewMessage = useCallback(
-    (actionLabelEn: string, actionLabelRu: string) =>
-      tr(
-        `Preview mode: "${actionLabelEn}" requires the desktop app.`,
-        `Режим предпросмотра: «${actionLabelRu}» доступно в настольном приложении.`
-      ),
-    [tr]
-  );
-
   const refreshAuditIfAvailable = useCallback(async () => {
     if (!isTauriRuntime()) return;
     try {
@@ -1001,9 +1052,7 @@ export default function App() {
     labelRu: string,
     action: () => Promise<ProfileImportResult>
   ): Promise<ProfileImportResult> {
-    if (guardPreview(labelEn, labelRu)) {
-      throw previewMessage(labelEn, labelRu);
-    }
+    requireTauri(labelEn, labelRu);
     const res = await action();
     if (!res.dry_run) {
       await loadCoreData();
@@ -1064,23 +1113,24 @@ export default function App() {
   }
 
   async function handleRunNetworkProbe(target: string): Promise<NetProbeReport> {
-    if (guardPreview("Network Ping Probe", "Зонд пинга сети")) {
-      throw previewMessage("Network Ping Probe", "Зонд пинга сети");
-    }
+    requireTauri("Network Ping Probe", "Зонд пинга сети");
     return api.runNetworkProbe(target);
   }
 
   async function handleToggleCompactMode() {
+    if (compactBusyRef.current) return;
+    compactBusyRef.current = true;
     const next = !compactMode;
-    if (isTauriRuntime()) {
-      try {
+    try {
+      if (isTauriRuntime()) {
         await api.setCompactMode(next);
-      } catch (err) {
-        pushToast("red", String(err));
-        return;
       }
+      setCompactMode(next);
+    } catch (err) {
+      pushToast("red", String(err));
+    } finally {
+      compactBusyRef.current = false;
     }
-    setCompactMode(next);
   }
 
   async function handleReapplyDrift() {
@@ -1117,9 +1167,7 @@ export default function App() {
   }
 
   async function handleExportShareCode(): Promise<string> {
-    if (guardPreview("Export share code", "Экспорт кода профиля")) {
-      throw previewMessage("Export share code", "Экспорт кода профиля");
-    }
+    requireTauri("Export share code", "Экспорт кода профиля");
     return api.exportShareCode();
   }
 
@@ -1133,9 +1181,7 @@ export default function App() {
     targetIds?: string[],
     staleOnly?: boolean
   ): Promise<ShaderCleanResult> {
-    if (guardPreview("Clean GPU Shader Cache", "Очистка кэша шейдеров")) {
-      throw previewMessage("Clean GPU Shader Cache", "Очистка кэша шейдеров");
-    }
+    requireTauri("Clean GPU Shader Cache", "Очистка кэша шейдеров");
     const res = await api.cleanShaderCaches(targetIds, staleOnly);
     await refreshShaderCaches();
     await refreshSafetyAndLogs();
@@ -1220,19 +1266,17 @@ export default function App() {
   function handleApplyStutterFix(fixAction: string) {
     switch (fixAction) {
       case "gpu_irq_msi":
+        requestGpuSection("pcie");
+        break;
       case "toggle_mpo":
       case "bus_power":
-        setActiveTab("gpu");
+        requestGpuSection("system");
         break;
       case "nic_tune":
-        setActiveTab("gpu");
-        setOpenNetProbeSignal((n) => n + 1);
+        requestGpuSection("network", "net-probe-section");
         break;
       case "open_shaders":
-        setActiveTab("gpu");
-        window.setTimeout(() => {
-          document.getElementById("shader-cache-section")?.scrollIntoView({ behavior: "smooth" });
-        }, 120);
+        requestGpuSection("shaders", "shader-cache-section");
         break;
       case "purge_standby":
         if (!guardPreview("Purge Standby RAM", "Очистка Standby RAM")) {
@@ -1253,9 +1297,7 @@ export default function App() {
   }
 
   async function handleCheckUpdates(): Promise<UpdateCheckResult> {
-    if (guardPreview("Check for Updates", "Проверка обновлений")) {
-      throw previewMessage("Check for Updates", "Проверка обновлений");
-    }
+    requireTauri("Check for Updates", "Проверка обновлений");
     const res = await api.checkForUpdates();
     setUpdateInfo(res);
     return res;
@@ -1266,9 +1308,7 @@ export default function App() {
     assetName: string,
     expectedSha256: string | null
   ): Promise<UpdateInstallResult> {
-    if (guardPreview("Install Update", "Установка обновления")) {
-      throw previewMessage("Install Update", "Установка обновления");
-    }
+    requireTauri("Install Update", "Установка обновления");
     setInstallingUpdate(true);
     try {
       const res = await api.downloadAndInstallUpdate(
@@ -1300,9 +1340,7 @@ export default function App() {
   }
 
   async function handleExportProfile(): Promise<string> {
-    if (guardPreview("Export profile", "Экспорт профиля")) {
-      throw previewMessage("Export profile", "Экспорт профиля");
-    }
+    requireTauri("Export profile", "Экспорт профиля");
     const json = await api.exportProfileJson();
     await refreshSafetyAndLogs();
     pushToast(
@@ -1380,15 +1418,23 @@ export default function App() {
   }
 
   async function handlePurgeMemory(mode: PurgeMode): Promise<PurgeResult> {
-    if (guardPreview("Purge Standby RAM", "Очистка Standby RAM")) {
-      throw previewMessage("Purge Standby RAM", "Очистка Standby RAM");
+    requireTauri("Purge Standby RAM", "Очистка Standby RAM");
+    if (purgeBusyRef.current) {
+      throw tr("Memory purge already in progress.", "Очистка памяти уже выполняется.");
     }
-    const res = await api.purgeMemory(mode);
-    setMemory(await api.getMemorySnapshot());
-    setBoostReport(await api.getBoostStatus());
-    await refreshSafetyAndLogs();
-    pushToast(res.dry_run ? "amber" : "green", res.message);
-    return res;
+    purgeBusyRef.current = true;
+    setPurgeBusy(true);
+    try {
+      const res = await api.purgeMemory(mode);
+      setMemory(await api.getMemorySnapshot());
+      setBoostReport(await api.getBoostStatus());
+      await refreshSafetyAndLogs();
+      pushToast(res.dry_run ? "amber" : "green", res.message);
+      return res;
+    } finally {
+      purgeBusyRef.current = false;
+      setPurgeBusy(false);
+    }
   }
 
   const handleRefreshAudit = useCallback(async () => {
@@ -1415,9 +1461,7 @@ export default function App() {
   }
 
   async function handleSaveAutoPurge(cfg: AutoPurgeConfig): Promise<AutoPurgeConfig> {
-    if (guardPreview("Save Auto-Purge", "Сохранение Auto-Purge")) {
-      throw previewMessage("Save Auto-Purge", "Сохранение Auto-Purge");
-    }
+    requireTauri("Save Auto-Purge", "Сохранение Auto-Purge");
     const saved = await api.setAutoPurgeConfig(cfg);
     setAutoPurge(saved);
     await refreshSafetyAndLogs();
@@ -1429,9 +1473,7 @@ export default function App() {
     enable: boolean,
     reason: string
   ): Promise<TimerResolutionInfo> {
-    if (guardPreview("System Timer", "Системный таймер")) {
-      throw previewMessage("System Timer", "Системный таймер");
-    }
+    requireTauri("System Timer", "Системный таймер");
     const info = await api.setTimerResolution(desiredMs, enable, reason);
     setTimerInfo(info);
     await refreshSafetyAndLogs();
@@ -1439,9 +1481,7 @@ export default function App() {
   }
 
   async function handleToggleAutoTimerForGames(enabled: boolean): Promise<TimerResolutionInfo> {
-    if (guardPreview("Auto Timer for Games", "Авто-таймер для игр")) {
-      throw previewMessage("Auto Timer for Games", "Авто-таймер для игр");
-    }
+    requireTauri("Auto Timer for Games", "Авто-таймер для игр");
     const info = await api.setAutoTimerForGames(enabled);
     setTimerInfo(info);
     return info;
@@ -1464,6 +1504,9 @@ export default function App() {
 
   async function handleToggleGamingMode() {
     if (guardPreview("Boost Mode", "Режим Boost")) return;
+    if (boostBusyRef.current) return;
+    boostBusyRef.current = true;
+    setBoostBusy(true);
     try {
       const report = await api.setGamingMode(!gamingMode);
       setGamingMode(report.active);
@@ -1487,30 +1530,33 @@ export default function App() {
       }
     } catch (err) {
       pushToast("red", String(err));
+    } finally {
+      boostBusyRef.current = false;
+      setBoostBusy(false);
     }
   }
 
   async function handleChangeProfile(profile: "esports" | "laptop") {
     if (guardPreview("Switch profile", "Смена профиля")) return;
-    if (!settings || settings.boost_profile === profile) return;
-    try {
-      const saved = await api.updateAppSettings({ ...settings, boost_profile: profile });
-      setSettings(saved);
-      if (gamingMode) {
-        const report = await api.setGamingMode(true);
-        setBoostReport(report);
-        setTimerInfo(await api.getTimerResolution());
+    await enqueueSettingsMutation(
+      (cur) => (cur.boost_profile === profile ? null : { ...cur, boost_profile: profile }),
+      async () => {
+        if (gamingMode) {
+          const [report, tmr] = await Promise.all([
+            api.getBoostStatus(),
+            api.getTimerResolution(),
+          ]);
+          setBoostReport(report);
+          setTimerInfo(tmr);
+        }
+        pushToast(
+          "green",
+          profile === "laptop"
+            ? tr("Profile «Laptop · 1.0 ms» active", "Профиль «Ноутбук · 1.0 мс» активен")
+            : tr("Profile «Desktop · 0.5 ms» active", "Профиль «ПК · 0.5 мс» активен")
+        );
       }
-      await refreshSafetyAndLogs();
-      pushToast(
-        "green",
-        profile === "laptop"
-          ? tr("Profile «Laptop · 1.0 ms» active", "Профиль «Ноутбук · 1.0 мс» активен")
-          : tr("Profile «Desktop · 0.5 ms» active", "Профиль «ПК · 0.5 мс» активен")
-      );
-    } catch (err) {
-      pushToast("red", String(err));
-    }
+    );
   }
 
   async function handleCompleteOnboarding(opts: {
@@ -1568,9 +1614,7 @@ export default function App() {
   }
 
   async function handleRevertAll(): Promise<RevertReport> {
-    if (guardPreview("Restore All Defaults", "Сброс всех настроек")) {
-      throw previewMessage("Restore All Defaults", "Сброс всех настроек");
-    }
+    requireTauri("Restore All Defaults", "Сброс всех настроек");
     const rep = await api.revertAllToDefaults();
     await loadCoreData();
     pushToast(
@@ -1581,9 +1625,7 @@ export default function App() {
   }
 
   async function handleRestoreSnapshot(filename: string): Promise<RevertReport> {
-    if (guardPreview("Restore Snapshot", "Восстановление снапшота")) {
-      throw previewMessage("Restore Snapshot", "Восстановление снапшота");
-    }
+    requireTauri("Restore Snapshot", "Восстановление снапшота");
     const rep = await api.restoreBackupSnapshot(filename);
     await loadCoreData();
     return rep;
@@ -1619,6 +1661,8 @@ export default function App() {
           >
             <CompactHud
               gamingModeActive={gamingMode}
+              boostBusy={boostBusy}
+              purgeBusy={purgeBusy}
               dryRun={safety?.dry_run ?? false}
               cpuUsage={cpuUsage}
               memory={memory}
@@ -1704,10 +1748,7 @@ export default function App() {
                 }}
                 onToggleLanguage={() => void handleChangeLanguage(isEn ? "ru" : "en")}
                 onToggleCompactMode={() => void handleToggleCompactMode()}
-                onOpenNetProbe={() => {
-                  setActiveTab("gpu");
-                  setOpenNetProbeSignal((n) => n + 1);
-                }}
+                onOpenNetProbe={() => requestGpuSection("network", "net-probe-section")}
                 onOpenFrametimeAnalyzer={() => {
                   setFrametimeLoaded(true);
                   setFrametimeOpen(true);
@@ -1763,6 +1804,7 @@ export default function App() {
               safety={safety}
               settings={settings}
               gamingModeActive={gamingMode}
+              boostBusy={boostBusy}
               powerSource={powerSource}
               updateInfo={updateInfo}
               updateStage={updateStage}
@@ -1821,6 +1863,7 @@ export default function App() {
                       timer={timerInfo}
                       settings={settings}
                       gamingModeActive={gamingMode}
+                      boostBusy={boostBusy}
                       dryRun={safety?.dry_run ?? false}
                       boostReport={boostReport}
                       systemAudit={systemAudit}
@@ -1848,9 +1891,7 @@ export default function App() {
                       onReapplyDrift={handleReapplyDrift}
                       onDismissDrift={handleDismissDrift}
                       onRunBenchmark={async () => {
-                        if (guardPreview("Latency Benchmark", "Тест задержки")) {
-                          throw previewMessage("Latency Benchmark", "Тест задержки");
-                        }
+                        requireTauri("Latency Benchmark", "Тест задержки");
                         return api.runLatencyBenchmark();
                       }}
                       onLoadNoisyProcesses={handleLoadNoisyProcesses}
@@ -1916,8 +1957,8 @@ export default function App() {
                           features={gamingFeatures}
                           topology={topology}
                           shaderCaches={shaderCaches}
-                          openNetProbeSignal={openNetProbeSignal}
-                          onConsumeNetProbeSignal={consumeNetProbeSignal}
+                          gpuNavRequest={gpuNavRequest}
+                          onConsumeGpuNavRequest={consumeGpuNavRequest}
                           onRefresh={refreshGpuData}
                           onRefreshShaderCaches={refreshShaderCaches}
                           onCleanShaderCaches={handleCleanShaderCaches}

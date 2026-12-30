@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { Info, ShieldCheck, X } from "lucide-react";
-import { APEX_EASE, registerOverlayEscape } from "./UiMotion";
+import { APEX_EASE } from "./UiMotion";
+import { useAnchoredPopover } from "./ui/useAnchoredPopover";
 import { useLang } from "../lib/i18n";
 
 export interface TechInfoSpec {
@@ -12,91 +13,24 @@ export interface TechInfoSpec {
   safetyNote: string;
 }
 
-const POPOVER_MAX_WIDTH = 320;
-const EDGE_MARGIN = 12;
-
 export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
   const { t } = useLang();
   const [open, setOpen] = useState(false);
-  const [coords, setCoords] = useState<{
-    top: number;
-    left: number;
-    width: number;
-    maxHeight: number;
-    openAbove: boolean;
-  }>({
-    top: 0,
-    left: 0,
-    width: POPOVER_MAX_WIDTH,
-    maxHeight: 420,
-    openAbove: false,
-  });
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), []);
 
-  const closeAndRestoreFocus = useCallback(() => {
-    setOpen(false);
-    btnRef.current?.focus();
-  }, []);
-
-  const reposition = useCallback(() => {
-    const btn = btnRef.current;
-    if (!btn) return;
-    const rect = btn.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const width = Math.min(POPOVER_MAX_WIDTH, Math.max(220, vw - EDGE_MARGIN * 2));
-    const maxHeight = Math.max(160, vh - EDGE_MARGIN * 2);
-    const popH = Math.min(popRef.current?.offsetHeight ?? 200, maxHeight);
-
-    const minLeft = vw >= 820 ? Math.min(224, vw - width - EDGE_MARGIN) : EDGE_MARGIN;
-    const maxLeft = Math.max(EDGE_MARGIN, vw - width - EDGE_MARGIN);
-    const desiredLeft = rect.right - width;
-    const left = Math.max(minLeft, Math.min(desiredLeft, maxLeft));
-
-    const spaceBelow = vh - rect.bottom - EDGE_MARGIN;
-    const spaceAbove = rect.top - EDGE_MARGIN;
-    const openAbove = spaceBelow < popH && spaceAbove > spaceBelow;
-    const rawTop = openAbove ? rect.top - popH - 6 : rect.bottom + 6;
-    const top = Math.max(EDGE_MARGIN, Math.min(rawTop, Math.max(EDGE_MARGIN, vh - popH - EDGE_MARGIN)));
-
-    setCoords({ top, left, width, maxHeight, openAbove });
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    reposition();
-    const raf = requestAnimationFrame(reposition);
-    return () => cancelAnimationFrame(raf);
-  }, [open, reposition]);
-
-  useEffect(() => {
-    if (!open) return;
-    const unregisterEsc = registerOverlayEscape(closeAndRestoreFocus);
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (btnRef.current?.contains(target)) return;
-      if (popRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onScroll = (e: Event) => {
-      if (popRef.current && e.target instanceof Node && popRef.current.contains(e.target)) {
-        return;
-      }
-      setOpen(false);
-    };
-    const onResize = () => reposition();
-
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("resize", onResize);
-    window.addEventListener("scroll", onScroll, true);
-    return () => {
-      unregisterEsc();
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("scroll", onScroll, true);
-    };
-  }, [open, closeAndRestoreFocus, reposition]);
+  const { coords, closeAndRestoreFocus } = useAnchoredPopover({
+    open,
+    onClose: close,
+    anchorRef: btnRef,
+    popoverRef: popRef,
+    maxWidth: 320,
+    minWidth: 220,
+    defaultHeight: 200,
+    avoidSidebar: true,
+    closeOnOutsideScroll: true,
+  });
 
   const specTriggerLabel = t(
     "Zero-Placebo Technical Specification",
@@ -133,6 +67,7 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
                 ref={popRef}
                 role="dialog"
                 aria-label={spec.title}
+                tabIndex={-1}
                 initial={{ opacity: 0, y: coords.openAbove ? 4 : -4, scale: 0.98 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: coords.openAbove ? 3 : -3, scale: 0.98 }}

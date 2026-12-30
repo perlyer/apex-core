@@ -9,6 +9,19 @@
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
   <link rel="icon" type="image/png" sizes="32x32" href="./assets/favicon-32.png" />
   <meta name="theme-color" content="#17181b" />
+  <script>
+    (function () {
+      var t = "dark";
+      try {
+        var s = localStorage.getItem("apex-site-theme");
+        if (s === "dark" || s === "light") t = s;
+        else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) t = "light";
+      } catch (e) {}
+      document.documentElement.setAttribute("data-theme", t);
+      var m = document.querySelector('meta[name="theme-color"]');
+      if (m) m.setAttribute("content", t === "light" ? "#eceef2" : "#17181b");
+    })();
+  </script>
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://perlyer.github.io/apex-core/" />
   <meta property="og:title" content="ApexCore — Anti-Cheat-Safe Windows 10/11 Gaming &amp; FPS Optimizer" />
@@ -176,7 +189,7 @@
     .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; font-weight: 600; font-size: 14.5px; padding: 11px 20px; border-radius: 9px; border: 1px solid transparent; cursor: pointer; transition: transform 90ms ease, background 120ms ease, filter 120ms ease, border-color 120ms ease; white-space: nowrap; }
     .btn:active { transform: translateY(1px); }
     .btn-primary { background: linear-gradient(180deg, var(--accent-top) 0%, var(--accent) 100%); border-color: rgba(0, 0, 0, 0.14); color: var(--text-on-accent); box-shadow: var(--shadow-btn); }
-    .btn-primary:hover { filter: brightness(1.04); }
+    .btn-primary:hover { background: linear-gradient(180deg, var(--accent-hover) 0%, var(--accent) 100%); filter: brightness(1.03); }
     .btn-secondary { background: var(--bg-control); border-color: var(--border-subtle); color: var(--text-primary); }
     .btn-secondary:hover { background: var(--bg-active); border-color: var(--border-strong); }
 
@@ -198,6 +211,7 @@
 
     /* Sections */
     section { padding: 64px 0 0; }
+    section[id] { scroll-margin-top: 72px; }
     .sec-head { max-width: 690px; margin: 0 auto 32px; text-align: center; }
     .sec-eyebrow { font-family: var(--font-mono); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.09em; color: var(--accent-text); margin-bottom: 8px; }
     .sec-head h2 { margin: 0 0 10px; font-family: var(--font-display); font-size: clamp(26px, 3.6vw, 34px); letter-spacing: -0.03em; line-height: 1.15; }
@@ -254,7 +268,7 @@
     .dl-card h3 { margin: 0 0 2px; font-size: 16.5px; }
     .dl-arch { font-family: var(--font-mono); font-size: 12.5px; color: var(--text-muted); margin-bottom: 16px; }
     .dl-main { display: block; width: 100%; text-decoration: none; font-size: 13.5px; font-weight: 600; padding: 10px 14px; border-radius: 8px; background: linear-gradient(180deg, var(--accent-top) 0%, var(--accent) 100%); border: 1px solid rgba(0, 0, 0, 0.14); color: var(--text-on-accent); box-shadow: var(--shadow-btn); margin-bottom: 10px; transition: filter 120ms ease, background 120ms ease; }
-    .dl-main:hover { filter: brightness(1.04); }
+    .dl-main:hover { background: linear-gradient(180deg, var(--accent-hover) 0%, var(--accent) 100%); filter: brightness(1.03); }
     .dl-main.alt { background: var(--bg-control); border-color: var(--border-subtle); color: var(--text-primary); box-shadow: none; }
     .dl-main.alt:hover { background: var(--bg-active); border-color: var(--border-strong); filter: none; }
     .dl-note { font-size: 12.5px; color: var(--text-secondary); margin-top: auto; }
@@ -290,6 +304,13 @@
     }
     @media (max-width: 640px) {
       .wrap { padding: 0 16px; }
+      .nav-inner { gap: 8px; }
+      .brand { gap: 8px; font-size: 15.5px; min-width: 0; }
+      .brand .ver-pill { display: none; }
+      .nav-actions { gap: 6px; }
+      .seg-btn { padding: 4px 6px; font-size: 11.5px; }
+      .nav-gh { padding: 6px 8px; }
+      .nav-gh span { display: none; }
       .hero { padding-top: 40px; }
       section { padding-top: 48px; }
       .stats-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -348,7 +369,7 @@
           <button type="button" class="seg-btn lang-btn" data-lang="en" aria-pressed="true">EN</button>
           <button type="button" class="seg-btn lang-btn" data-lang="ru" aria-pressed="false">RU</button>
         </div>
-        <a class="nav-gh" href="https://github.com/perlyer/apex-core" rel="noopener">
+        <a class="nav-gh" href="https://github.com/perlyer/apex-core" rel="noopener" aria-label="GitHub" title="GitHub">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
           <span>GitHub</span>
         </a>
@@ -862,18 +883,54 @@
       document.querySelectorAll(".theme-btn").forEach(function (btn) {
         btn.addEventListener("click", function () { applyTheme(btn.getAttribute("data-theme-choice")); });
       });
+      function copyTextFallback(text) {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        var ok = false;
+        try {
+          ok = document.execCommand("copy");
+        } catch (e) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        return ok;
+      }
+
       document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
+        var resetTimer = null;
+        function markCopied() {
+          if (resetTimer !== null) {
+            clearTimeout(resetTimer);
+            resetTimer = null;
+          }
+          btn.classList.add("copied");
+          btn.textContent = i18n[currentLang].copied_btn;
+          resetTimer = setTimeout(function () {
+            btn.classList.remove("copied");
+            btn.textContent = i18n[currentLang].copy_btn;
+            resetTimer = null;
+          }, 1600);
+        }
+
         btn.addEventListener("click", function () {
           var el = document.getElementById(btn.getAttribute("data-copy-target"));
-          if (!el || !navigator.clipboard) return;
-          navigator.clipboard.writeText(el.textContent || "").then(function () {
-            btn.classList.add("copied");
-            btn.textContent = i18n[currentLang].copied_btn;
-            setTimeout(function () {
-              btn.classList.remove("copied");
-              btn.textContent = i18n[currentLang].copy_btn;
-            }, 1600);
-          }).catch(function () {});
+          if (!el) return;
+          var text = el.textContent || "";
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            navigator.clipboard.writeText(text).then(markCopied).catch(function () {
+              if (copyTextFallback(text)) markCopied();
+            });
+          } else if (copyTextFallback(text)) {
+            markCopied();
+          }
         });
       });
 

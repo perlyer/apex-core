@@ -1,7 +1,7 @@
 use crate::modules::gpu_interrupts::RegistryActionOutcome;
 use crate::modules::safety_vault::{
-    enumerate_registry_subkeys, enumerate_registry_values, read_reg_string as read_hive_string,
-    read_reg_u32 as read_hive_u32, read_registry_value_raw,
+    decode_utf16le_nul, enumerate_registry_subkeys, enumerate_registry_values,
+    read_reg_string as read_hive_string, read_reg_u32 as read_hive_u32, read_registry_value_raw,
     registry_key_exists as reg_key_exists_hkey, to_wide_null, RegistryHive, RegistryValueData,
     SafetyVault,
 };
@@ -633,12 +633,22 @@ pub fn restart_network_adapter(
                     dis_cr
                 ))
             } else {
-                std::thread::sleep(Duration::from_millis(400));
-                let en_cr = CM_Enable_DevNode(devinst, 0);
-                if en_cr != CR_SUCCESS {
+                const RETRY_DELAYS_MS: [u64; 4] = [400, 600, 1000, 1500];
+                let mut last_en_cr = CR_SUCCESS;
+                let mut enabled_ok = false;
+                for delay_ms in RETRY_DELAYS_MS {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    last_en_cr = CM_Enable_DevNode(devinst, 0);
+                    if last_en_cr == CR_SUCCESS {
+                        enabled_ok = true;
+                        break;
+                    }
+                }
+                if !enabled_ok {
                     Err(format!(
-                        "CM_Enable_DevNode failed for {pnp_id} (CONFIGRET {:?}). Check Device Manager.",
-                        en_cr
+                        "CM_Enable_DevNode failed after {} attempts for {pnp_id} (CONFIGRET {:?}). Check Device Manager.",
+                        RETRY_DELAYS_MS.len(),
+                        last_en_cr
                     ))
                 } else {
                     Ok(())
@@ -792,14 +802,7 @@ fn read_enum_options(enum_subkey: &str) -> Vec<NicParamOption> {
         if val_type != REG_SZ.0 {
             continue;
         }
-        let u16s: Vec<u16> = data_buf
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .take_while(|&w| w != 0)
-            .collect();
-        let label = String::from_utf16_lossy(&u16s).trim().to_string();
+        let label = decode_utf16le_nul(&data_buf).trim().to_string();
         if !value_name.is_empty() && !label.is_empty() {
             options.push(NicParamOption {
                 value: value_name,

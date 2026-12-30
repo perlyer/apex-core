@@ -4,12 +4,7 @@ import { AnimatePresence, motion } from "framer-motion";
 
 export const APEX_EASE: [number, number, number, number] = [0.2, 0, 0, 1];
 
-export const APEX_SPRING = {
-  duration: 0.15,
-  ease: APEX_EASE,
-};
-
-export const APEX_SPRING_SNAPPY = {
+const APEX_SPRING_SNAPPY = {
   duration: 0.12,
   ease: APEX_EASE,
 };
@@ -47,15 +42,59 @@ export function registerOverlayEscape(handler: () => void): () => void {
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+interface DialogFocusEntry {
+  containerRef: RefObject<HTMLElement | null>;
+}
+
+// Shared LIFO focus-trap stack mirroring escapeStack so only the topmost open
+// dialog/drawer traps Tab navigation when overlays stack.
+const dialogFocusStack: DialogFocusEntry[] = [];
+let dialogTabListenerAttached = false;
+
+function handleGlobalDialogTab(e: KeyboardEvent) {
+  if (e.key !== "Tab" || dialogFocusStack.length === 0) return;
+  const top = dialogFocusStack[dialogFocusStack.length - 1];
+  const root = top.containerRef.current;
+  if (!root) return;
+  const nodes = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.offsetParent !== null
+  );
+  if (nodes.length === 0) {
+    e.preventDefault();
+    root.focus();
+    return;
+  }
+  const first = nodes[0];
+  const last = nodes[nodes.length - 1];
+  const active = document.activeElement as HTMLElement | null;
+  if (e.shiftKey) {
+    if (!active || active === first || !root.contains(active)) {
+      e.preventDefault();
+      last.focus();
+    }
+  } else if (!active || active === last || !root.contains(active)) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
 export function useDialogFocus(open: boolean, containerRef: RefObject<HTMLElement | null>) {
   const prevFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || typeof window === "undefined") return;
     prevFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
+    const entry: DialogFocusEntry = { containerRef };
+    dialogFocusStack.push(entry);
+    if (!dialogTabListenerAttached) {
+      window.addEventListener("keydown", handleGlobalDialogTab);
+      dialogTabListenerAttached = true;
+    }
+
     const raf = requestAnimationFrame(() => {
+      if (dialogFocusStack[dialogFocusStack.length - 1] !== entry) return;
       const root = containerRef.current;
       if (!root) return;
       if (!root.contains(document.activeElement)) {
@@ -64,36 +103,14 @@ export function useDialogFocus(open: boolean, containerRef: RefObject<HTMLElemen
       }
     });
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Tab") return;
-      const root = containerRef.current;
-      if (!root) return;
-      const nodes = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        (el) => el.offsetParent !== null
-      );
-      if (nodes.length === 0) {
-        e.preventDefault();
-        root.focus();
-        return;
-      }
-      const first = nodes[0];
-      const last = nodes[nodes.length - 1];
-      const active = document.activeElement as HTMLElement | null;
-      if (e.shiftKey) {
-        if (!active || active === first || !root.contains(active)) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else if (!active || active === last || !root.contains(active)) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
     return () => {
       cancelAnimationFrame(raf);
-      window.removeEventListener("keydown", onKeyDown);
+      const idx = dialogFocusStack.lastIndexOf(entry);
+      if (idx !== -1) dialogFocusStack.splice(idx, 1);
+      if (dialogFocusStack.length === 0 && dialogTabListenerAttached) {
+        window.removeEventListener("keydown", handleGlobalDialogTab);
+        dialogTabListenerAttached = false;
+      }
       const prev = prevFocusRef.current;
       if (prev && prev.isConnected) {
         prev.focus();
@@ -181,7 +198,7 @@ export function AnimatedModal({
 interface ToggleSwitchProps {
   checked: boolean;
   onChange: (next: boolean) => void;
-  accent?: "blue" | "emerald" | "amber" | "accent";
+  accent?: "accent" | "amber";
   disabled?: boolean;
   ariaLabel?: string;
 }

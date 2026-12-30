@@ -98,7 +98,7 @@ export function OnboardingModal({
               </Badge>
             )}
             {primaryGpu && (
-              <Badge mono className="max-w-[260px] truncate">
+              <Badge mono title={primaryGpu.name} className="max-w-[260px]">
                 {primaryGpu.name}
               </Badge>
             )}

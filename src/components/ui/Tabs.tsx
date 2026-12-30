@@ -145,7 +145,7 @@ function TabsTrigger({
       {badge !== undefined && badge !== null && (
         <span
           className={cn(
-            "relative z-10 ml-0.5 rounded px-1.5 py-0.2 font-mono text-[10.5px] tabular-nums",
+            "relative z-10 ml-0.5 rounded px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums",
             active
               ? "bg-[var(--bg-inset)] text-[var(--accent-text)]"
               : "bg-[var(--bg-inset)] text-[var(--fg-muted)]"

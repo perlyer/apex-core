@@ -1,8 +1,8 @@
 use crate::modules::cpu_manager::WatchdogRule;
 use crate::modules::memory_timer::{default_true, AutoPurgeConfig};
 use crate::modules::safety_vault::{
-    encode_base64_custom, lock_or_recover, normalize_win_path, to_wide_null, wait_for_pid_exit,
-    write_json_atomic, SafetyVault,
+    encode_base64_custom, lock_or_recover, normalize_win_path, resolve_app_data_dir, system32_exe,
+    to_wide_null, wait_for_pid_exit, write_json_atomic, SafetyVault, CREATE_NO_WINDOW,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
@@ -26,7 +26,6 @@ pub const GITHUB_DOWNLOAD_PREFIX: &str = "https://github.com/perlyer/apex-core/r
 const GITHUB_DOWNLOAD_PREFIX_LEGACY: &str =
     "https://github.com/perlyer/ApexCore/releases/download/";
 pub const PROFILE_SCHEMA_VERSION: u32 = 1;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_PROFILE_JSON_BYTES: usize = 2_000_000;
 const MIN_INSTALLER_SIZE_BYTES: usize = 100_000;
 const MAX_DOWNLOAD_BYTES: usize = 150 * 1024 * 1024;
@@ -997,6 +996,10 @@ pub fn sanitize_asset_filename(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+pub fn should_fetch_checksum_asset(asset_digest: Option<&str>, asset_name: &str) -> bool {
+    parse_sha256_from_digest_or_sums(asset_digest, None, asset_name).is_none()
+}
+
 pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckResult {
     let install_kind = detect_install_kind();
     let kind_str = install_kind.as_str().to_string();
@@ -1124,16 +1127,19 @@ pub fn check_github_updates(current_version: &str, is_en: bool) -> UpdateCheckRe
         .and_then(|v| v.as_str());
 
     let mut sums_text: Option<String> = None;
-    if let (Some(sel_name), None) = (asset_name.as_deref(), asset_digest) {
-        if let Some(sums_asset) = select_checksum_asset(assets, sel_name) {
-            if let Some(sums_url) = sums_asset
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-            {
-                if validate_update_download_url(sums_url).is_ok() {
-                    if let Ok((200, bytes)) = winhttp_get(sums_url, &api_headers, 8_000, |_, _| {})
-                    {
-                        sums_text = Some(String::from_utf8_lossy(&bytes).into_owned());
+    if let Some(sel_name) = asset_name.as_deref() {
+        if should_fetch_checksum_asset(asset_digest, sel_name) {
+            if let Some(sums_asset) = select_checksum_asset(assets, sel_name) {
+                if let Some(sums_url) = sums_asset
+                    .get("browser_download_url")
+                    .and_then(|v| v.as_str())
+                {
+                    if validate_update_download_url(sums_url).is_ok() {
+                        if let Ok((200, bytes)) =
+                            winhttp_get(sums_url, &api_headers, 8_000, |_, _| {})
+                        {
+                            sums_text = Some(String::from_utf8_lossy(&bytes).into_owned());
+                        }
                     }
                 }
             }
@@ -1257,6 +1263,88 @@ pub fn parse_native_updater_args(args: &[String]) -> Option<NativeUpdaterArgs> {
     })
 }
 
+fn is_path_reparse_or_symlink(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensures the updater helper only executes/copies a regular `.exe`/`.msi` staged strictly inside
+/// `<updates_root>` with no symlink/junction reparse points along the path.
+pub fn validate_updater_staged_file(
+    downloaded_file: &Path,
+    updates_root: &Path,
+) -> Result<PathBuf, String> {
+    if !downloaded_file.is_absolute() || is_path_reparse_or_symlink(downloaded_file) {
+        return Err("Updater payload path is missing, relative, or a reparse point.".to_string());
+    }
+    if is_path_reparse_or_symlink(updates_root) {
+        return Err("Updates staging root is missing or a reparse point.".to_string());
+    }
+    let file_name = downloaded_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Invalid updater payload filename.".to_string())?;
+    let _ = sanitize_asset_filename(file_name)?;
+
+    let canon_root = fs::canonicalize(updates_root)
+        .map_err(|e| format!("Failed to canonicalize updates root: {e}"))?;
+    let canon_file = fs::canonicalize(downloaded_file)
+        .map_err(|e| format!("Failed to canonicalize updater payload: {e}"))?;
+    if canon_file == canon_root || !canon_file.starts_with(&canon_root) {
+        return Err("Updater payload escapes staging updates directory.".to_string());
+    }
+
+    // Also reject any reparse point on intermediate directories inside updates_root.
+    if let Ok(rel) = downloaded_file.strip_prefix(updates_root) {
+        let mut cursor = updates_root.to_path_buf();
+        for comp in rel.components() {
+            cursor.push(comp);
+            if is_path_reparse_or_symlink(&cursor) {
+                return Err("Reparse point detected inside updates staging path.".to_string());
+            }
+        }
+    }
+    Ok(canon_file)
+}
+
+/// Prunes stale `updates/upd-*` helper staging directories from previous updates on normal boot.
+pub fn cleanup_stale_update_dirs(base_dir: &Path) {
+    let updates_dir = base_dir.join("updates");
+    if !updates_dir.exists() || is_path_reparse_or_symlink(&updates_dir) {
+        return;
+    }
+    let current_dir_name = format!("upd-{}", std::process::id());
+    let Ok(entries) = fs::read_dir(&updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("upd-") || name == current_dir_name {
+            continue;
+        }
+        if is_path_reparse_or_symlink(&p) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&p);
+    }
+}
+
 /// Executes built-in zero-PowerShell update helper mode when spawned with `--apex-update-helper`.
 /// Returns `true` if helper mode ran (caller should exit immediately without starting Tauri UI).
 pub fn maybe_run_native_updater_helper() -> bool {
@@ -1268,34 +1356,39 @@ pub fn maybe_run_native_updater_helper() -> bool {
     wait_for_pid_exit(opts.parent_pid, 30_000);
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    // Re-verify SHA-256 right before executing/copying the staged payload to defeat %TEMP% TOCTOU.
-    let Some(expected_sha) = opts.expected_sha256.as_deref() else {
-        let _ = fs::remove_file(&opts.downloaded_file);
+    let updates_root = resolve_app_data_dir().join("updates");
+    let Ok(staged_file) = validate_updater_staged_file(&opts.downloaded_file, &updates_root) else {
         return true;
     };
-    let Ok(disk_bytes) = fs::read(&opts.downloaded_file) else {
+
+    // Re-verify SHA-256 right before executing/copying the staged payload to defeat TOCTOU.
+    let Some(expected_sha) = opts.expected_sha256.as_deref() else {
+        let _ = fs::remove_file(&staged_file);
+        return true;
+    };
+    let Ok(disk_bytes) = fs::read(&staged_file) else {
         return true;
     };
     if !sha256_hex(&disk_bytes).eq_ignore_ascii_case(expected_sha) {
-        let _ = fs::remove_file(&opts.downloaded_file);
+        let _ = fs::remove_file(&staged_file);
         return true;
     }
 
-    let dl_name_lower = opts
-        .downloaded_file
+    let dl_name_lower = staged_file
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     let my_pid = std::process::id();
     let mut relaunch_exe: Option<PathBuf> = None;
+    let msiexec_path = system32_exe("msiexec.exe");
 
     if opts.kind == "nsis" {
         if dl_name_lower.ends_with(".msi") {
-            let status = Command::new("msiexec.exe")
+            let status = Command::new(&msiexec_path)
                 .args([
                     "/i",
-                    &normalize_win_path(&opts.downloaded_file),
+                    &normalize_win_path(&staged_file),
                     "/passive",
                     "/norestart",
                 ])
@@ -1310,7 +1403,7 @@ pub fn maybe_run_native_updater_helper() -> bool {
                 && !target_norm
                     .chars()
                     .any(|c| matches!(c, '"' | '\r' | '\n' | '\0'));
-            let mut cmd = Command::new(&opts.downloaded_file);
+            let mut cmd = Command::new(&staged_file);
             cmd.arg("/S");
             if safe_nsis_dir {
                 // NSIS requires `/D=<path>` as the absolute final unquoted argument, even with spaces.
@@ -1322,19 +1415,41 @@ pub fn maybe_run_native_updater_helper() -> bool {
             }
         }
     } else if dl_name_lower.ends_with(".msi") {
-        let _ = Command::new("msiexec.exe")
-            .args(["/i", &normalize_win_path(&opts.downloaded_file), "/qn"])
+        let status = Command::new(&msiexec_path)
+            .args(["/i", &normalize_win_path(&staged_file), "/qn"])
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+        if status.is_ok_and(|s| s.success()) {
+            let default_installed = std::env::var_os("LOCALAPPDATA").map(|p| {
+                PathBuf::from(p)
+                    .join("Programs")
+                    .join("ApexCore")
+                    .join("ApexCore.exe")
+            });
+            relaunch_exe = default_installed
+                .filter(|p| p.exists())
+                .or_else(|| Some(opts.target_path.clone()));
+        }
     } else if dl_name_lower.contains("setup") {
-        let _ = Command::new(&opts.downloaded_file)
+        let status = Command::new(&staged_file)
             .arg("/S")
             .creation_flags(CREATE_NO_WINDOW)
             .status();
+        if status.is_ok_and(|s| s.success()) {
+            let default_installed = std::env::var_os("LOCALAPPDATA").map(|p| {
+                PathBuf::from(p)
+                    .join("Programs")
+                    .join("ApexCore")
+                    .join("ApexCore.exe")
+            });
+            relaunch_exe = default_installed
+                .filter(|p| p.exists())
+                .or_else(|| Some(opts.target_path.clone()));
+        }
     } else {
         let backup_exe = PathBuf::from(format!("{}.bak", normalize_win_path(&opts.target_path)));
         let _ = fs::copy(&opts.target_path, &backup_exe);
-        if fs::copy(&opts.downloaded_file, &opts.target_path).is_ok() {
+        if fs::copy(&staged_file, &opts.target_path).is_ok() {
             let _ = fs::remove_file(&backup_exe);
             relaunch_exe = Some(opts.target_path.clone());
         } else if backup_exe.exists() {
@@ -1356,7 +1471,7 @@ pub fn maybe_run_native_updater_helper() -> bool {
         }
     }
 
-    let _ = fs::remove_file(&opts.downloaded_file);
+    let _ = fs::remove_file(&staged_file);
     true
 }
 
@@ -1996,5 +2111,63 @@ mod tests {
         let decoded = decode_share_code(&code).expect("decode share code");
         assert!(decoded.settings.streamer_mode);
         assert!(decode_share_code("INVALID:123").is_err());
+    }
+
+    #[test]
+    fn checksum_fallback_triggers_on_empty_or_non_sha256_digest() {
+        let valid = "sha256:248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        assert!(!should_fetch_checksum_asset(
+            Some(valid),
+            "ApexCore_0.4.0_x64-setup.exe"
+        ));
+        assert!(should_fetch_checksum_asset(
+            None,
+            "ApexCore_0.4.0_x64-setup.exe"
+        ));
+        assert!(should_fetch_checksum_asset(
+            Some(""),
+            "ApexCore_0.4.0_x64-setup.exe"
+        ));
+        assert!(should_fetch_checksum_asset(
+            Some("md5:deadbeef"),
+            "ApexCore_0.4.0_x64-setup.exe"
+        ));
+    }
+
+    #[test]
+    fn validate_updater_staged_file_blocks_outside_and_traversal_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "apex_upd_stage_{}",
+            chrono::Local::now().format("%Y%m%d%H%M%S%f")
+        ));
+        let updates = base.join("updates");
+        let staged_dir = updates.join("upd-1234");
+        let outside_dir = base.join("outside");
+        fs::create_dir_all(&staged_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let valid_exe = staged_dir.join("ApexCore_0.4.0_x64-setup.exe");
+        let bad_ext = staged_dir.join("payload.ps1");
+        let outside_exe = outside_dir.join("evil.exe");
+        fs::write(&valid_exe, b"MZ").unwrap();
+        fs::write(&bad_ext, b"echo").unwrap();
+        fs::write(&outside_exe, b"MZ").unwrap();
+
+        assert!(validate_updater_staged_file(&valid_exe, &updates).is_ok());
+        assert!(validate_updater_staged_file(&bad_ext, &updates).is_err());
+        assert!(validate_updater_staged_file(&outside_exe, &updates).is_err());
+        assert!(validate_updater_staged_file(
+            &staged_dir
+                .join("..")
+                .join("..")
+                .join("outside")
+                .join("evil.exe"),
+            &updates
+        )
+        .is_err());
+
+        cleanup_stale_update_dirs(&base);
+        assert!(!staged_dir.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,13 +1,18 @@
-use crate::modules::safety_vault::{lock_or_recover, write_json_atomic, SafetyVault};
+use crate::modules::cpu_manager::query_process_image_path;
+use crate::modules::safety_vault::{
+    lock_or_recover, nt_query_system_information, to_wide_null, write_json_atomic, SafetyVault,
+};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME, HWND};
 use windows::Win32::Graphics::Gdi::{
@@ -16,13 +21,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Diagnostics::Etw::{
     CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
-    CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_DISK_IO, EVENT_TRACE_FLAG_DPC,
-    EVENT_TRACE_FLAG_INTERRUPT, EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS, EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
-    PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
-    PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION, TRACE_LEVEL_VERBOSE,
-    WNODE_FLAG_TRACED_GUID,
+    CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_HEADER_FLAG_PROCESSOR_INDEX,
+    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG, EVENT_TRACE_FLAG_DISK_IO,
+    EVENT_TRACE_FLAG_DPC, EVENT_TRACE_FLAG_INTERRUPT, EVENT_TRACE_FLAG_MEMORY_HARD_FAULTS,
+    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, TRACE_LEVEL_INFORMATION,
+    TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::ProcessStatus::{EnumDeviceDrivers, GetDeviceDriverBaseNameW};
@@ -66,17 +71,11 @@ const GUID_DISKIO: GUID = GUID::from_u128(0x3d6fa8d4_fe05_11d0_9dda_00c04fd7ba7c
 
 const KEYWORD_AUDIO_GLITCH: u64 = 0x0400_0000_0000_0000;
 const KEYWORD_DXGKRNL_CAPTURE: u64 = 0x1 | 0x4 | 0x20; // Base + VidMm paging + Present/Flip
+const KEYWORD_D3D12_PSO: u64 = 0x1 | 0x4 | 0x8 | 0x10; // Runtime / PSO object creation keywords
+const KEYWORD_ANTIMALWARE_SCAN: u64 = 0x1 | 0x2 | 0x4 | 0x10; // File / stream scan keywords
 const KEYWORD_DWM_SCHEDULE: u64 = 0x2;
-
-#[link(name = "ntdll")]
-extern "system" {
-    fn NtQuerySystemInformation(
-        system_information_class: u32,
-        system_information: *mut c_void,
-        system_information_length: u32,
-        return_length: *mut u32,
-    ) -> i32;
-}
+const FG_PID_REFRESH_US: i64 = 250_000;
+const DUAL_SESSION_IDLE_FALLBACK_MS: u64 = 1_500;
 
 const SYSTEM_MODULE_INFORMATION_CLASS: u32 = 11;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
@@ -138,6 +137,12 @@ impl StutterSensitivity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSource {
+    Kernel,
+    Frame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum HotEventKind {
     Empty = 0,
@@ -151,7 +156,30 @@ pub enum HotEventKind {
     ShaderPsoCompile = 8,
     VramPaging = 9,
     AntimalwareScan = 10,
-    ThreadPreemption = 11,
+}
+
+/// Decodes the Windows ETW CPU core index safely from `ETW_BUFFER_CONTEXT` per `EVENT_HEADER_FLAG_PROCESSOR_INDEX`.
+#[inline]
+pub fn extract_event_core_index(flags: u16, processor_index: u16, processor_number: u8) -> u16 {
+    if (flags & (EVENT_HEADER_FLAG_PROCESSOR_INDEX as u16)) != 0 {
+        processor_index
+    } else {
+        processor_number as u16
+    }
+}
+
+/// Filters `Microsoft-Windows-D3D12` events strictly to PSO/shader creation events
+/// (avoiding generic CommandList/Resource/Fence Start/Stop opcodes).
+#[inline]
+pub fn is_d3d12_pso_create_event(event_id: u16, opcode: u8) -> bool {
+    (35..=48).contains(&event_id) && (opcode == 1 || opcode == 2)
+}
+
+/// Filters `Microsoft-Windows-Antimalware-Engine` events strictly to real-time file/stream scans
+/// (excluding periodic engine heartbeat and configuration telemetry).
+#[inline]
+pub fn is_antimalware_scan_event(event_id: u16, opcode: u8) -> bool {
+    matches!(event_id, 1 | 2 | 5 | 6 | 14 | 15) && (opcode == 1 || opcode == 2)
 }
 
 /// Fixed-size, Copy event stored in the pre-allocated ring buffer (zero heap allocations on hot path).
@@ -378,6 +406,7 @@ struct DriverAccumulator {
 struct PendingTrigger {
     trigger_ts_us: i64,
     freeze_ready_us: i64,
+    trigger_wall: Instant,
     frame_ms: f64,
     baseline_ms: f64,
     trigger_kind: &'static str,
@@ -391,7 +420,12 @@ struct RecorderCore {
     display_hz: u32,
     sensitivity: StutterSensitivity,
     target_pid: Option<u32>,
-    target_exe: Option<String>,
+    target_pid_exe: Option<String>,
+    hint_exe: Option<String>,
+    kernel_active: bool,
+    frame_active: bool,
+    last_kernel_ts_us: i64,
+    last_frame_ts_us: i64,
     last_present_by_pid: HashMap<u32, i64>,
     last_dxgi_by_pid: HashMap<u32, i64>,
     last_shader_ev_us: i64,
@@ -422,7 +456,12 @@ impl RecorderCore {
             display_hz: display_hz.clamp(30, 500),
             sensitivity: StutterSensitivity::Balanced,
             target_pid: None,
-            target_exe: None,
+            target_pid_exe: None,
+            hint_exe: None,
+            kernel_active: false,
+            frame_active: false,
+            last_kernel_ts_us: 0,
+            last_frame_ts_us: 0,
             last_present_by_pid: HashMap::new(),
             last_dxgi_by_pid: HashMap::new(),
             last_shader_ev_us: 0,
@@ -441,13 +480,29 @@ impl RecorderCore {
         }
     }
 
-    fn reset_live_metrics(&mut self, display_hz: u32, drivers: Arc<DriverSymbolTable>) {
+    fn effective_target_exe(&self) -> Option<String> {
+        self.target_pid_exe
+            .clone()
+            .or_else(|| self.hint_exe.clone())
+    }
+
+    fn reset_live_metrics(
+        &mut self,
+        display_hz: u32,
+        drivers: Arc<DriverSymbolTable>,
+        kernel_active: bool,
+        frame_active: bool,
+    ) {
         self.ring.clear();
         self.drivers = drivers;
         self.driver_stats.clear();
         self.display_hz = display_hz.clamp(30, 500);
         self.target_pid = None;
-        self.target_exe = None;
+        self.target_pid_exe = None;
+        self.kernel_active = kernel_active;
+        self.frame_active = frame_active;
+        self.last_kernel_ts_us = 0;
+        self.last_frame_ts_us = 0;
         self.last_present_by_pid.clear();
         self.last_dxgi_by_pid.clear();
         self.last_shader_ev_us = 0;
@@ -463,7 +518,64 @@ impl RecorderCore {
         self.pending_trigger = None;
     }
 
+    #[cfg(test)]
     fn ingest_hot_event(&mut self, ev: HotEvent) -> Option<StutterEventReport> {
+        self.ingest_hot_event_from(SessionSource::Frame, ev, 0).0
+    }
+
+    fn advance_watermark(&mut self, source: SessionSource, ts_us: i64) {
+        match source {
+            SessionSource::Kernel => {
+                if ts_us > self.last_kernel_ts_us {
+                    self.last_kernel_ts_us = ts_us;
+                }
+            }
+            SessionSource::Frame => {
+                if ts_us > self.last_frame_ts_us {
+                    self.last_frame_ts_us = ts_us;
+                }
+            }
+        }
+    }
+
+    fn try_finalize_pending(&mut self, current_ev_ts_us: i64) -> Option<StutterEventReport> {
+        let ready = if let Some(ref pending) = self.pending_trigger {
+            if !self.kernel_active && !self.frame_active {
+                current_ev_ts_us >= pending.freeze_ready_us
+            } else {
+                let kernel_ok =
+                    !self.kernel_active || self.last_kernel_ts_us >= pending.freeze_ready_us;
+                let frame_ok =
+                    !self.frame_active || self.last_frame_ts_us >= pending.freeze_ready_us;
+                let wall_expired = pending.trigger_wall.elapsed()
+                    >= Duration::from_millis(DUAL_SESSION_IDLE_FALLBACK_MS);
+                (kernel_ok && frame_ok) || wall_expired
+            }
+        } else {
+            false
+        };
+        if !ready {
+            return None;
+        }
+        let pending = self.pending_trigger.take()?;
+        let report = self.build_report(&pending);
+        self.reports.insert(0, report.clone());
+        if self.reports.len() > MAX_STORED_REPORTS {
+            self.reports.truncate(MAX_STORED_REPORTS);
+        }
+        Some(report)
+    }
+
+    /// Returns `(optional finalized report, optional newly-active target PID needing exe resolution)`.
+    fn ingest_hot_event_from(
+        &mut self,
+        source: SessionSource,
+        ev: HotEvent,
+        cached_fg_pid: u32,
+    ) -> (Option<StutterEventReport>, Option<u32>) {
+        self.advance_watermark(source, ev.timestamp_us);
+        let mut new_target_pid: Option<u32> = None;
+
         match ev.kind {
             HotEventKind::DpcSpike | HotEventKind::IsrSpike => {
                 if ev.driver_idx != u16::MAX {
@@ -503,7 +615,7 @@ impl RecorderCore {
                 }
             }
             HotEventKind::FramePresent => {
-                self.handle_frame_present(ev);
+                new_target_pid = self.handle_frame_present(ev, cached_fg_pid);
             }
             HotEventKind::Empty => {}
             _ => {
@@ -511,24 +623,13 @@ impl RecorderCore {
             }
         }
 
-        // Flush pending frozen window once +30 ms post-stutter telemetry has arrived
-        if let Some(ref pending) = self.pending_trigger {
-            if ev.timestamp_us >= pending.freeze_ready_us {
-                let pending = self.pending_trigger.take()?;
-                let report = self.build_report(&pending);
-                self.reports.insert(0, report.clone());
-                if self.reports.len() > MAX_STORED_REPORTS {
-                    self.reports.truncate(MAX_STORED_REPORTS);
-                }
-                return Some(report);
-            }
-        }
-        None
+        let report = self.try_finalize_pending(ev.timestamp_us);
+        (report, new_target_pid)
     }
 
-    fn handle_frame_present(&mut self, ev: HotEvent) {
+    fn handle_frame_present(&mut self, ev: HotEvent, cached_fg_pid: u32) -> Option<u32> {
         if ev.pid == 0 {
-            return;
+            return None;
         }
         // Prevent double-counting DX11/DX12 frames that emit both DXGI Present (extra=0)
         // and DxgKrnl Flip (extra=1); keep DxgKrnl Flip active for Vulkan/OpenGL apps.
@@ -540,7 +641,7 @@ impl RecorderCore {
             }
         } else if let Some(&last_dxgi) = self.last_dxgi_by_pid.get(&ev.pid) {
             if ev.timestamp_us.saturating_sub(last_dxgi) < 2_000_000 {
-                return;
+                return None;
             }
         }
         let prev = self.last_present_by_pid.insert(ev.pid, ev.timestamp_us);
@@ -549,32 +650,28 @@ impl RecorderCore {
             let cutoff = ev.timestamp_us - 10_000_000;
             self.last_present_by_pid.retain(|_, ts| *ts >= cutoff);
         }
-        let Some(prev_ts) = prev else {
-            return;
-        };
+        let prev_ts = prev?;
         let delta_us = ev.timestamp_us.saturating_sub(prev_ts);
         if delta_us <= 200 {
-            return;
+            return None;
         }
         let frame_ms = (delta_us as f64) / 1000.0;
         // Filter out loading screens, menus, and Alt-Tab pauses (>= 2 seconds)
         if frame_ms >= LOADING_SCREEN_CUTOFF_MS {
-            return;
+            return None;
         }
 
         // Track foreground / primary active presenting PID
-        if self.target_pid.is_none() || self.target_pid == Some(ev.pid) {
+        let mut newly_selected_pid: Option<u32> = None;
+        if self.target_pid.is_none()
+            || (self.target_pid != Some(ev.pid) && cached_fg_pid != 0 && cached_fg_pid == ev.pid)
+        {
             self.target_pid = Some(ev.pid);
-        } else {
-            // Switch active PID only when it matches current foreground window or previous PID stalled
-            let fg_pid = current_foreground_pid();
-            if fg_pid != 0 && fg_pid == ev.pid {
-                self.target_pid = Some(ev.pid);
-                self.target_exe = None;
-            }
+            self.target_pid_exe = None;
+            newly_selected_pid = Some(ev.pid);
         }
         if self.target_pid != Some(ev.pid) {
-            return;
+            return None;
         }
 
         let mut frame_ev = ev;
@@ -594,7 +691,7 @@ impl RecorderCore {
 
         // Need a small warm-up window to establish baseline cadence
         if self.recent_frametimes.len() < 12 {
-            return;
+            return newly_selected_pid;
         }
 
         let baseline_ms = compute_recent_median(&self.recent_frametimes, 30);
@@ -620,12 +717,15 @@ impl RecorderCore {
             self.pending_trigger = Some(PendingTrigger {
                 trigger_ts_us: ev.timestamp_us,
                 freeze_ready_us: ev.timestamp_us + FLIGHT_WINDOW_AFTER_US,
+                trigger_wall: Instant::now(),
                 frame_ms,
                 baseline_ms,
                 trigger_kind: if is_spike { "spike" } else { "judder" },
                 target_pid: ev.pid,
             });
         }
+
+        newly_selected_pid
     }
 
     fn build_report(&mut self, pending: &PendingTrigger) -> StutterEventReport {
@@ -652,7 +752,7 @@ impl RecorderCore {
             baseline_ms: round2(pending.baseline_ms),
             display_hz: self.display_hz,
             target_pid: Some(pending.target_pid),
-            target_exe: self.target_exe.clone(),
+            target_exe: self.effective_target_exe(),
             audio_correl,
             window_ms: ((FLIGHT_WINDOW_BEFORE_US + FLIGHT_WINDOW_AFTER_US) / 1000) as u32,
             causes,
@@ -831,7 +931,7 @@ pub fn attribute_stutter_window(
     trigger_ts_us: i64,
     frame_ms: f64,
     baseline_ms: f64,
-    target_pid: u32,
+    _target_pid: u32,
     drivers: &DriverSymbolTable,
 ) -> (Vec<ProbableCause>, Vec<StutterTimelineEvidence>, bool) {
     let mut dpc_by_driver: HashMap<u16, (u32, u64, usize, u16)> = HashMap::new(); // (max_us, sum_us, count, core)
@@ -845,7 +945,6 @@ pub fn attribute_stutter_window(
     let mut shader_events = 0usize;
     let mut vram_paging_events = 0usize;
     let mut antimalware_events = 0usize;
-    let mut bg_preemptions = 0usize;
 
     let mut timeline = Vec::new();
 
@@ -961,11 +1060,6 @@ pub fn attribute_stutter_window(
                         core: ev.core,
                         label: "Windows Antimalware / Defender Scan Activity".to_string(),
                     });
-                }
-            }
-            HotEventKind::ThreadPreemption => {
-                if target_pid != 0 && ev.pid != 0 && ev.pid != target_pid {
-                    bg_preemptions += 1;
                 }
             }
             HotEventKind::FramePresent => {
@@ -1184,28 +1278,7 @@ pub fn attribute_stutter_window(
         });
     }
 
-    // 8. Background Thread Preemption
-    if bg_preemptions >= 12 {
-        let conf = (0.48 + ((bg_preemptions.min(30) as f64) * 0.01)).min(0.76);
-        causes.push(ProbableCause {
-            cause_id: "bg_contention".to_string(),
-            confidence: round2(conf),
-            title_en: "Background CPU Contention / Preemption".to_string(),
-            title_ru: "Конкуренция фоновых процессов за CPU".to_string(),
-            detail_en: format!(
-                "{bg_preemptions} non-game context switches preempted execution inside the stutter window. Offload noisy background apps via EcoQoS."
-            ),
-            detail_ru: format!(
-                "{bg_preemptions} переключений контекста фоновыми задачами в окне фриза. Вынесите шумные фоновые приложения через EcoQoS."
-            ),
-            driver_or_target: Some("Background Apps".to_string()),
-            fix_action: Some("open_radar".to_string()),
-            fix_label_en: Some("Offload Noisy Apps".to_string()),
-            fix_label_ru: Some("Разгрузить фон (EcoQoS)".to_string()),
-        });
-    }
-
-    // 9. System-wide Audio + Frame Correlation / Possible BIOS SMI Firmware Pause
+    // 8. System-wide Audio + Frame Correlation / Possible BIOS SMI Firmware Pause
     if audio_glitches > 0 && causes.is_empty() {
         causes.push(ProbableCause {
             cause_id: "smi_firmware".to_string(),
@@ -1327,12 +1400,14 @@ fn snapshot_drivers_via_ntapi() -> Option<DriverSymbolTable> {
     unsafe {
         let mut buf_size: u32 = 256 * 1024;
         for _ in 0..4 {
-            let mut buf = vec![0u8; buf_size as usize];
+            let word_len = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+            let mut words = vec![0u64; word_len];
+            let byte_cap = words.len() * std::mem::size_of::<u64>();
             let mut needed: u32 = 0;
-            let status = NtQuerySystemInformation(
+            let status = nt_query_system_information(
                 SYSTEM_MODULE_INFORMATION_CLASS,
-                buf.as_mut_ptr() as *mut c_void,
-                buf_size,
+                words.as_mut_ptr() as *mut c_void,
+                byte_cap as u32,
                 &mut needed,
             );
             if status == STATUS_INFO_LENGTH_MISMATCH {
@@ -1342,21 +1417,22 @@ fn snapshot_drivers_via_ntapi() -> Option<DriverSymbolTable> {
             if status != 0 {
                 return None;
             }
-            if buf.len() < 8 {
+            if byte_cap < 8 {
                 return None;
             }
-            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let bytes_ptr = words.as_ptr() as *const u8;
+            let count = std::ptr::read_unaligned(bytes_ptr as *const u32) as usize;
             let header_offset = std::mem::align_of::<RtlProcessModuleInformation>().max(8);
             let item_size = std::mem::size_of::<RtlProcessModuleInformation>();
-            let max_items = buf.len().saturating_sub(header_offset) / item_size;
+            let max_items = byte_cap.saturating_sub(header_offset) / item_size;
             let safe_count = count.min(max_items).min(2048);
 
             let mut names = Vec::with_capacity(safe_count);
             let mut ranges = Vec::with_capacity(safe_count);
             for i in 0..safe_count {
-                let ptr = buf.as_ptr().add(header_offset + i * item_size)
+                let ptr = bytes_ptr.add(header_offset + i * item_size)
                     as *const RtlProcessModuleInformation;
-                let info = &*ptr;
+                let info = std::ptr::read_unaligned(ptr);
                 let base = info.image_base as u64;
                 let size = info.image_size as u64;
                 if base == 0 || size == 0 {
@@ -1447,11 +1523,14 @@ fn snapshot_drivers_via_psapi() -> DriverSymbolTable {
 }
 
 struct CallbackContext {
+    source: SessionSource,
     core: Arc<Mutex<RecorderCore>>,
     drivers: Arc<DriverSymbolTable>,
     stop_flag: Arc<AtomicBool>,
     events_lost: Arc<AtomicU64>,
-    reports_path: PathBuf,
+    persist_tx: SyncSender<Vec<StutterEventReport>>,
+    cached_fg_pid: Arc<AtomicU32>,
+    fg_last_refresh_us: Arc<AtomicI64>,
     qpc_freq: f64,
 }
 
@@ -1459,6 +1538,22 @@ impl CallbackContext {
     #[inline]
     fn ticks_to_us(&self, ticks: i64) -> i64 {
         ((ticks as f64) * 1_000_000.0 / self.qpc_freq) as i64
+    }
+
+    #[inline]
+    fn refresh_and_get_fg_pid(&self, now_us: i64) -> u32 {
+        let last = self.fg_last_refresh_us.load(Ordering::Relaxed);
+        if now_us.saturating_sub(last) >= FG_PID_REFRESH_US
+            && self
+                .fg_last_refresh_us
+                .compare_exchange(last, now_us, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let pid = current_foreground_pid();
+            self.cached_fg_pid.store(pid, Ordering::Relaxed);
+            return pid;
+        }
+        self.cached_fg_pid.load(Ordering::Relaxed)
     }
 }
 
@@ -1500,7 +1595,11 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
     let provider = hdr.ProviderId;
     let desc = &hdr.EventDescriptor;
     let ts_us = ctx.ticks_to_us(hdr.TimeStamp);
-    let core_idx = rec.BufferContext.Anonymous.ProcessorIndex;
+    let core_idx = extract_event_core_index(
+        hdr.Flags,
+        rec.BufferContext.Anonymous.ProcessorIndex,
+        rec.BufferContext.Anonymous.Anonymous.ProcessorNumber,
+    );
     let pid = hdr.ProcessId;
     let data = if !rec.UserData.is_null() && rec.UserDataLength > 0 {
         std::slice::from_raw_parts(rec.UserData as *const u8, rec.UserDataLength as usize)
@@ -1587,8 +1686,8 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             });
         }
     } else if provider == GUID_D3D12 {
-        // D3D12 Runtime PSO / Pipeline creation events
-        if desc.Opcode == 1 || desc.Opcode == 2 {
+        // Strictly match D3D12 Runtime PSO / Pipeline creation event IDs
+        if is_d3d12_pso_create_event(desc.Id, desc.Opcode) {
             hot = Some(HotEvent {
                 timestamp_us: ts_us,
                 duration_us: 0,
@@ -1629,16 +1728,18 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             });
         }
     } else if provider == GUID_ANTIMALWARE {
-        hot = Some(HotEvent {
-            timestamp_us: ts_us,
-            duration_us: 0,
-            pid,
-            core: core_idx,
-            driver_idx: u16::MAX,
-            kind: HotEventKind::AntimalwareScan,
-            sub_code: (desc.Id & 0xFF) as u8,
-            extra: 0,
-        });
+        if is_antimalware_scan_event(desc.Id, desc.Opcode) {
+            hot = Some(HotEvent {
+                timestamp_us: ts_us,
+                duration_us: 0,
+                pid,
+                core: core_idx,
+                driver_idx: u16::MAX,
+                kind: HotEventKind::AntimalwareScan,
+                sub_code: (desc.Id & 0xFF) as u8,
+                extra: 0,
+            });
+        }
     } else if provider == GUID_PAGEFAULT && desc.Opcode == 32 && data.len() >= 8 {
         // Classic HardFault: InitialTime is first i64
         let initial_time = i64::from_le_bytes([
@@ -1685,18 +1786,40 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
     }
 
     if let Some(ev) = hot {
+        let fg_pid = if ev.kind == HotEventKind::FramePresent {
+            ctx.refresh_and_get_fg_pid(ts_us)
+        } else {
+            0
+        };
+        let (maybe_persist, new_pid) = {
+            let mut guard = lock_or_recover(&ctx.core);
+            let (report_opt, pid_opt) = guard.ingest_hot_event_from(ctx.source, ev, fg_pid);
+            let persist = report_opt.map(|_| guard.reports.clone());
+            (persist, pid_opt)
+        };
+        if let Some(resolved_pid) = new_pid {
+            let exe_name = query_process_image_path(resolved_pid)
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
+            let mut guard = lock_or_recover(&ctx.core);
+            if guard.target_pid == Some(resolved_pid) {
+                guard.target_pid_exe = exe_name;
+            }
+        }
+        if let Some(reports) = maybe_persist {
+            // Non-blocking handoff to background writer so ProcessTrace never stalls on fsync.
+            let _ = ctx.persist_tx.try_send(reports);
+        }
+    } else {
+        // Still advance this session's watermark so dual-session freeze never stalls on quiet events.
         let maybe_persist = {
             let mut guard = lock_or_recover(&ctx.core);
-            if guard.ingest_hot_event(ev).is_some() {
-                Some(guard.reports.clone())
-            } else {
-                None
-            }
+            guard.advance_watermark(ctx.source, ts_us);
+            guard
+                .try_finalize_pending(ts_us)
+                .map(|_| guard.reports.clone())
         };
         if let Some(reports) = maybe_persist {
-            if let Ok(json) = serde_json::to_string_pretty(&reports) {
-                let _ = write_json_atomic(&ctx.reports_path, json.as_bytes());
-            }
+            let _ = ctx.persist_tx.try_send(reports);
         }
     }
 }
@@ -1705,19 +1828,19 @@ fn build_trace_properties_buf(
     session_name: &str,
     log_file_mode: u32,
     enable_flags: EVENT_TRACE_FLAG,
-) -> Vec<u8> {
+) -> Vec<u64> {
     let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let name_wide: Vec<u16> = session_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let name_wide = to_wide_null(session_name);
     let name_bytes = name_wide.len() * 2;
     let total_size = props_size + name_bytes + 64;
-    let mut buf = vec![0u8; total_size];
+    let word_len = total_size.div_ceil(std::mem::size_of::<u64>());
+    let actual_byte_len = word_len * std::mem::size_of::<u64>();
+    let mut words = vec![0u64; word_len];
 
     unsafe {
-        let props = &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
-        props.Wnode.BufferSize = total_size as u32;
+        let base_ptr = words.as_mut_ptr() as *mut u8;
+        let props = &mut *(words.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
+        props.Wnode.BufferSize = actual_byte_len as u32;
         props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         props.Wnode.ClientContext = 1; // QPC high-resolution clock
         props.BufferSize = 64; // 64 KB per buffer
@@ -1728,17 +1851,14 @@ fn build_trace_properties_buf(
         props.EnableFlags = enable_flags;
         props.LoggerNameOffset = props_size as u32;
 
-        let dst = buf.as_mut_ptr().add(props_size) as *mut u16;
+        let dst = base_ptr.add(props_size) as *mut u16;
         std::ptr::copy_nonoverlapping(name_wide.as_ptr(), dst, name_wide.len());
     }
-    buf
+    words
 }
 
 fn stop_etw_session_by_name(session_name: &str) {
-    let wide: Vec<u16> = session_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = to_wide_null(session_name);
     let mut buf = build_trace_properties_buf(session_name, 0, EVENT_TRACE_FLAG(0));
     unsafe {
         let _ = ControlTraceW(
@@ -1752,10 +1872,7 @@ fn stop_etw_session_by_name(session_name: &str) {
 
 fn start_kernel_etw_session() -> Result<CONTROLTRACE_HANDLE, String> {
     stop_etw_session_by_name(KERNEL_SESSION_NAME);
-    let wide: Vec<u16> = KERNEL_SESSION_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = to_wide_null(KERNEL_SESSION_NAME);
     let flags = EVENT_TRACE_FLAG(
         EVENT_TRACE_FLAG_DPC.0
             | EVENT_TRACE_FLAG_INTERRUPT.0
@@ -1786,10 +1903,7 @@ fn start_kernel_etw_session() -> Result<CONTROLTRACE_HANDLE, String> {
 
 fn start_frame_etw_session() -> Result<CONTROLTRACE_HANDLE, String> {
     stop_etw_session_by_name(FRAME_SESSION_NAME);
-    let wide: Vec<u16> = FRAME_SESSION_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = to_wide_null(FRAME_SESSION_NAME);
     let mut buf = build_trace_properties_buf(
         FRAME_SESSION_NAME,
         EVENT_TRACE_REAL_TIME_MODE,
@@ -1812,20 +1926,24 @@ fn start_frame_etw_session() -> Result<CONTROLTRACE_HANDLE, String> {
 
     // Enable graphics, DWM, Audio GlitchDetection & Antimalware providers (best-effort per provider)
     let providers: &[(GUID, u8, u64)] = &[
-        (GUID_DXGI, TRACE_LEVEL_INFORMATION as u8, 0x1),
+        (GUID_DXGI, TRACE_LEVEL_INFORMATION as u8, 0),
         (
             GUID_DXGKRNL,
             TRACE_LEVEL_INFORMATION as u8,
             KEYWORD_DXGKRNL_CAPTURE,
         ),
-        (GUID_D3D12, TRACE_LEVEL_INFORMATION as u8, u64::MAX),
+        (GUID_D3D12, TRACE_LEVEL_INFORMATION as u8, KEYWORD_D3D12_PSO),
         (
             GUID_DWM_CORE,
             TRACE_LEVEL_INFORMATION as u8,
             KEYWORD_DWM_SCHEDULE,
         ),
         (GUID_AUDIO, TRACE_LEVEL_VERBOSE as u8, KEYWORD_AUDIO_GLITCH),
-        (GUID_ANTIMALWARE, TRACE_LEVEL_INFORMATION as u8, u64::MAX),
+        (
+            GUID_ANTIMALWARE,
+            TRACE_LEVEL_INFORMATION as u8,
+            KEYWORD_ANTIMALWARE_SCAN,
+        ),
     ];
 
     for &(guid, level, keyword) in providers {
@@ -1846,26 +1964,31 @@ fn start_frame_etw_session() -> Result<CONTROLTRACE_HANDLE, String> {
     Ok(handle)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_consumer_thread(
     session_name: &'static str,
+    source: SessionSource,
     core: Arc<Mutex<RecorderCore>>,
     drivers: Arc<DriverSymbolTable>,
     stop_flag: Arc<AtomicBool>,
     events_lost: Arc<AtomicU64>,
-    reports_path: PathBuf,
+    persist_tx: SyncSender<Vec<StutterEventReport>>,
+    cached_fg_pid: Arc<AtomicU32>,
+    fg_last_refresh_us: Arc<AtomicI64>,
     qpc_freq: f64,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut wide: Vec<u16> = session_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+) -> (JoinHandle<()>, mpsc::Receiver<Result<(), String>>) {
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let handle = thread::spawn(move || {
+        let mut wide = to_wide_null(session_name);
         let ctx = Box::new(CallbackContext {
+            source,
             core,
             drivers,
             stop_flag: Arc::clone(&stop_flag),
             events_lost,
-            reports_path,
+            persist_tx,
+            cached_fg_pid,
+            fg_last_refresh_us,
             qpc_freq,
         });
         let ctx_raw = Box::into_raw(ctx);
@@ -1883,31 +2006,86 @@ fn spawn_consumer_thread(
 
         let trace_handle: PROCESSTRACE_HANDLE = unsafe { OpenTraceW(&mut logfile) };
         if trace_handle.Value != INVALID_PROCESSTRACE_HANDLE_VAL && trace_handle.Value != 0 {
+            let _ = ready_tx.send(Ok(()));
             let handles = [trace_handle];
             unsafe {
                 let _ = ProcessTrace(&handles, None::<*const FILETIME>, None::<*const FILETIME>);
                 let _ = CloseTrace(trace_handle);
             }
+        } else {
+            let _ = ready_tx.send(Err(format!("OpenTraceW({session_name}) failed")));
         }
 
         // Reclaim CallbackContext after ProcessTrace has completely exited
         unsafe {
             let _ = Box::from_raw(ctx_raw);
         }
-    })
+    });
+    (handle, ready_rx)
+}
+
+fn spawn_report_writer_thread(
+    reports_path: PathBuf,
+) -> (SyncSender<Vec<StutterEventReport>>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel::<Vec<StutterEventReport>>(4);
+    let handle = thread::spawn(move || {
+        while let Ok(mut latest) = rx.recv() {
+            // Coalesce bursty updates so we only write the latest snapshot once.
+            while let Ok(newer) = rx.try_recv() {
+                latest = newer;
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&latest) {
+                let _ = write_json_atomic(&reports_path, json.as_bytes());
+            }
+        }
+    });
+    (tx, handle)
 }
 
 struct ActiveSessions {
+    simulated: bool,
     stop_flag: Arc<AtomicBool>,
     started_at: String,
     kernel_thread: Option<JoinHandle<()>>,
     frame_thread: Option<JoinHandle<()>>,
+    writer_thread: Option<JoinHandle<()>>,
+}
+
+impl ActiveSessions {
+    fn shutdown(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if !self.simulated {
+            stop_etw_session_by_name(KERNEL_SESSION_NAME);
+            stop_etw_session_by_name(FRAME_SESSION_NAME);
+        }
+        if let Some(h) = self.kernel_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.frame_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.writer_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ActiveSessions {
+    fn drop(&mut self) {
+        if self.kernel_thread.is_some()
+            || self.frame_thread.is_some()
+            || self.writer_thread.is_some()
+        {
+            self.shutdown();
+        }
+    }
 }
 
 pub struct EtwRecorderState {
     reports_path: PathBuf,
     core: Arc<Mutex<RecorderCore>>,
     events_lost: Arc<AtomicU64>,
+    lifecycle_lock: Mutex<()>,
     active: Mutex<Option<ActiveSessions>>,
     last_error: Mutex<Option<String>>,
 }
@@ -1928,6 +2106,7 @@ impl EtwRecorderState {
                 existing,
             ))),
             events_lost: Arc::new(AtomicU64::new(0)),
+            lifecycle_lock: Mutex::new(()),
             active: Mutex::new(None),
             last_error: Mutex::new(None),
         }
@@ -1944,12 +2123,45 @@ impl EtwRecorderState {
     }
 
     pub fn set_active_game_hint(&self, exe_name: Option<String>) {
-        if let Some(exe) = exe_name {
-            lock_or_recover(&self.core).target_exe = Some(exe);
-        }
+        lock_or_recover(&self.core).hint_exe = exe_name;
     }
 
     pub fn start(&self, safety: &SafetyVault) -> Result<StutterRecorderSnapshot, String> {
+        let _life_guard = lock_or_recover(&self.lifecycle_lock);
+
+        if lock_or_recover(&self.active).is_some() {
+            return Ok(self.snapshot(safety));
+        }
+
+        if safety.is_dry_run() {
+            let hz = query_primary_display_hz();
+            self.events_lost.store(0, Ordering::Relaxed);
+            lock_or_recover(&self.core).reset_live_metrics(
+                hz,
+                Arc::new(DriverSymbolTable::default()),
+                false,
+                false,
+            );
+            *lock_or_recover(&self.last_error) = None;
+            *lock_or_recover(&self.active) = Some(ActiveSessions {
+                simulated: true,
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                started_at: Local::now().format("%H:%M:%S").to_string(),
+                kernel_thread: None,
+                frame_thread: None,
+                writer_thread: None,
+            });
+            safety.record_log(
+                "etw",
+                "ETW Flight Recorder Started (Dry-Run)",
+                "StartTraceW(ApexCore-Kernel-ETW + ApexCore-Frame-ETW)",
+                true,
+                true,
+                "[SIMULATED] Dry-Run active: simulated passive ETW flight recorder without opening kernel sessions or writing stutter_events.json.".to_string(),
+            );
+            return Ok(self.snapshot(safety));
+        }
+
         if !safety.is_admin() {
             let msg =
                 "Administrator privileges are required to open real-time Windows ETW sessions."
@@ -1958,22 +2170,13 @@ impl EtwRecorderState {
             return Err(msg);
         }
 
-        {
-            let guard = lock_or_recover(&self.active);
-            if guard.is_some() {
-                drop(guard);
-                return Ok(self.snapshot(safety));
-            }
-        }
-
         let hz = query_primary_display_hz();
         let drivers = Arc::new(snapshot_kernel_drivers());
         let qpc_freq = query_qpc_frequency();
         self.events_lost.store(0, Ordering::Relaxed);
-        lock_or_recover(&self.core).reset_live_metrics(hz, Arc::clone(&drivers));
 
-        let kernel_res = start_kernel_etw_session();
-        let frame_res = start_frame_etw_session();
+        let mut kernel_res = start_kernel_etw_session();
+        let mut frame_res = start_frame_etw_session();
 
         if let (Err(ke), Err(fe)) = (&kernel_res, &frame_res) {
             let msg = format!("Failed to start ETW sessions: kernel=({ke}); frame=({fe})");
@@ -1982,32 +2185,87 @@ impl EtwRecorderState {
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let kernel_thread = if kernel_res.is_ok() {
-            Some(spawn_consumer_thread(
+        let cached_fg_pid = Arc::new(AtomicU32::new(current_foreground_pid()));
+        let fg_last_refresh_us = Arc::new(AtomicI64::new(0));
+        let (persist_tx, writer_thread) = spawn_report_writer_thread(self.reports_path.clone());
+
+        let mut kernel_thread: Option<JoinHandle<()>> = None;
+        if kernel_res.is_ok() {
+            let (jh, rx) = spawn_consumer_thread(
                 KERNEL_SESSION_NAME,
+                SessionSource::Kernel,
                 Arc::clone(&self.core),
                 Arc::clone(&drivers),
                 Arc::clone(&stop_flag),
                 Arc::clone(&self.events_lost),
-                self.reports_path.clone(),
+                persist_tx.clone(),
+                Arc::clone(&cached_fg_pid),
+                Arc::clone(&fg_last_refresh_us),
                 qpc_freq,
-            ))
-        } else {
-            None
-        };
-        let frame_thread = if frame_res.is_ok() {
-            Some(spawn_consumer_thread(
+            );
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(())) => kernel_thread = Some(jh),
+                Ok(Err(e)) => {
+                    stop_etw_session_by_name(KERNEL_SESSION_NAME);
+                    let _ = jh.join();
+                    kernel_res = Err(e);
+                }
+                Err(_) => {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    stop_etw_session_by_name(KERNEL_SESSION_NAME);
+                    let _ = jh.join();
+                    stop_flag.store(false, Ordering::SeqCst);
+                    kernel_res = Err("OpenTraceW(ApexCore-Kernel-ETW) timed out".to_string());
+                }
+            }
+        }
+
+        let mut frame_thread: Option<JoinHandle<()>> = None;
+        if frame_res.is_ok() {
+            let (jh, rx) = spawn_consumer_thread(
                 FRAME_SESSION_NAME,
+                SessionSource::Frame,
                 Arc::clone(&self.core),
                 Arc::clone(&drivers),
                 Arc::clone(&stop_flag),
                 Arc::clone(&self.events_lost),
-                self.reports_path.clone(),
+                persist_tx.clone(),
+                Arc::clone(&cached_fg_pid),
+                Arc::clone(&fg_last_refresh_us),
                 qpc_freq,
-            ))
-        } else {
-            None
-        };
+            );
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(())) => frame_thread = Some(jh),
+                Ok(Err(e)) => {
+                    stop_etw_session_by_name(FRAME_SESSION_NAME);
+                    let _ = jh.join();
+                    frame_res = Err(e);
+                }
+                Err(_) => {
+                    stop_etw_session_by_name(FRAME_SESSION_NAME);
+                    let _ = jh.join();
+                    frame_res = Err("OpenTraceW(ApexCore-Frame-ETW) timed out".to_string());
+                }
+            }
+        }
+        // Drop local sender so writer thread terminates automatically once consumer threads exit.
+        drop(persist_tx);
+
+        if kernel_thread.is_none() && frame_thread.is_none() {
+            let _ = writer_thread.join();
+            let ke = kernel_res.err().unwrap_or_default();
+            let fe = frame_res.err().unwrap_or_default();
+            let msg = format!("Failed to open ETW consumers: kernel=({ke}); frame=({fe})");
+            *lock_or_recover(&self.last_error) = Some(msg.clone());
+            return Err(msg);
+        }
+
+        lock_or_recover(&self.core).reset_live_metrics(
+            hz,
+            Arc::clone(&drivers),
+            kernel_thread.is_some(),
+            frame_thread.is_some(),
+        );
 
         let partial_warn = match (&kernel_res, &frame_res) {
             (Err(ke), Ok(_)) => Some(format!(
@@ -2021,10 +2279,12 @@ impl EtwRecorderState {
         *lock_or_recover(&self.last_error) = partial_warn;
 
         *lock_or_recover(&self.active) = Some(ActiveSessions {
+            simulated: false,
             stop_flag,
             started_at: Local::now().format("%H:%M:%S").to_string(),
             kernel_thread,
             frame_thread,
+            writer_thread: Some(writer_thread),
         });
 
         safety.record_log(
@@ -2040,31 +2300,45 @@ impl EtwRecorderState {
     }
 
     pub fn stop(&self, safety: Option<&SafetyVault>) {
+        let _life_guard = lock_or_recover(&self.lifecycle_lock);
         let taken = lock_or_recover(&self.active).take();
         if let Some(mut sess) = taken {
-            sess.stop_flag.store(true, Ordering::SeqCst);
-            stop_etw_session_by_name(KERNEL_SESSION_NAME);
-            stop_etw_session_by_name(FRAME_SESSION_NAME);
-            if let Some(h) = sess.kernel_thread.take() {
-                let _ = h.join();
-            }
-            if let Some(h) = sess.frame_thread.take() {
-                let _ = h.join();
-            }
+            let was_simulated = sess.simulated;
+            sess.shutdown();
             if let Some(s) = safety {
                 s.record_log(
                     "etw",
-                    "ETW Flight Recorder Stopped",
+                    if was_simulated {
+                        "ETW Flight Recorder Stopped (Dry-Run)"
+                    } else {
+                        "ETW Flight Recorder Stopped"
+                    },
                     "ControlTraceW(EVENT_TRACE_CONTROL_STOP)",
-                    false,
+                    was_simulated || s.is_dry_run(),
                     true,
-                    "Stopped passive ETW flight recorder sessions cleanly.".to_string(),
+                    if was_simulated {
+                        "[SIMULATED] Stopped simulated ETW flight recorder.".to_string()
+                    } else {
+                        "Stopped passive ETW flight recorder sessions cleanly.".to_string()
+                    },
                 );
             }
         }
     }
 
-    pub fn clear_reports(&self) {
+    pub fn clear_reports(&self, safety: &SafetyVault) {
+        if safety.is_dry_run() {
+            safety.record_log(
+                "etw",
+                "Clear Stutter Reports (Dry-Run)",
+                "stutter_events.json",
+                true,
+                true,
+                "[SIMULATED] Would clear captured stutter reports and stutter_events.json."
+                    .to_string(),
+            );
+            return;
+        }
         let mut core = lock_or_recover(&self.core);
         core.reports.clear();
         core.stutter_count = 0;
@@ -2120,7 +2394,7 @@ impl EtwRecorderState {
             sensitivity: core.sensitivity.as_str().to_string(),
             display_hz: core.display_hz,
             target_pid: core.target_pid,
-            target_exe: core.target_exe.clone(),
+            target_exe: core.effective_target_exe(),
             total_frames: core.total_frames,
             avg_fps: round2(avg_fps),
             low_1_fps: round2(low_1_fps),
@@ -2348,5 +2622,167 @@ mod tests {
             rep.causes[0].driver_or_target.as_deref(),
             Some("nvlddmkm.sys")
         );
+    }
+
+    #[test]
+    fn trace_properties_buffer_is_aligned_for_event_trace_properties() {
+        let buf = build_trace_properties_buf(
+            KERNEL_SESSION_NAME,
+            EVENT_TRACE_REAL_TIME_MODE,
+            EVENT_TRACE_FLAG(0),
+        );
+        let align = std::mem::align_of::<EVENT_TRACE_PROPERTIES>();
+        assert_eq!((buf.as_ptr() as usize) % align, 0);
+        let props = unsafe { &*(buf.as_ptr() as *const EVENT_TRACE_PROPERTIES) };
+        assert_eq!(
+            props.Wnode.BufferSize as usize,
+            buf.len() * std::mem::size_of::<u64>()
+        );
+    }
+
+    #[test]
+    fn extract_event_core_index_handles_classic_mof_alignment_and_processor_index() {
+        // Classic MOF event without EVENT_HEADER_FLAG_PROCESSOR_INDEX: Alignment=8 in high byte
+        let bogus_union_u16 = (8u16 << 8) | 3u16; // 2051
+        assert_eq!(extract_event_core_index(0, bogus_union_u16, 3), 3);
+        // Modern event with EVENT_HEADER_FLAG_PROCESSOR_INDEX (multi-group core 72)
+        assert_eq!(
+            extract_event_core_index(EVENT_HEADER_FLAG_PROCESSOR_INDEX as u16, 72, 8),
+            72
+        );
+    }
+
+    #[test]
+    fn dual_session_watermark_waits_for_kernel_dpc_before_freezing_stutter() {
+        let drivers = Arc::new(sample_drivers());
+        let mut core = RecorderCore::new(144, drivers, Vec::new());
+        core.kernel_active = true;
+        core.frame_active = true;
+
+        let mut ts = 1_000_000i64;
+        for _ in 0..20 {
+            ts += 10_000;
+            let _ = core.ingest_hot_event_from(
+                SessionSource::Frame,
+                HotEvent {
+                    timestamp_us: ts,
+                    pid: 777,
+                    kind: HotEventKind::FramePresent,
+                    ..Default::default()
+                },
+                777,
+            );
+        }
+
+        // Frame stutter at ts + 60 ms while Kernel watermark is still behind
+        ts += 60_000;
+        let (r1, _) = core.ingest_hot_event_from(
+            SessionSource::Frame,
+            HotEvent {
+                timestamp_us: ts,
+                pid: 777,
+                kind: HotEventKind::FramePresent,
+                ..Default::default()
+            },
+            777,
+        );
+        assert!(r1.is_none());
+
+        // Frame advances +35 ms past freeze_ready_us, but Kernel has NOT reached freeze_ready_us yet
+        let (r2, _) = core.ingest_hot_event_from(
+            SessionSource::Frame,
+            HotEvent {
+                timestamp_us: ts + 35_000,
+                pid: 777,
+                kind: HotEventKind::FramePresent,
+                ..Default::default()
+            },
+            777,
+        );
+        assert!(
+            r2.is_none(),
+            "Must wait for Kernel session watermark before freezing report"
+        );
+
+        // Now Kernel session flushes the DPC spike at ts - 5ms and advances past freeze_ready_us
+        let _ = core.ingest_hot_event_from(
+            SessionSource::Kernel,
+            HotEvent {
+                timestamp_us: ts - 5_000,
+                duration_us: 4_000,
+                core: 0,
+                driver_idx: 0,
+                kind: HotEventKind::DpcSpike,
+                ..Default::default()
+            },
+            777,
+        );
+        let (r3, _) = core.ingest_hot_event_from(
+            SessionSource::Kernel,
+            HotEvent {
+                timestamp_us: ts + 40_000,
+                duration_us: 100,
+                core: 1,
+                driver_idx: 1,
+                kind: HotEventKind::DpcSpike,
+                ..Default::default()
+            },
+            777,
+        );
+        let rep = r3.expect("Report should finalize once both sessions pass freeze_ready_us");
+        assert_eq!(rep.causes[0].cause_id, "dpc_driver");
+        assert_eq!(
+            rep.causes[0].driver_or_target.as_deref(),
+            Some("nvlddmkm.sys")
+        );
+    }
+
+    #[test]
+    fn d3d12_and_antimalware_filters_reject_generic_events() {
+        assert!(is_d3d12_pso_create_event(36, 1));
+        assert!(is_d3d12_pso_create_event(42, 2));
+        assert!(!is_d3d12_pso_create_event(100, 1));
+        assert!(!is_d3d12_pso_create_event(36, 0));
+
+        assert!(is_antimalware_scan_event(1, 1));
+        assert!(is_antimalware_scan_event(14, 2));
+        assert!(!is_antimalware_scan_event(50, 0));
+        assert!(!is_antimalware_scan_event(50, 1));
+    }
+
+    #[test]
+    fn dry_run_etw_start_stop_and_clear_do_not_mutate_disk_and_hint_clears() {
+        let dir = std::env::temp_dir().join(format!(
+            "apexcore_etw_dry_{}",
+            Local::now().format("%Y%m%d%H%M%S%f")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let safety = SafetyVault::with_base_dir(dir.clone());
+        safety.set_dry_run(true);
+
+        let etw = EtwRecorderState::new(dir.clone());
+        etw.set_active_game_hint(Some("cs2.exe".to_string()));
+        assert_eq!(etw.snapshot(&safety).target_exe.as_deref(), Some("cs2.exe"));
+        etw.set_active_game_hint(None);
+        assert_eq!(etw.snapshot(&safety).target_exe, None);
+
+        let snap = etw.start(&safety).expect("dry-run start must succeed");
+        assert!(snap.running);
+        assert!(etw.is_running());
+        // Idempotent concurrent/duplicate start
+        let snap2 = etw.start(&safety).expect("duplicate start must succeed");
+        assert!(snap2.running);
+        assert!(!dir.join("stutter_events.json").exists());
+
+        etw.clear_reports(&safety);
+        assert!(!dir.join("stutter_events.json").exists());
+
+        etw.stop(Some(&safety));
+        assert!(!etw.is_running());
+        assert!(safety
+            .get_logs()
+            .iter()
+            .any(|l| l.module == "etw" && l.dry_run && l.action.contains("Started")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

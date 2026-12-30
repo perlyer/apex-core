@@ -1,5 +1,6 @@
 use crate::modules::cpu_manager::{
-    is_known_background_exe, is_known_game_exe, RunningProcessInfo, WatchdogRule,
+    for_each_toolhelp_process, is_known_background_exe, is_known_game_exe,
+    query_process_image_path, RunningProcessInfo, WatchdogRule,
 };
 use crate::modules::gpu_interrupts::{GamingFeaturesStatus, PciDeviceCategory, PciDeviceInfo};
 use crate::modules::memory_timer::{
@@ -8,33 +9,32 @@ use crate::modules::memory_timer::{
 use crate::modules::nic_tuner::MmcssStatus;
 use crate::modules::power_plan::BusPowerStatus;
 use crate::modules::safety_vault::{
-    encode_base64_custom, enumerate_registry_subkeys, enumerate_registry_values,
+    encode_base64_custom, enumerate_registry_subkeys, enumerate_registry_values, lock_or_recover,
     read_registry_value_raw, to_wide_null, RegistryHive, RegistryValueData, SafetyVault,
 };
 use image::{ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, EnumDisplaySettingsExW, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS,
     ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FileDispositionInfo, GetDiskFreeSpaceExW, GetFinalPathNameByHandleW,
+    SetFileInformationByHandle, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_NAME_NORMALIZED, FILE_SHARE_NONE, OPEN_EXISTING,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
@@ -1207,7 +1207,7 @@ pub struct ShaderCleanResult {
     pub message: String,
 }
 
-fn shader_cache_targets() -> Vec<(&'static str, &'static str, &'static str, PathBuf)> {
+fn shader_cache_targets() -> Vec<(&'static str, &'static str, &'static str, PathBuf, PathBuf)> {
     let mut out = Vec::new();
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         let root = PathBuf::from(local_app_data);
@@ -1216,72 +1216,82 @@ fn shader_cache_targets() -> Vec<(&'static str, &'static str, &'static str, Path
                 "nvidia_dxcache",
                 "NVIDIA",
                 "DXCache (DirectX)",
+                root.clone(),
                 root.join("NVIDIA").join("DXCache"),
             ),
             (
                 "nvidia_glcache",
                 "NVIDIA",
                 "GLCache (OpenGL/Vulkan)",
+                root.clone(),
                 root.join("NVIDIA").join("GLCache"),
             ),
             (
                 "nvidia_compute_cache",
                 "NVIDIA",
                 "ComputeCache (CUDA/Compute)",
+                root.clone(),
                 root.join("NVIDIA").join("ComputeCache"),
             ),
             (
                 "nvidia_nv_cache_local",
                 "NVIDIA",
                 "NV_Cache (Local)",
+                root.clone(),
                 root.join("NVIDIA").join("NV_Cache"),
             ),
             (
                 "amd_dxcache",
                 "AMD",
                 "DxCache (DirectX)",
+                root.clone(),
                 root.join("AMD").join("DxCache"),
             ),
             (
                 "amd_dxccache",
                 "AMD",
                 "DxcCache (DX12 Modern)",
+                root.clone(),
                 root.join("AMD").join("DxcCache"),
             ),
             (
                 "amd_glcache",
                 "AMD",
                 "GLCache (OpenGL)",
+                root.clone(),
                 root.join("AMD").join("GLCache"),
             ),
             (
                 "amd_vkcache",
                 "AMD",
                 "VkCache (Vulkan)",
+                root.clone(),
                 root.join("AMD").join("VkCache"),
             ),
             (
                 "intel_shadercache",
                 "Intel",
                 "ShaderCache",
+                root.clone(),
                 root.join("Intel").join("ShaderCache"),
             ),
             (
                 "windows_d3d",
                 "DirectX",
                 "D3DSCache",
+                root.clone(),
                 root.join("D3DSCache"),
             ),
         ]);
     }
     if let Some(program_data) = std::env::var_os("PROGRAMDATA") {
+        let pd_root = PathBuf::from(program_data);
         out.push((
             "nvidia_nv_cache_pd",
             "NVIDIA",
             "NV_Cache (ProgramData)",
-            PathBuf::from(program_data)
-                .join("NVIDIA Corporation")
-                .join("NV_Cache"),
+            pd_root.clone(),
+            pd_root.join("NVIDIA Corporation").join("NV_Cache"),
         ));
     }
     out
@@ -1317,10 +1327,7 @@ fn query_disk_free_gb(dir: &Path) -> Option<f64> {
     None
 }
 
-fn is_symlink_or_reparse(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return true;
-    };
+fn metadata_is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -1333,6 +1340,92 @@ fn is_symlink_or_reparse(path: &Path) -> bool {
         }
     }
     false
+}
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    metadata_is_symlink_or_reparse(&meta)
+}
+
+/// Validates that `target` and EVERY ancestor component from `base_root` down to `target`
+/// contains no symlink/junction reparse point, and that `canonicalize(target)` stays strictly
+/// inside `canonicalize(base_root)`.
+pub fn validate_safe_cache_root(base_root: &Path, target: &Path) -> Option<PathBuf> {
+    if !base_root.exists() || !target.exists() {
+        return None;
+    }
+    if is_symlink_or_reparse(base_root) {
+        return None;
+    }
+    let rel = target.strip_prefix(base_root).ok()?;
+    let mut cursor = base_root.to_path_buf();
+    for comp in rel.components() {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return None;
+        }
+        cursor.push(comp);
+        if is_symlink_or_reparse(&cursor) {
+            return None;
+        }
+    }
+    let canon_base = fs::canonicalize(base_root).ok()?;
+    let canon_target = fs::canonicalize(target).ok()?;
+    if canon_target == canon_base || !canon_target.starts_with(&canon_base) {
+        return None;
+    }
+    if !canon_target.is_dir() {
+        return None;
+    }
+    Some(canon_target)
+}
+
+/// Deletes a regular file via a Win32 handle opened with `FILE_FLAG_OPEN_REPARSE_POINT`
+/// after confirming via `GetFinalPathNameByHandleW` that the opened file handle still resides
+/// strictly within `canon_root` (mitigating elevated parent-junction TOCTOU races).
+fn delete_file_confined(path: &Path, canon_root: &Path) -> bool {
+    const WIN32_DELETE_ACCESS: u32 = 0x0001_0000;
+    let wide = to_wide_null(&path.to_string_lossy());
+    unsafe {
+        let Ok(handle) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            WIN32_DELETE_ACCESS,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        ) else {
+            return false;
+        };
+
+        let mut final_buf = [0u16; 1024];
+        let len = GetFinalPathNameByHandleW(handle, &mut final_buf, FILE_NAME_NORMALIZED) as usize;
+        let confined = if len > 0 && len < final_buf.len() {
+            let final_path = PathBuf::from(String::from_utf16_lossy(&final_buf[..len]));
+            final_path.starts_with(canon_root)
+        } else {
+            false
+        };
+
+        let ok = if confined {
+            let disp = FILE_DISPOSITION_INFO {
+                DeleteFile: true.into(),
+            };
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                &disp as *const FILE_DISPOSITION_INFO as *const c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+            .is_ok()
+        } else {
+            false
+        };
+        let _ = CloseHandle(handle);
+        ok
+    }
 }
 
 fn dir_size_and_stale_counts(
@@ -1352,12 +1445,12 @@ fn dir_size_and_stale_counts(
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if is_symlink_or_reparse(&p) {
-            continue;
-        }
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
+        if metadata_is_symlink_or_reparse(&meta) {
+            continue;
+        }
         if meta.is_dir() {
             let (b, c, sb, sc) = dir_size_and_stale_counts(&p, depth + 1, stale_cutoff_unix);
             bytes = bytes.saturating_add(b);
@@ -1395,11 +1488,12 @@ pub fn inspect_shader_caches(gpu_driver_date_unix: Option<i64>) -> ShaderCacheSu
     let mut total_stale_bytes = 0u64;
     let mut total_stale_files = 0usize;
 
-    for (id, vendor, label, path) in shader_cache_targets() {
-        if !path.exists() || is_symlink_or_reparse(&path) {
+    for (id, vendor, label, base_root, path) in shader_cache_targets() {
+        let Some(safe_root) = validate_safe_cache_root(&base_root, &path) else {
             continue;
-        }
-        let (bytes, count, stale_b, stale_c) = dir_size_and_stale_counts(&path, 0, stale_cutoff);
+        };
+        let (bytes, count, stale_b, stale_c) =
+            dir_size_and_stale_counts(&safe_root, 0, stale_cutoff);
         total_bytes = total_bytes.saturating_add(bytes);
         total_files += count;
         total_stale_bytes = total_stale_bytes.saturating_add(stale_b);
@@ -1429,6 +1523,7 @@ pub fn inspect_shader_caches(gpu_driver_date_unix: Option<i64>) -> ShaderCacheSu
 }
 
 fn clean_files_recursive(
+    canon_root: &Path,
     dir: &Path,
     depth: usize,
     stale_cutoff_unix: Option<i64>,
@@ -1444,16 +1539,24 @@ fn clean_files_recursive(
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if is_symlink_or_reparse(&p) {
-            *skipped += 1;
-            continue;
-        }
         let Ok(meta) = fs::symlink_metadata(&p) else {
             *skipped += 1;
             continue;
         };
+        if metadata_is_symlink_or_reparse(&meta) {
+            *skipped += 1;
+            continue;
+        }
         if meta.is_dir() {
-            clean_files_recursive(&p, depth + 1, stale_cutoff_unix, freed, deleted, skipped);
+            clean_files_recursive(
+                canon_root,
+                &p,
+                depth + 1,
+                stale_cutoff_unix,
+                freed,
+                deleted,
+                skipped,
+            );
             continue;
         }
         if !meta.is_file() {
@@ -1468,14 +1571,11 @@ fn clean_files_recursive(
             }
         }
         let size = meta.len();
-        match fs::remove_file(&p) {
-            Ok(()) => {
-                *freed = freed.saturating_add(size);
-                *deleted += 1;
-            }
-            Err(_) => {
-                *skipped += 1;
-            }
+        if delete_file_confined(&p, canon_root) {
+            *freed = freed.saturating_add(size);
+            *deleted += 1;
+        } else {
+            *skipped += 1;
         }
     }
 }
@@ -1558,13 +1658,14 @@ pub fn clean_shader_caches(
     let mut freed_bytes = 0u64;
     let mut deleted = 0usize;
     let mut skipped = 0usize;
-    for (id, _, _, path) in shader_cache_targets() {
+    for (id, _, _, base_root, path) in shader_cache_targets() {
         if filter_ids.as_ref().is_some_and(|w| !w.contains(id)) {
             continue;
         }
-        if path.exists() && !is_symlink_or_reparse(&path) {
+        if let Some(canon_root) = validate_safe_cache_root(&base_root, &path) {
             clean_files_recursive(
-                &path,
+                &canon_root,
+                &canon_root,
                 0,
                 cutoff,
                 &mut freed_bytes,
@@ -1757,18 +1858,11 @@ pub fn extract_exe_icon_data_url(exe_path: &Path) -> Option<String> {
     if !exe_path.exists() {
         return None;
     }
-    if let Some(cached) = icon_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(exe_path)
-    {
+    if let Some(cached) = lock_or_recover(icon_cache()).get(exe_path) {
         return cached.clone();
     }
     let extracted = extract_exe_icon_data_url_uncached(exe_path);
-    icon_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(exe_path.to_path_buf(), extracted.clone());
+    lock_or_recover(icon_cache()).insert(exe_path.to_path_buf(), extracted.clone());
     extracted
 }
 
@@ -1839,6 +1933,13 @@ fn extract_exe_icon_data_url_uncached(exe_path: &Path) -> Option<String> {
             let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
             let mut mask_bgra: Option<Vec<u8>> = None;
             if !has_alpha && !icon_info.hbmMask.is_invalid() {
+                let mut mask_bmi = BITMAPINFO::default();
+                mask_bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                mask_bmi.bmiHeader.biWidth = w;
+                mask_bmi.bmiHeader.biHeight = -h;
+                mask_bmi.bmiHeader.biPlanes = 1;
+                mask_bmi.bmiHeader.biBitCount = 32;
+                mask_bmi.bmiHeader.biCompression = BI_RGB.0;
                 let mut m = vec![0u8; pixel_count * 4];
                 let mask_copied = GetDIBits(
                     hdc,
@@ -1846,7 +1947,7 @@ fn extract_exe_icon_data_url_uncached(exe_path: &Path) -> Option<String> {
                     0,
                     h as u32,
                     Some(m.as_mut_ptr() as *mut core::ffi::c_void),
-                    &mut bmi,
+                    &mut mask_bmi,
                     DIB_RGB_COLORS,
                 );
                 if mask_copied > 0 {
@@ -1935,59 +2036,19 @@ fn enumerate_user_apps_with_paths() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return out;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let pid = entry.th32ProcessID;
-                if pid > 4 {
-                    let len = entry
-                        .szExeFile
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(entry.szExeFile.len())
-                        .min(MAX_PATH as usize);
-                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                    let exe_lower = exe_name.to_ascii_lowercase();
-
-                    if !exe_lower.is_empty() && !seen.contains(&exe_lower) {
-                        if let Ok(handle) =
-                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                        {
-                            let mut buf = [0u16; 1024];
-                            let mut size = buf.len() as u32;
-                            let ok = QueryFullProcessImageNameW(
-                                handle,
-                                PROCESS_NAME_FORMAT(0),
-                                PWSTR(buf.as_mut_ptr()),
-                                &mut size,
-                            );
-                            let _ = CloseHandle(handle);
-                            if ok.is_ok() && size > 0 {
-                                let full = String::from_utf16_lossy(&buf[..size as usize]);
-                                let full_lower = full.to_ascii_lowercase();
-                                if !is_ignored_running_exe(&exe_lower, &full_lower) {
-                                    seen.insert(exe_lower);
-                                    out.push((exe_name, PathBuf::from(full)));
-                                }
-                            }
-                        }
-                    }
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
+    let _ = for_each_toolhelp_process(|pid, _threads, exe_name| {
+        let exe_lower = exe_name.to_ascii_lowercase();
+        if exe_lower.is_empty() || seen.contains(&exe_lower) {
+            return;
+        }
+        if let Some(full_path) = query_process_image_path(pid) {
+            let full_lower = full_path.to_string_lossy().to_ascii_lowercase();
+            if !is_ignored_running_exe(&exe_lower, &full_lower) {
+                seen.insert(exe_lower);
+                out.push((exe_name, full_path));
             }
         }
-        let _ = CloseHandle(snap);
-    }
+    });
 
     out
 }
@@ -2010,80 +2071,143 @@ pub fn parse_epic_item_manifest(content: &str) -> Option<(String, String, PathBu
     Some((name, exe_name, PathBuf::from(install_loc)))
 }
 
-/// Static symlink-safe check for known anti-cheat binaries/folders inside a game installation.
-pub fn detect_anti_cheat_in_dir(game_root: &Path, exe_name: &str) -> Option<String> {
-    let exe_lower = exe_name.to_ascii_lowercase();
-    if exe_lower.contains("valorant") || exe_lower == "league of legends.exe" {
-        return Some("Vanguard".to_string());
-    }
-    if exe_lower == "cod.exe" {
-        return Some("Ricochet".to_string());
-    }
+fn is_shared_library_container_name(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "common"
+            | "steamapps"
+            | "program files"
+            | "program files (x86)"
+            | "xboxgames"
+            | "riot games"
+            | "ea games"
+            | "games"
+            | "epic games"
+            | "ubisoft game launcher"
+            | "users"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "windows"
+    )
+}
 
-    fn walk_ac(dir: &Path, depth: usize) -> Option<&'static str> {
-        if depth > 2 || !dir.is_dir() || is_symlink_or_reparse(dir) {
-            return None;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            return None;
+fn is_engine_binary_subdir_name(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "win64" | "win32" | "binaries" | "x64" | "x86" | "bin" | "bin64" | "shipping" | "game"
+    )
+}
+
+fn walk_ac_dir(dir: &Path, depth: usize, max_depth: usize) -> Option<&'static str> {
+    if depth > max_depth || !dir.is_dir() || is_symlink_or_reparse(dir) {
+        return None;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
         };
-        let mut subdirs = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let lower = name.to_ascii_lowercase();
-            if lower.contains("easyanticheat")
-                || lower == "start_protected_game.exe"
-                || lower == "eac_server.dll"
-            {
-                return Some("EAC");
-            }
-            if lower == "battleye"
-                || lower.starts_with("beclient")
-                || lower.starts_with("beservice")
-            {
-                return Some("BattlEye");
-            }
-            if lower.contains("eaanticheat") {
-                return Some("EA AntiCheat");
-            }
-            if lower.contains("atvi-randgrid") || lower.contains("ricochet") {
-                return Some("Ricochet");
-            }
-            if lower == "gameguard" || lower.starts_with("gamemon") {
-                return Some("GameGuard");
-            }
-            if lower.contains("denuvo-anti-cheat") || lower.contains("denuvo_anticheat") {
-                return Some("Denuvo AC");
-            }
-            if lower.contains("xigncode") {
-                return Some("XIGNCODE3");
-            }
-            if depth < 2 && p.is_dir() && !is_symlink_or_reparse(&p) {
-                subdirs.push(p);
-            }
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("easyanticheat")
+            || lower == "start_protected_game.exe"
+            || lower == "eac_server.dll"
+        {
+            return Some("EAC");
         }
-        for sub in subdirs {
-            if let Some(hit) = walk_ac(&sub, depth + 1) {
-                return Some(hit);
-            }
+        if lower == "battleye" || lower.starts_with("beclient") || lower.starts_with("beservice") {
+            return Some("BattlEye");
         }
-        None
+        if lower.contains("eaanticheat") {
+            return Some("EA AntiCheat");
+        }
+        if lower.contains("atvi-randgrid") || lower.contains("ricochet") {
+            return Some("Ricochet");
+        }
+        if lower == "gameguard" || lower.starts_with("gamemon") {
+            return Some("GameGuard");
+        }
+        if lower.contains("denuvo-anti-cheat") || lower.contains("denuvo_anticheat") {
+            return Some("Denuvo AC");
+        }
+        if lower.contains("xigncode") {
+            return Some("XIGNCODE3");
+        }
+        if depth < max_depth && p.is_dir() && !is_symlink_or_reparse(&p) {
+            subdirs.push(p);
+        }
     }
-
-    // Check both the executable's folder and up to 2 parent folders (Unreal Win64 binaries live 3 levels deep)
-    let mut probe = Some(game_root);
-    for _ in 0..3 {
-        if let Some(dir) = probe {
-            if let Some(ac) = walk_ac(dir, 0) {
-                return Some(ac.to_string());
-            }
-            probe = dir.parent();
+    for sub in subdirs {
+        if let Some(hit) = walk_ac_dir(&sub, depth + 1, max_depth) {
+            return Some(hit);
         }
     }
     None
+}
+
+fn detect_anti_cheat_by_exe_name(exe_name: &str) -> Option<&'static str> {
+    let exe_lower = exe_name.to_ascii_lowercase();
+    if exe_lower.contains("valorant") || exe_lower == "league of legends.exe" {
+        return Some("Vanguard");
+    }
+    if exe_lower == "cod.exe" {
+        return Some("Ricochet");
+    }
+    None
+}
+
+/// Static symlink-safe check for known anti-cheat binaries/folders strictly INSIDE a game's
+/// install root (never climbs `.parent()` into shared library folders like `steamapps\common`).
+pub fn detect_anti_cheat_in_dir(game_root: &Path, exe_name: &str) -> Option<String> {
+    if let Some(ac) = detect_anti_cheat_by_exe_name(exe_name) {
+        return Some(ac.to_string());
+    }
+    if let Some(name) = game_root.file_name().and_then(|n| n.to_str()) {
+        if is_shared_library_container_name(&name.to_ascii_lowercase()) {
+            return None;
+        }
+    }
+    walk_ac_dir(game_root, 0, 3).map(str::to_string)
+}
+
+/// Static check when only an executable's directory is known (e.g. running apps / GOG).
+/// Climbs out of known engine binary subdirectories (`Win64`/`Binaries`/`x64`/`bin`/`Game`)
+/// up to 3 levels, stopping strictly before shared container roots (`common`, `Program Files`, etc.).
+pub fn detect_anti_cheat_for_exe_dir(exe_dir: &Path, exe_name: &str) -> Option<String> {
+    if let Some(ac) = detect_anti_cheat_by_exe_name(exe_name) {
+        return Some(ac.to_string());
+    }
+    let mut candidate = exe_dir;
+    for _ in 0..3 {
+        let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else {
+            break;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !is_engine_binary_subdir_name(&lower) {
+            break;
+        }
+        let Some(parent) = candidate.parent() else {
+            break;
+        };
+        let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) else {
+            break;
+        };
+        if is_shared_library_container_name(&parent_name.to_ascii_lowercase()) {
+            break;
+        }
+        candidate = parent;
+    }
+    if let Some(name) = candidate.file_name().and_then(|n| n.to_str()) {
+        if is_shared_library_container_name(&name.to_ascii_lowercase()) {
+            return None;
+        }
+    }
+    candidate.parent()?;
+    walk_ac_dir(candidate, 0, 3).map(str::to_string)
 }
 
 pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGameInfo> {
@@ -2110,8 +2234,10 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
         let install_dir = install_dir_path
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        let ac_root = game_root.or(install_dir_path);
-        let anti_cheat = ac_root.and_then(|root| detect_anti_cheat_in_dir(root, &exe_name));
+        let anti_cheat = match game_root {
+            Some(root) => detect_anti_cheat_in_dir(root, &exe_name),
+            None => install_dir_path.and_then(|dir| detect_anti_cheat_for_exe_dir(dir, &exe_name)),
+        };
         results.push(InstalledGameInfo {
             name,
             auto_recognized: is_known_game_exe(&exe_name),
@@ -2225,14 +2351,16 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
         let candidates = [
             (
                 "VALORANT",
+                root.join("VALORANT"),
                 root.join(r"VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe"),
             ),
             (
                 "League of Legends",
+                root.join("League of Legends"),
                 root.join(r"League of Legends\Game\League of Legends.exe"),
             ),
         ];
-        for (name, p) in candidates {
+        for (name, game_dir, p) in candidates {
             if p.exists() {
                 if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
                     push_item(
@@ -2240,7 +2368,7 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
                         fname.to_string(),
                         "Riot",
                         &p,
-                        Some(root),
+                        Some(&game_dir),
                         false,
                     );
                 }
@@ -2271,7 +2399,7 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
             if let (Some(n), Some(p)) = (name, exe_full) {
                 if p.exists() {
                     if let Some(fname) = p.file_name().and_then(|f| f.to_str()) {
-                        push_item(n, fname.to_string(), "GOG", &p, p.parent(), false);
+                        push_item(n, fname.to_string(), "GOG", &p, None, false);
                     }
                 }
             }
@@ -2448,7 +2576,7 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
         }
         let anti_cheat = exe_path
             .parent()
-            .and_then(|dir| detect_anti_cheat_in_dir(dir, &exe_name));
+            .and_then(|dir| detect_anti_cheat_for_exe_dir(dir, &exe_name));
         results.push(InstalledGameInfo {
             name: display_name,
             auto_recognized: is_known_game_exe(&exe_name),
@@ -2732,5 +2860,55 @@ mod tests {
             detect_anti_cheat_in_dir(Path::new("."), "VALORANT-Win64-Shipping.exe").as_deref(),
             Some("Vanguard")
         );
+    }
+
+    #[test]
+    fn detect_anti_cheat_does_not_leak_across_sibling_games_in_common() {
+        let base = std::env::temp_dir().join(format!("apexcore_ac_iso_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let common = base.join("steamapps").join("common");
+        let eac_game = common.join("ApexLegends");
+        let clean_game = common.join("Cyberpunk2077");
+        let unreal_bin = eac_game.join("Binaries").join("Win64");
+        fs::create_dir_all(eac_game.join("EasyAntiCheat")).unwrap();
+        fs::create_dir_all(&unreal_bin).unwrap();
+        fs::create_dir_all(clean_game.join("bin").join("x64")).unwrap();
+
+        assert_eq!(
+            detect_anti_cheat_in_dir(&eac_game, "r5apex.exe").as_deref(),
+            Some("EAC")
+        );
+        assert_eq!(
+            detect_anti_cheat_in_dir(&clean_game, "cyberpunk2077.exe"),
+            None
+        );
+        assert_eq!(
+            detect_anti_cheat_for_exe_dir(&unreal_bin, "game.exe").as_deref(),
+            Some("EAC")
+        );
+        assert_eq!(
+            detect_anti_cheat_for_exe_dir(&clean_game.join("bin").join("x64"), "cyberpunk2077.exe"),
+            None
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_safe_cache_root_blocks_escape_and_traversal() {
+        let base = std::env::temp_dir().join(format!("apexcore_cache_safe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local_root = base.join("LocalAppData");
+        let valid_cache = local_root.join("NVIDIA").join("DXCache");
+        let outside = base.join("Outside");
+        fs::create_dir_all(&valid_cache).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        assert!(validate_safe_cache_root(&local_root, &valid_cache).is_some());
+        assert!(validate_safe_cache_root(&local_root, &outside).is_none());
+        assert!(validate_safe_cache_root(&local_root, &local_root).is_none());
+        assert!(
+            validate_safe_cache_root(&local_root, &local_root.join("..").join("Outside")).is_none()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

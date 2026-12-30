@@ -1,8 +1,8 @@
 use crate::modules::memory_timer::PurgeMode;
 use crate::modules::safety_vault::lock_or_recover;
 use crate::state::{
-    apply_gaming_mode_state, release_runtime_guards, revert_all_state, set_boost_profile_state,
-    state_is_english, AppState, BoostStatusReport,
+    apply_gaming_mode_state, compute_effective_timer_ms, release_runtime_guards, revert_all_state,
+    set_boost_profile_state, state_is_english, AppState, BoostStatusReport,
 };
 use std::sync::atomic::Ordering;
 use tauri::image::Image;
@@ -25,23 +25,11 @@ struct TrayLabels {
 }
 
 fn effective_tray_quantum_ms(report: &BoostStatusReport) -> f64 {
-    let base = report
-        .active_game_profile
-        .as_ref()
-        .and_then(|p| p.timer_ms_override)
-        .filter(|v| *v >= 0.5 && *v <= 15.625)
-        .unwrap_or(
-            if report.active_profile == "laptop" || report.on_battery_saver {
-                1.0
-            } else {
-                0.5
-            },
-        );
-    if report.on_battery_saver {
-        base.max(1.0)
-    } else {
-        base
-    }
+    compute_effective_timer_ms(
+        &report.active_profile,
+        report.on_battery_saver,
+        report.active_game_profile.as_ref(),
+    )
 }
 
 fn build_tray_labels(report: &BoostStatusReport, is_en: bool) -> TrayLabels {
