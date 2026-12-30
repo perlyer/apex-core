@@ -34,8 +34,8 @@ Download the latest Windows 10/11 x64 release from [GitHub Releases](https://git
 
 | Package | Size | Notes |
 | :--- | :--- | :--- |
-| **[`ApexCore_0.3.1_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.31 MiB` | **Recommended** — lightweight NSIS installer with desktop/tray integration |
-| **[`ApexCore_0.3.1_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.13 MiB` | Standard Windows Installer package |
+| **[`ApexCore_0.4.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.31 MiB` | **Recommended** — lightweight NSIS installer with desktop/tray integration |
+| **[`ApexCore_0.4.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.13 MiB` | Standard Windows Installer package |
 | **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.48 MiB` | Standalone portable executable (no install required) |
 
 > **Windows SmartScreen:** Open-source binaries are not EV-signed. If SmartScreen prompts on first launch, click **More info → Run anyway**. Every release includes `SHA256SUMS.txt` and per-file `.sha256` checksums so you can verify file integrity before running.
@@ -81,7 +81,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 ## Core Architecture
 
-- **Windows 11 Fluent Precision UI & Native DWM Frosted Glass** — Native Windows 11 **Desktop Acrylic** (`DWMSBT_TRANSIENTWINDOW`), **Mica Alt** (`DWMSBT_TABBEDWINDOW`), and **Solid** window materials synced with the native titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`), automatic `System` / `Dark` / `Light` theme support, NavigationView layout with grouped sidebar & spring transitions, `CoreTelemetryEmblem`, live 60s CPU/RAM sparklines, radial Readiness ring, local `Inter Variable` + `JetBrains Mono Variable` fonts, and frosted **Compact Mini-HUD**.
+- **Windows 11 Fluent Precision UI & Native DWM Frosted Glass** — Native Windows 11 **Desktop Acrylic** (`DWMSBT_TRANSIENTWINDOW`), **Mica Alt** (`DWMSBT_TABBEDWINDOW`), and **Solid** window materials synced with the native titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`) with automatic opaque `Solid` fallback on Windows 10 or when transparency is disabled, automatic `System` / `Dark` / `Light` theme support, NavigationView layout with grouped sidebar & spring transitions, `CoreTelemetryEmblem`, live 60s CPU/RAM sparklines, radial Readiness ring, local `Inter Variable` + `JetBrains Mono Variable` fonts, and frosted **Compact Mini-HUD**.
 - **Zero-Config 1-Click Boost, Per-Game Overrides & Compact Mini-HUD** — Automatically detects ~40 popular games and fullscreen 3D titles, promotes them to `Pure Physical` / `3D V-Cache CCD` cores + `High Priority` + disables Windows 11 `EcoQoS` Power Throttling (`SetProcessInformation`), offloads background apps onto tail threads (with searchable icon-backed App Exclusions & 1-click **Streamer Mode**), supports per-game timer/power/offload overrides, switches `Desktop (0.5 ms + High Perf)` / `Laptop (1.0 ms)` profiles with automatic **Battery Auto-Saver** (`GetSystemPowerStatus`), includes an always-on-top **Compact Mini-HUD** (with live `1% Low` & stutter culprit indicator), custom global hotkeys (`Ctrl+Shift+B`), and `Ctrl+K` Command Palette.
 - **ETW Stutter Flight Recorder & Live `.sys` DPC Attribution** — Passively traces Windows ETW (`EVENT_TRACE_SYSTEM_LOGGER_MODE` + `DXGI`, `DxgKrnl`, `D3D12`, `Dwm-Core`, `Audio GlitchDetection`, `Antimalware`) into a pre-allocated zero-allocation ring buffer (zero Ring-0 drivers, zero DLL injection). Captures live `Avg FPS`, `1% Low`, `0.1% Low`, `P99`, cadence judder (auto-filtering loading pauses `≥ 2 s`), resolves kernel ISR/DPC latency peaks to exact `.sys` drivers (`NtQuerySystemInformation(11)`), freezes a `~280 ms` window (`-250/+30 ms`) around each stutter to rank probable causes with confidence scores (`0–100%`) and 1-click ApexCore fixes, exports JSON reports, and attaches frame/stutter summaries to Session History.
 - **16-Point Audit, Overlay Conflict Detector, Frame-Time A/B & Latency Test** — Includes a live 2-second before/after `Sleep(1)` scheduler benchmark (`P99`, `Avg`, `Jitter`), PresentMon / CapFrameX / FrameView / RTSS CSV **Frame-Time A/B Analyzer** (`Avg`, `1% Low`, `0.1% Low`, stutters, dual SVG curve), Session History A/B Compare with overlaid 60-point DPC curves & CSV export, **Config Drift Guardian** (`desired_tweaks.json` + automatic **GPU driver update detection** via `DEVPKEY_Device_DriverVersion`), and a **16-point Windows gaming audit** (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, `Power Plan`, `MMCSS`, `Core Parking / USB / PCIe ASPM`, `GameDVR`, `Display Hz`, `HVCI/VBS`, `HAGS`, `PCIe Link Gen/Width`, `RAM XMP/EXPO`, `Startup Apps`, `Overlay & RGB Conflicts`) with 1-click fixes.
@@ -94,10 +94,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 ApexCore operates **100% in Windows user-mode**:
 
-- **Zero Ring-0 Drivers & Anti-Cheat Pre-Classification:** No custom `.sys` kernel drivers, no DLL injection, and no memory patching — Vanguard, EAC, BattlEye, and Ricochet titles are pre-classified before any `OpenProcess` write attempt.
-- **Strict Dry-Run Isolation:** Restores active live boosts on entry and simulates registry, timer, power-plan, and watchdog actions in the Audit Log without touching OS state or on-disk rules.
-- **Atomic Safety Vault & 1-Click Revert:** Before writing any Windows Registry key for the first time, ApexCore atomically saves its exact original state and raw value type (`REG_DWORD`, `REG_QWORD`, `REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`, `REG_BINARY`) to `%LOCALAPPDATA%\ApexCore\backups\baseline.json` plus timestamped JSON snapshots, enabling one-click full OS rollback at any time.
-- **Hardened Cleanup & Updater:** Shader cache cleaning rejects symlinks and NTFS junctions, and self-updates stage inside `%LOCALAPPDATA%\ApexCore\updates\` with helper-side SHA-256 re-verification.
+- **Zero Ring-0 Drivers & Anti-Cheat Pre-Classification:** No custom `.sys` kernel drivers, no DLL injection, and no memory patching — Vanguard, EAC, BattlEye, FACEIT AC, and Ricochet titles are pre-classified and live-verified by executable image path before any `OpenProcess(PROCESS_SET_INFORMATION)` write attempt.
+- **Strict Dry-Run Isolation:** Restores active live boosts and stops live ETW sessions on entry, simulating registry, timer, power-plan, ETW, and watchdog actions in the Audit Log without touching OS state or on-disk rules.
+- **Atomic Safety Vault & 1-Click Revert:** Before writing any Windows Registry key for the first time, ApexCore atomically saves its exact original state and raw value type (`REG_DWORD`, `REG_QWORD`, `REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`, `REG_BINARY`) to `%LOCALAPPDATA%\ApexCore\backups\baseline.json` plus timestamped JSON snapshots and `power_baseline.json`, enabling one-click full OS rollback at any time.
+- **Hardened Cleanup & Updater:** Shader cache cleaning validates every ancestor directory against symlinks/NTFS junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) and deletes via handle-confined `GetFinalPathNameByHandleW` checks; self-updates stage strictly inside `%LOCALAPPDATA%\ApexCore\updates\` with helper-side canonical path and SHA-256 re-verification.
 
 ---
 
@@ -136,8 +136,8 @@ npm run tauri build
 
 Outputs:
 - `src-tauri/target/release/ApexCore.exe` (`13.48 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.1_x64-setup.exe` (`3.31 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.3.1_x64_en-US.msi` (`5.13 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.4.0_x64-setup.exe` (`3.31 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.4.0_x64_en-US.msi` (`5.13 MiB`)
 
 ## License
 

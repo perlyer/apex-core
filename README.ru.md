@@ -34,8 +34,8 @@
 
 | Пакет | Размер | Примечание |
 | :--- | :--- | :--- |
-| **[`ApexCore_0.3.1_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.31 MiB` | **Рекомендуется** — компактный NSIS-установщик |
-| **[`ApexCore_0.3.1_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.13 MiB` | Стандартный пакет Windows Installer |
+| **[`ApexCore_0.4.0_x64-setup.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `3.31 MiB` | **Рекомендуется** — компактный NSIS-установщик |
+| **[`ApexCore_0.4.0_x64_en-US.msi`](https://github.com/perlyer/apex-core/releases/latest)** | `5.13 MiB` | Стандартный пакет Windows Installer |
 | **[`ApexCore-portable-x64.exe`](https://github.com/perlyer/apex-core/releases/latest)** | `13.48 MiB` | Портативная версия без установки |
 
 > **Предупреждение Windows SmartScreen:** Open-source сборки не подписаны коммерческим EV-сертификатом. При первом запуске нажмите **Подробнее → Выполнить в любом случае**. Для проверки целостности в каждом релизе лежат `SHA256SUMS.txt` и отдельные `.sha256` файлы.
@@ -79,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 ## Возможности и архитектура
 
-- **Интерфейс Windows 11 Fluent Precision и нативное матовое стекло DWM** — аппаратные материалы окна Windows 11 **Desktop Acrylic** (`DWMSBT_TRANSIENTWINDOW`), **Mica Alt** (`DWMSBT_TABBEDWINDOW`) и **Сплошной** с синхронизацией системного заголовка (`DWMWA_USE_IMMERSIVE_DARK_MODE`), авто-тема `Система` / `Тёмная` / `Светлая`, каркас NavigationView со сгруппированным сайдбаром и spring-перелётами, живой объект `CoreTelemetryEmblem`, 60-секундные спарклайны CPU/RAM, радиальное кольцо готовности, локальные шрифты `Inter Variable` + `JetBrains Mono Variable` и стеклянный **Compact Mini-HUD**.
+- **Интерфейс Windows 11 Fluent Precision и нативное матовое стекло DWM** — аппаратные материалы окна Windows 11 **Desktop Acrylic** (`DWMSBT_TRANSIENTWINDOW`), **Mica Alt** (`DWMSBT_TABBEDWINDOW`) и **Сплошной** с синхронизацией системного заголовка (`DWMWA_USE_IMMERSIVE_DARK_MODE`) и автоматическим переходом на непрозрачный `Solid` в Windows 10 или при отключённой прозрачности, авто-тема `Система` / `Тёмная` / `Светлая`, каркас NavigationView со сгруппированным сайдбаром и spring-перелётами, живой объект `CoreTelemetryEmblem`, 60-секундные спарклайны CPU/RAM, радиальное кольцо готовности, локальные шрифты `Inter Variable` + `JetBrains Mono Variable` и стеклянный **Compact Mini-HUD**.
 - **Boost в 1 клик, Per-Game overrides и Compact Mini-HUD** — автоматически распознаёт ~40 популярных игр и полноэкранные 3D-приложения (`Pure Physical` / `3D V-Cache CCD` + `High Priority` + отключение `EcoQoS` Power Throttling), уводит фоновые программы на хвостовые потоки с **Режимом стримера** (автозащита OBS, Streamlabs, NVIDIA Broadcast, Discord, Voicemeeter), поддерживает отдельные overrides на каждую игру (таймер / питание / разгрузка фона), профили `ПК (0.5 мс + High Perf)` / `Ноутбук (1.0 мс)` с **Battery Auto-Saver** (`GetSystemPowerStatus`), мини-окно **Compact Mini-HUD** (с живым индикатором `1% Low` и причины статтера), свой хоткей (`Ctrl+Shift+B`) и палитру команд `Ctrl+K`.
 - **ETW «Чёрный ящик» статтеров и живой топ `.sys`-драйверов DPC** — пассивно отслеживает провайдеры Windows ETW (`EVENT_TRACE_SYSTEM_LOGGER_MODE` + `DXGI`, `DxgKrnl`, `D3D12`, `Dwm-Core`, `Audio GlitchDetection`, `Antimalware`) в предвыделенный кольцевой буфер с нулевыми аллокациями (без Ring-0 драйверов и DLL-инжектов). Считает живые `Avg FPS`, `1% Low`, `0.1% Low`, `P99` и джаддер (отсекая экраны загрузки `≥ 2 с`), определяет точные `.sys`-драйверы пиков ISR/DPC (`NtQuerySystemInformation(11)`), замораживает окно `~280 мс` (`-250/+30 мс`) вокруг каждого фриза, ранжирует причины с оценкой уверенности (`0–100%`) и кнопками 1-click фиксов, экспортирует отчёты в JSON и прикрепляет сводку к истории сессий.
 - **16-пунктный Аудит, Детектор конфликтов и Frame-Time A/B** — встроенный 2-секундный тест `Sleep(1)` (`P99`, `Avg`, `Jitter`), анализатор CSV **Frame-Time A/B** (PresentMon / CapFrameX / FrameView / RTSS: `Avg`, `1% Low`, `0.1% Low`, статтеры и наложенный график), история сессий с наложенными 60-точечными DPC-кривыми и экспортом CSV, **Config Drift Guardian** (`desired_tweaks.json` + **детект обновлений драйвера GPU** через `DEVPKEY_Device_DriverVersion`) и проверка **16 параметров Windows** (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, схема питания, `MMCSS`, `Парковка ядер / USB / PCIe ASPM`, `GameDVR`, герцовка экрана, `HVCI/VBS`, `HAGS`, ширина/поколение `PCIe Link`, `RAM XMP/EXPO`, автозагрузка и **конфликты оверлеев/RGB**) с исправлением в 1 клик.
@@ -92,10 +92,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 ApexCore работает **строго в user-mode Windows**:
 
-- **Zero Ring-0 и предклассификация античитов:** никаких самописных `.sys`-драйверов ядра, инъекций DLL или патчей памяти — защищённые игры (Vanguard, EAC, BattlEye, Ricochet) отсекаются до любой попытки `OpenProcess` на запись.
-- **Строгая изоляция Dry-Run:** при включении Dry-Run активные live-оптимизации откатываются, а дальнейшие операции с реестром, таймером, питанием и Watchdog только симулируются в аудит-логе без изменений системы.
-- **Атомарный Safety Vault и откат в 1 клик:** перед первой модификацией любого ключа реестра оригинальное значение и точный тип (`REG_DWORD`, `REG_QWORD`, `REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`, `REG_BINARY`) атомарно сохраняются в `%LOCALAPPDATA%\ApexCore\backups\baseline.json` и JSON-снапшоты для полного отката в 1 клик.
-- **Защищённая очистка и самообновление:** очистка кэша шейдеров игнорирует симлинки и NTFS-junction, а обновления скачиваются в `%LOCALAPPDATA%\ApexCore\updates\` с повторной проверкой SHA-256 перед запуском установщика.
+- **Zero Ring-0 и предклассификация античитов:** никаких самописных `.sys`-драйверов ядра, инъекций DLL или патчей памяти — защищённые игры (Vanguard, EAC, BattlEye, FACEIT AC, Ricochet) отсекаются и перепроверяются по реальному пути исполняемого файла PID до любой попытки `OpenProcess(PROCESS_SET_INFORMATION)`.
+- **Строгая изоляция Dry-Run:** при включении Dry-Run активные live-оптимизации и ETW-сессии останавливаются и откатываются, а дальнейшие операции с реестром, таймером, питанием, ETW и Watchdog только симулируются в аудит-логе без изменений системы.
+- **Атомарный Safety Vault и откат в 1 клик:** перед первой модификацией любого ключа реестра оригинальное значение и точный тип (`REG_DWORD`, `REG_QWORD`, `REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`, `REG_BINARY`) атомарно сохраняются в `%LOCALAPPDATA%\ApexCore\backups\baseline.json`, JSON-снапшоты и `power_baseline.json` для полного отката в 1 клик.
+- **Защищённая очистка и самообновление:** очистка кэша шейдеров проверяет на симлинки/NTFS-junction всю цепочку родительских папок (`FILE_ATTRIBUTE_REPARSE_POINT`) и удаляет файлы через handle-проверку `GetFinalPathNameByHandleW`; обновления скачиваются строго в `%LOCALAPPDATA%\ApexCore\updates\` с повторной канонической и SHA-256 проверкой перед запуском установщика.
 
 ---
 
@@ -133,8 +133,8 @@ npm run tauri build
 
 Готовые артефакты:
 - `src-tauri/target/release/ApexCore.exe` (`13.48 MiB`)
-- `src-tauri/target/release/bundle/nsis/ApexCore_0.3.1_x64-setup.exe` (`3.31 MiB`)
-- `src-tauri/target/release/bundle/msi/ApexCore_0.3.1_x64_en-US.msi` (`5.13 MiB`)
+- `src-tauri/target/release/bundle/nsis/ApexCore_0.4.0_x64-setup.exe` (`3.31 MiB`)
+- `src-tauri/target/release/bundle/msi/ApexCore_0.4.0_x64_en-US.msi` (`5.13 MiB`)
 
 ## Лицензия
 
