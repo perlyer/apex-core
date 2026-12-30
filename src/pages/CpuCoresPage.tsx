@@ -1370,6 +1370,17 @@ export function CpuCoresPage({
                               Auto
                             </span>
                           )}
+                          {g.anti_cheat && (
+                            <span
+                              className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300 shrink-0"
+                              title={t(
+                                `Detected ${g.anti_cheat} anti-cheat in game folder (ApexCore will keep this process read-only / anti-cheat safe).`,
+                                `В папке игры обнаружен античит ${g.anti_cheat} (ApexCore не вмешивается в процесс, полностью безопасно).`
+                              )}
+                            >
+                              {g.anti_cheat}
+                            </span>
+                          )}
                         </div>
                         <div className="font-mono text-[10.5px] text-zinc-500 truncate mt-0.5">
                           {g.exe_name}

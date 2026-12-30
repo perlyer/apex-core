@@ -44,6 +44,7 @@ import type {
   SessionRecord,
   ShaderCacheSummary,
   ShaderCleanResult,
+  StutterRecorderSnapshot,
   SystemAuditReport,
   TimerResolutionInfo,
   UpdateCheckResult,
@@ -62,6 +63,9 @@ const GpuInterruptsPage = lazy(() =>
 );
 const RamTimerPage = lazy(() =>
   import("./pages/RamTimerPage").then((m) => ({ default: m.RamTimerPage }))
+);
+const StutterRecorderPage = lazy(() =>
+  import("./pages/StutterRecorderPage").then((m) => ({ default: m.StutterRecorderPage }))
 );
 const BackupsLogsPage = lazy(() =>
   import("./pages/BackupsLogsPage").then((m) => ({ default: m.BackupsLogsPage }))
@@ -86,6 +90,7 @@ const TAB_TITLES: Record<NavTab, { en: string; ru: string }> = {
   cpu: { en: "CPU Cores & Watchdog", ru: "Ядра CPU и Watchdog" },
   gpu: { en: "GPU & IRQ Affinity", ru: "Видеокарта и IRQ" },
   memory: { en: "RAM & System Timer", ru: "RAM и Системный таймер" },
+  stutter: { en: "ETW Stutter Flight Recorder", ru: "ETW Радар статтеров" },
   backups: { en: "Settings & Rollback", ru: "Настройки и Откат" },
 };
 
@@ -109,6 +114,8 @@ export default function App() {
   const [powerSource, setPowerSource] = useState<PowerSourceStatus | null>(null);
   const [conflicts, setConflicts] = useState<ConflictAppInfo[]>([]);
   const [configDrift, setConfigDrift] = useState<DriftedTweakItem[]>([]);
+  const [stutterRecorder, setStutterRecorder] = useState<StutterRecorderSnapshot | null>(null);
+  const [stutterBusy, setStutterBusy] = useState(false);
   const [builtinPresets, setBuiltinPresets] = useState<BuiltinPresetInfo[]>([]);
   const [previewLang, setPreviewLang] = useState<AppLang>(() => {
     try {
@@ -350,6 +357,7 @@ export default function App() {
       setSystemAudit(snap.system_audit);
       setPendingRebootTweaks(snap.pending_reboot_tweaks ?? []);
       setConfigDrift(snap.config_drift ?? []);
+      if (snap.stutter_recorder) setStutterRecorder(snap.stutter_recorder);
       if (snap.power_source) setPowerSource(snap.power_source);
       setConflicts(Array.isArray(snap.conflicts) ? snap.conflicts : []);
       const hist = snap.session_history ?? [];
@@ -461,6 +469,10 @@ export default function App() {
       setPowerSource(status);
     });
 
+    register<StutterRecorderSnapshot>("stutter-recorder-changed", (snap) => {
+      setStutterRecorder(snap);
+    });
+
     return () => {
       cancelled = true;
       for (const fn of unlisteners) {
@@ -550,6 +562,11 @@ export default function App() {
       void refreshInstalledApps();
     } else if (activeTab === "gpu" && shaderCaches === null) {
       void refreshShaderCaches();
+    } else if (activeTab === "stutter" && isTauriRuntime()) {
+      void api
+        .getStutterRecorderSnapshot()
+        .then(setStutterRecorder)
+        .catch(() => {});
     }
   }, [
     activeTab,
@@ -560,6 +577,31 @@ export default function App() {
     refreshSafetyAndLogs,
     refreshShaderCaches,
   ]);
+
+  // Poll ETW Flight Recorder only while actively recording and viewing Stutter tab or Compact HUD
+  useEffect(() => {
+    if (!isTauriRuntime() || !stutterRecorder?.running) return;
+    if (activeTab !== "stutter" && !compactMode) return;
+    let disposed = false;
+    let busy = false;
+    const id = window.setInterval(() => {
+      if (disposed || busy || document.hidden) return;
+      busy = true;
+      void api
+        .getStutterRecorderSnapshot()
+        .then((snap) => {
+          if (!disposed) setStutterRecorder(snap);
+        })
+        .catch(() => {})
+        .finally(() => {
+          busy = false;
+        });
+    }, 1200);
+    return () => {
+      disposed = true;
+      window.clearInterval(id);
+    };
+  }, [activeTab, compactMode, stutterRecorder?.running]);
 
   const guardPreview = useCallback(
     (actionLabelEn: string, actionLabelRu: string): boolean => {
@@ -1073,15 +1115,127 @@ export default function App() {
     );
   }
 
-  async function handleCleanShaderCaches(targetIds?: string[]): Promise<ShaderCleanResult> {
+  async function handleCleanShaderCaches(
+    targetIds?: string[],
+    staleOnly?: boolean
+  ): Promise<ShaderCleanResult> {
     if (guardPreview("Clean GPU Shader Cache", "Очистка кэша шейдеров")) {
       throw previewMessage("Clean GPU Shader Cache", "Очистка кэша шейдеров");
     }
-    const res = await api.cleanShaderCaches(targetIds);
+    const res = await api.cleanShaderCaches(targetIds, staleOnly);
     await refreshShaderCaches();
     await refreshSafetyAndLogs();
     pushToast(res.dry_run ? "amber" : "green", res.message);
     return res;
+  }
+
+  async function handleStartStutterRecorder() {
+    if (guardPreview("ETW Stutter Flight Recorder", "ETW регистратор статтеров")) return;
+    setStutterBusy(true);
+    try {
+      const snap = await api.startStutterRecorder();
+      setStutterRecorder(snap);
+      pushToast(
+        "green",
+        tr(
+          "ETW Flight Recorder started (passive, zero Ring-0).",
+          "ETW-регистратор запущен (пассивный режим, без Ring-0)."
+        )
+      );
+    } catch (err) {
+      pushToast("red", String(err));
+    } finally {
+      setStutterBusy(false);
+    }
+  }
+
+  async function handleStopStutterRecorder() {
+    if (guardPreview("ETW Stutter Flight Recorder", "ETW регистратор статтеров")) return;
+    setStutterBusy(true);
+    try {
+      const snap = await api.stopStutterRecorder();
+      setStutterRecorder(snap);
+      pushToast(
+        "amber",
+        tr("ETW Flight Recorder stopped.", "ETW-регистратор остановлен.")
+      );
+    } catch (err) {
+      pushToast("red", String(err));
+    } finally {
+      setStutterBusy(false);
+    }
+  }
+
+  async function handleSetStutterSensitivity(sens: "sensitive" | "balanced" | "strict") {
+    if (guardPreview("Stutter sensitivity", "Чувствительность детектора")) return;
+    try {
+      setStutterRecorder(await api.setStutterSensitivity(sens));
+    } catch (err) {
+      pushToast("red", String(err));
+    }
+  }
+
+  async function handleClearStutterReports() {
+    if (guardPreview("Clear stutter reports", "Очистка отчётов статтеров")) return;
+    try {
+      setStutterRecorder(await api.clearStutterReports());
+    } catch (err) {
+      pushToast("red", String(err));
+    }
+  }
+
+  async function handleExportStutterReports() {
+    if (guardPreview("Export stutter JSON", "Экспорт JSON-отчёта")) return;
+    try {
+      const json = await api.exportStutterReportsJson();
+      const saved = await api.saveTextFile(
+        tr("Export Stutter Flight Recorder JSON", "Сохранить отчёт статтеров JSON"),
+        "apexcore-stutter-reports.json",
+        "JSON",
+        "json",
+        json
+      );
+      if (saved) {
+        pushToast("green", tr(`Exported to ${saved}`, `Сохранено в ${saved}`));
+      }
+    } catch (err) {
+      pushToast("red", String(err));
+    }
+  }
+
+  function handleApplyStutterFix(fixAction: string) {
+    switch (fixAction) {
+      case "gpu_irq_msi":
+      case "toggle_mpo":
+      case "bus_power":
+        setActiveTab("gpu");
+        break;
+      case "nic_tune":
+        setActiveTab("gpu");
+        setOpenNetProbeSignal((n) => n + 1);
+        break;
+      case "open_shaders":
+        setActiveTab("gpu");
+        window.setTimeout(() => {
+          document.getElementById("shader-cache-section")?.scrollIntoView({ behavior: "smooth" });
+        }, 120);
+        break;
+      case "purge_standby":
+        if (!guardPreview("Purge Standby RAM", "Очистка Standby RAM")) {
+          void handlePurgeMemory("standby_list").catch((err) => pushToast("red", String(err)));
+        }
+        break;
+      case "open_radar":
+        setActiveTab("dashboard");
+        setOpenRadarSignal((n) => n + 1);
+        break;
+      case "open_audit":
+        setActiveTab("dashboard");
+        setOpenAuditSignal((n) => n + 1);
+        break;
+      default:
+        setActiveTab("dashboard");
+    }
   }
 
   async function handleCheckUpdates(): Promise<UpdateCheckResult> {
@@ -1456,6 +1610,7 @@ export default function App() {
               memory={memory}
               timer={timerInfo}
               boostReport={boostReport}
+              stutterRecorder={stutterRecorder}
               onToggleBoost={() => void handleToggleGamingMode()}
               onPurgeStandby={() => {
                 if (!guardPreview("Purge Standby RAM", "Очистка Standby RAM")) {
@@ -1504,7 +1659,7 @@ export default function App() {
                 }}
                 onCleanShaders={() => {
                   if (!guardPreview("Clean GPU Shader Cache", "Очистка кэша шейдеров")) {
-                    void handleCleanShaderCaches().catch((err) =>
+                    void handleCleanShaderCaches(undefined, true).catch((err) =>
                       pushToast("red", String(err))
                     );
                   }
@@ -1574,6 +1729,7 @@ export default function App() {
             onSelect={setActiveTab}
             gamingModeActive={gamingMode}
             dryRun={safety?.dry_run ?? false}
+            stutterRecorderActive={Boolean(stutterRecorder?.running)}
             appVersion={appVersion}
             mobileOpen={mobileNavOpen}
             onCloseMobile={() => setMobileNavOpen(false)}
@@ -1763,6 +1919,21 @@ export default function App() {
                           onSetTimer={handleSetTimer}
                           onToggleAutoTimerForGames={handleToggleAutoTimerForGames}
                           onToggleGlobalTimer={handleToggleGlobalTimer}
+                        />
+                      )}
+
+                      {activeTab === "stutter" && (
+                        <StutterRecorderPage
+                          snapshot={stutterRecorder}
+                          isAdmin={Boolean(safety?.is_elevated)}
+                          busy={stutterBusy}
+                          onStart={handleStartStutterRecorder}
+                          onStop={handleStopStutterRecorder}
+                          onSetSensitivity={handleSetStutterSensitivity}
+                          onClearReports={handleClearStutterReports}
+                          onExportReports={handleExportStutterReports}
+                          onRequestElevation={handleRequestElevation}
+                          onApplyCauseFix={handleApplyStutterFix}
                         />
                       )}
 

@@ -274,6 +274,8 @@ pub struct SessionRecord {
     pub profile: String,
     #[serde(default)]
     pub dpc_samples: Vec<f32>,
+    #[serde(default)]
+    pub stutter_summary: Option<crate::modules::etw_recorder::StutterSessionSummary>,
 }
 
 pub fn downsample_dpc_samples(samples: &[f32], max_points: usize) -> Vec<f32> {

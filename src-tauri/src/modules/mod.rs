@@ -1,6 +1,7 @@
 pub mod cpu_manager;
 pub mod diagnostics;
 pub mod drift_guard;
+pub mod etw_recorder;
 pub mod gpu_interrupts;
 pub mod memory_timer;
 pub mod net_probe;

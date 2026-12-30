@@ -54,23 +54,84 @@ pub struct DriftReapplyResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct GpuDriverBaseline {
+    gpu_name: String,
+    driver_version: String,
+}
+
 pub struct DriftGuardState {
     path: PathBuf,
+    gpu_driver_path: PathBuf,
     records: Mutex<Vec<DesiredTweakRecord>>,
+    gpu_baseline: Mutex<Option<GpuDriverBaseline>>,
+    pending_gpu_driver_alert: Mutex<Option<(String, String, String)>>, // (gpu_name, prev_ver, new_ver)
 }
 
 impl DriftGuardState {
     pub fn new(base_dir: PathBuf) -> Self {
         let path = base_dir.join("desired_tweaks.json");
+        let gpu_driver_path = base_dir.join("gpu_driver_state.json");
         let legacy_path = base_dir.join("backups").join("desired_tweaks.json");
         let records: Vec<DesiredTweakRecord> = fs::read_to_string(&path)
             .or_else(|_| fs::read_to_string(&legacy_path))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let gpu_baseline: Option<GpuDriverBaseline> = fs::read_to_string(&gpu_driver_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
         Self {
             path,
+            gpu_driver_path,
             records: Mutex::new(records),
+            gpu_baseline: Mutex::new(gpu_baseline),
+            pending_gpu_driver_alert: Mutex::new(None),
+        }
+    }
+
+    /// Detects GPU driver updates (which often reset MSI/IRQ settings and wipe the driver shader cache).
+    pub fn sync_gpu_driver_version(&self, gpu_name: &str, current_version: &str) -> bool {
+        let cur = current_version.trim();
+        if cur.is_empty() {
+            return false;
+        }
+        let mut base_guard = lock_or_recover(&self.gpu_baseline);
+        match base_guard.as_ref() {
+            None => {
+                let b = GpuDriverBaseline {
+                    gpu_name: gpu_name.to_string(),
+                    driver_version: cur.to_string(),
+                };
+                if let Ok(json) = serde_json::to_string_pretty(&b) {
+                    let _ = write_json_atomic(&self.gpu_driver_path, json.as_bytes());
+                }
+                *base_guard = Some(b);
+                false
+            }
+            Some(prev) if prev.driver_version != cur => {
+                *lock_or_recover(&self.pending_gpu_driver_alert) = Some((
+                    gpu_name.to_string(),
+                    prev.driver_version.clone(),
+                    cur.to_string(),
+                ));
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn acknowledge_gpu_driver_update(&self) {
+        let alert = lock_or_recover(&self.pending_gpu_driver_alert).take();
+        if let Some((gpu_name, _, new_ver)) = alert {
+            let b = GpuDriverBaseline {
+                gpu_name,
+                driver_version: new_ver,
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&b) {
+                let _ = write_json_atomic(&self.gpu_driver_path, json.as_bytes());
+            }
+            *lock_or_recover(&self.gpu_baseline) = Some(b);
         }
     }
 
@@ -138,6 +199,12 @@ impl DriftGuardState {
     }
 
     pub fn dismiss(&self, id: Option<&str>) {
+        if id.is_none() || id == Some("gpu_driver_updated") {
+            self.acknowledge_gpu_driver_update();
+            if id == Some("gpu_driver_updated") {
+                return;
+            }
+        }
         let mut guard = lock_or_recover(&self.records);
         match id {
             Some(target) => guard.retain(|r| r.id != target),
@@ -163,6 +230,24 @@ impl DriftGuardState {
     pub fn detect_drift(&self) -> Vec<DriftedTweakItem> {
         let snapshot = lock_or_recover(&self.records).clone();
         let mut drifted = Vec::new();
+
+        if let Some((gpu_name, prev_ver, new_ver)) =
+            lock_or_recover(&self.pending_gpu_driver_alert).clone()
+        {
+            drifted.push(DriftedTweakItem {
+                id: "gpu_driver_updated".to_string(),
+                category: "gpu_driver".to_string(),
+                label_en: format!(
+                    "GPU Driver Updated ({gpu_name}) — check MSI/IRQ & expect temporary shader cache rebuild"
+                ),
+                label_ru: format!(
+                    "Обновлён драйвер GPU ({gpu_name}) — проверьте MSI/IRQ; кэш шейдеров пересоберётся заново"
+                ),
+                expected_summary: prev_ver,
+                actual_summary: new_ver,
+                reboot_required: false,
+            });
+        }
 
         for rec in snapshot {
             match &rec.kind {
@@ -288,6 +373,9 @@ impl DriftGuardState {
             }
         }
 
+        if !dry_run {
+            self.acknowledge_gpu_driver_update();
+        }
         let msg = if dry_run {
             if is_en {
                 format!("[Dry-Run] Would re-apply {reapplied} drifted optimization(s).")
@@ -358,6 +446,14 @@ mod tests {
         assert_eq!(state.count(), 1);
         state.clear_all();
         assert_eq!(state.count(), 0);
+        // GPU driver update detection
+        assert!(!state.sync_gpu_driver_version("RTX 4060 Ti", "32.0.15.6094"));
+        assert!(state.sync_gpu_driver_version("RTX 4060 Ti", "32.0.15.7216"));
+        let drifted = state.detect_drift();
+        assert_eq!(drifted.len(), 1);
+        assert_eq!(drifted[0].id, "gpu_driver_updated");
+        state.dismiss(Some("gpu_driver_updated"));
+        assert!(state.detect_drift().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

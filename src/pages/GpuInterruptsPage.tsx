@@ -44,7 +44,7 @@ interface GpuInterruptsPageProps {
   onConsumeNetProbeSignal?: () => void;
   onRefresh: () => void;
   onRefreshShaderCaches: () => Promise<void>;
-  onCleanShaderCaches: (targetIds?: string[]) => Promise<ShaderCleanResult>;
+  onCleanShaderCaches: (targetIds?: string[], staleOnly?: boolean) => Promise<ShaderCleanResult>;
   onRestartNic: (netCfgInstanceId: string) => Promise<RegistryActionOutcome>;
   onRunNetworkProbe: (target: string) => Promise<NetProbeReport>;
   onSetMsiMode: (regPath: string, enable: boolean) => Promise<RegistryActionOutcome>;
@@ -250,12 +250,12 @@ export function GpuInterruptsPage({
     }
   }
 
-  async function handleCleanShaders(targetIds?: string[]) {
+  async function handleCleanShaders(targetIds?: string[], staleOnly?: boolean) {
     if (busyShaderClean) return;
     setErrorMsg(null);
     setBusyShaderClean(true);
     try {
-      const res = await onCleanShaderCaches(targetIds);
+      const res = await onCleanShaderCaches(targetIds, staleOnly);
       setBanner({
         dry_run: res.dry_run,
         reboot_required: false,
@@ -796,6 +796,14 @@ export function GpuInterruptsPage({
                           {dev.pcie_max_link_width != null && dev.pcie_link_width < dev.pcie_max_link_width
                             ? ` / x${dev.pcie_max_link_width}`
                             : ""}
+                        </span>
+                      )}
+                      {dev.driver_version && (
+                        <span
+                          className="px-1.5 py-0.5 rounded bg-zinc-800/90 text-[10px] font-mono text-zinc-400"
+                          title={t("Installed Windows driver version", "Версия установленного драйвера Windows")}
+                        >
+                          drv {dev.driver_version}
                         </span>
                       )}
                     </div>
@@ -1796,7 +1804,7 @@ interface ShaderCacheSectionProps {
   busyRefresh: boolean;
   t: (en: string, ru: string) => string;
   onRefresh: () => void;
-  onClean: (targetIds?: string[]) => void;
+  onClean: (targetIds?: string[], staleOnly?: boolean) => void;
 }
 
 function ShaderCacheSection({
@@ -1809,29 +1817,49 @@ function ShaderCacheSection({
 }: ShaderCacheSectionProps) {
   const entries = shaderCaches?.entries ?? [];
   const totalMb = shaderCaches?.total_mb ?? 0;
+  const staleMb = shaderCaches?.total_stale_mb ?? 0;
+  const staleFiles = shaderCaches?.total_stale_files ?? 0;
+  const diskFreeGb = shaderCaches?.disk_free_gb ?? null;
+  const diskLow = Boolean(shaderCaches?.disk_low_warning);
 
   return (
-    <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3.5">
+    <div id="shader-cache-section" className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3.5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2 flex-wrap">
             <HardDrive className="h-4 w-4 text-blue-400" />
             <h2 className="apex-card-title text-sm text-zinc-100">
-              {t("GPU Shader Cache Cleaner", "Очистка кэша шейдеров GPU")}
+              {t("Smart GPU Shader Cache Manager", "Умный менеджер кэша шейдеров GPU")}
             </h2>
             <span className="apex-micro-badge text-blue-300">
               {totalMb.toFixed(1)} {t("MB", "МБ")}
             </span>
+            {staleFiles > 0 && (
+              <span className="apex-micro-badge px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                {t("Stale", "Устаревш.")}: {staleMb.toFixed(1)} {t("MB", "МБ")} ({staleFiles})
+              </span>
+            )}
+            {diskFreeGb !== null && (
+              <span
+                className={`apex-micro-badge px-1.5 py-0.5 rounded border ${
+                  diskLow
+                    ? "bg-amber-500/15 text-amber-200 border-amber-500/40"
+                    : "bg-zinc-900 text-zinc-400 border-zinc-700"
+                }`}
+              >
+                {diskFreeGb.toFixed(1)} GB {t("free", "своб.")}
+              </span>
+            )}
           </div>
           <p className="text-xs text-zinc-400 mt-0.5">
             {t(
-              "Safely purges stale NVIDIA, AMD & DirectX shader caches inside %LOCALAPPDATA% (locked active files are skipped automatically).",
-              "Безопасно очищает устаревшие кэши NVIDIA, AMD и DirectX в %LOCALAPPDATA% (занятые файлы автоматически пропускаются)."
+              "Distinguishes stale/pre-driver-update caches from active game shaders. Clean Stale Only reclaims space without triggering fresh shader compilation stutters.",
+              "Отделяет устаревший кэш (старше 30 дней или прошлого драйвера) от свежего. Очистка только устаревших не вызывает повторную компиляцию шейдеров."
             )}
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
           <motion.button
             type="button"
             whileHover={{ y: -1 }}
@@ -1848,19 +1876,42 @@ function ShaderCacheSection({
             type="button"
             whileHover={{ y: -1 }}
             whileTap={{ scale: 0.96 }}
-            disabled={busyClean || totalMb <= 0}
-            onClick={() => onClean()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/45 bg-blue-500/15 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-40"
+            disabled={busyClean || staleFiles <= 0}
+            onClick={() => onClean(undefined, true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
           >
             <Sparkles className="h-3.5 w-3.5" />
             <span>
               {busyClean
                 ? t("Cleaning...", "Очистка...")
-                : t("Safe Clean", "Безопасная очистка")}
+                : t("Clean Stale Only", "Только устаревшие")}
             </span>
+          </motion.button>
+
+          <motion.button
+            type="button"
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.96 }}
+            disabled={busyClean || totalMb <= 0}
+            onClick={() => onClean(undefined, false)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/45 bg-blue-500/15 px-3 py-1.5 text-xs font-medium text-blue-200 hover:bg-blue-500/25 disabled:opacity-40"
+          >
+            <span>{t("Clean All", "Очистить всё")}</span>
           </motion.button>
         </div>
       </div>
+
+      {diskLow && (
+        <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 flex items-center gap-2">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            {t(
+              "Low free disk space (< 15 GB) on %LOCALAPPDATA% drive can force GPU drivers to evict compiled shaders and cause recurring stutters.",
+              "Мало свободного места (< 15 ГБ) на диске %LOCALAPPDATA%: драйвер GPU может принудительно вытеснять кэш шейдеров и вызывать повторные фризы."
+            )}
+          </span>
+        </div>
+      )}
 
       {entries.length === 0 ? (
         <div className="rounded-lg border border-white/[0.06] bg-[#0b0c10] px-4 py-3 text-xs text-zinc-500">
@@ -1870,38 +1921,60 @@ function ShaderCacheSection({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
-          {entries.map((entry) => (
-            <div
-              key={entry.id}
-              className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3 flex flex-col justify-between gap-1.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-zinc-100 truncate">{entry.label}</span>
-                <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300 shrink-0">
-                  {entry.vendor}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <div className="text-[11px] font-mono text-zinc-400">
-                  <span className="text-zinc-200">
-                    {entry.size_mb.toFixed(1)} {t("MB", "МБ")}
-                  </span>{" "}
-                  · {entry.file_count} {t("files", "файлов")}
+          {entries.map((entry) => {
+            const entryStaleFiles = entry.stale_files ?? 0;
+            const entryStaleMb = entry.stale_mb ?? 0;
+            return (
+              <div
+                key={entry.id}
+                className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3 flex flex-col justify-between gap-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-zinc-100 truncate">{entry.label}</span>
+                  <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300 shrink-0">
+                    {entry.vendor}
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  disabled={busyClean || entry.size_mb <= 0}
-                  onClick={() => onClean([entry.id])}
-                  className="shrink-0 rounded border border-blue-500/35 bg-blue-500/10 px-2 py-0.5 text-[10.5px] font-medium text-blue-200 hover:bg-blue-500/20 disabled:opacity-40"
-                >
-                  {t("Clean", "Очистить")}
-                </button>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-mono text-zinc-400">
+                    <span className="text-zinc-200">
+                      {entry.size_mb.toFixed(1)} {t("MB", "МБ")}
+                    </span>{" "}
+                    · {entry.file_count} {t("files", "файлов")}
+                    {entryStaleFiles > 0 && (
+                      <span className="text-amber-300">
+                        {" "}
+                        · {entryStaleMb.toFixed(1)} {t("stale", "уст.")}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {entryStaleFiles > 0 && (
+                      <button
+                        type="button"
+                        disabled={busyClean}
+                        onClick={() => onClean([entry.id], true)}
+                        className="rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-40"
+                      >
+                        {t("Stale", "Уст.")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyClean || entry.size_mb <= 0}
+                      onClick={() => onClean([entry.id], false)}
+                      className="rounded border border-blue-500/35 bg-blue-500/10 px-2 py-0.5 text-[10.5px] font-medium text-blue-200 hover:bg-blue-500/20 disabled:opacity-40"
+                    >
+                      {t("Clean", "Очистить")}
+                    </button>
+                  </div>
+                </div>
+                <div className="text-[10px] font-mono text-zinc-500 truncate" title={entry.path}>
+                  {entry.path}
+                </div>
               </div>
-              <div className="text-[10px] font-mono text-zinc-500 truncate" title={entry.path}>
-                {entry.path}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

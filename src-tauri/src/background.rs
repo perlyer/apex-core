@@ -241,6 +241,14 @@ pub fn spawn_background_loops(app: AppHandle, state: &AppState) {
                             &safety_tick,
                         );
                         if let Some(st) = app_tick.try_state::<AppState>() {
+                            if st.etw.is_running() {
+                                let hint_exe = active_profile_now
+                                    .as_ref()
+                                    .map(|p| p.exe_name.clone())
+                                    .or_else(|| activity.boosted_games.first().cloned())
+                                    .or_else(|| activity.protected_games.first().cloned());
+                                st.etw.set_active_game_hint(hint_exe);
+                            }
                             let new_stats = current_session_stats(&st);
                             let mut rep = lock_or_recover(&st.last_boost_report);
                             if rep.boosted_games != activity.boosted_games

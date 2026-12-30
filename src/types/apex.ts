@@ -1,4 +1,4 @@
-export type NavTab = "dashboard" | "cpu" | "gpu" | "memory" | "backups";
+export type NavTab = "dashboard" | "cpu" | "gpu" | "memory" | "stutter" | "backups";
 
 export interface SafetyStatus {
   is_elevated: boolean;
@@ -140,6 +140,91 @@ export interface BuiltinPresetInfo {
   badge: string;
 }
 
+export interface DriverDpcStats {
+  driver_name: string;
+  category: string;
+  max_us: number;
+  avg_us: number;
+  total_us: number;
+  count: number;
+  spike_count: number;
+  last_core: number;
+  suggested_fix: string | null;
+}
+
+export interface ProbableCause {
+  cause_id: string;
+  confidence: number;
+  title_en: string;
+  title_ru: string;
+  detail_en: string;
+  detail_ru: string;
+  driver_or_target: string | null;
+  fix_action: string | null;
+  fix_label_en: string | null;
+  fix_label_ru: string | null;
+}
+
+export interface StutterTimelineEvidence {
+  offset_ms: number;
+  kind: string;
+  duration_ms: number;
+  core: number;
+  label: string;
+}
+
+export interface StutterEventReport {
+  id: string;
+  timestamp: string;
+  trigger_kind: "spike" | "judder" | string;
+  frame_ms: number;
+  baseline_ms: number;
+  display_hz: number;
+  target_pid: number | null;
+  target_exe: string | null;
+  audio_correl: boolean;
+  window_ms: number;
+  causes: ProbableCause[];
+  timeline: StutterTimelineEvidence[];
+}
+
+export interface StutterSessionSummary {
+  total_frames: number;
+  avg_fps: number;
+  low_1_fps: number;
+  low_01_fps: number;
+  p99_ms: number;
+  stutter_count: number;
+  audio_glitch_count: number;
+  top_cause_en: string | null;
+  top_cause_ru: string | null;
+}
+
+export interface StutterRecorderSnapshot {
+  running: boolean;
+  requires_admin: boolean;
+  started_at: string | null;
+  sensitivity: "sensitive" | "balanced" | "strict" | string;
+  display_hz: number;
+  target_pid: number | null;
+  target_exe: string | null;
+  total_frames: number;
+  avg_fps: number;
+  low_1_fps: number;
+  low_01_fps: number;
+  p99_ms: number;
+  median_ms: number;
+  stutter_count: number;
+  judder_count: number;
+  audio_glitch_count: number;
+  dwm_glitch_count: number;
+  events_lost: number;
+  recent_frametimes_ms: number[];
+  top_drivers: DriverDpcStats[];
+  recent_reports: StutterEventReport[];
+  last_error: string | null;
+}
+
 export interface SessionRecord {
   id: string;
   started_at: string;
@@ -152,6 +237,7 @@ export interface SessionRecord {
   standby_reclaimed_mb: number;
   profile: string;
   dpc_samples?: number[];
+  stutter_summary?: StutterSessionSummary | null;
 }
 
 export interface NoisyProcessInfo {
@@ -171,11 +257,18 @@ export interface ShaderCacheEntry {
   path: string;
   size_mb: number;
   file_count: number;
+  stale_mb?: number;
+  stale_files?: number;
 }
 
 export interface ShaderCacheSummary {
   total_mb: number;
   total_files: number;
+  total_stale_mb?: number;
+  total_stale_files?: number;
+  stale_days_threshold?: number;
+  disk_free_gb?: number | null;
+  disk_low_warning?: boolean;
   entries: ShaderCacheEntry[];
 }
 
@@ -214,6 +307,7 @@ export interface InitialAppSnapshot {
   config_drift: DriftedTweakItem[];
   power_source: PowerSourceStatus;
   conflicts: ConflictAppInfo[];
+  stutter_recorder?: StutterRecorderSnapshot;
 }
 
 export interface LatencyPassMetrics {
@@ -261,6 +355,7 @@ export interface InstalledGameInfo {
   has_watchdog_rule: boolean;
   icon_data_url: string | null;
   is_running: boolean;
+  anti_cheat?: string | null;
 }
 
 export interface UpdateCheckResult {
@@ -557,6 +652,8 @@ export interface PciDeviceInfo {
   pcie_max_link_width?: number | null;
   pcie_link_speed?: number | null;
   pcie_max_link_speed?: number | null;
+  driver_version?: string | null;
+  driver_date_unix?: number | null;
 }
 
 export interface GamingFeaturesStatus {

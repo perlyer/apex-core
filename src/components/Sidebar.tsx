@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Activity, ArrowUpRight, Cpu, HardDrive, Home, Settings, ShieldCheck, X } from "lucide-react";
+import { Activity, ArrowUpRight, Cpu, HardDrive, Home, Radio, Settings, ShieldCheck, X } from "lucide-react";
 import { BrandMark, GitHubIcon } from "./BrandMark";
 import { APEX_EASE, APEX_SPRING, registerOverlayEscape } from "./UiMotion";
 import { useLang, type AppLang } from "../lib/i18n";
@@ -11,6 +11,7 @@ interface SidebarProps {
   onSelect: (tab: NavTab) => void;
   gamingModeActive: boolean;
   dryRun: boolean;
+  stutterRecorderActive?: boolean;
   appVersion?: string;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
@@ -28,6 +29,7 @@ const NAV_ITEMS: Array<{
   { id: "cpu", labelEn: "CPU Cores", labelRu: "Ядра CPU", icon: Cpu },
   { id: "gpu", labelEn: "GPU & IRQ", labelRu: "GPU и IRQ", icon: HardDrive },
   { id: "memory", labelEn: "RAM & Timer", labelRu: "RAM и Таймер", icon: Activity },
+  { id: "stutter", labelEn: "Stutter Radar", labelRu: "Радар статтеров", icon: Radio },
   { id: "backups", labelEn: "Settings", labelRu: "Настройки", icon: Settings },
 ];
 
@@ -36,6 +38,7 @@ export function Sidebar({
   onSelect,
   gamingModeActive,
   dryRun,
+  stutterRecorderActive = false,
   appVersion,
   mobileOpen = false,
   onCloseMobile,
@@ -125,6 +128,12 @@ export function Sidebar({
                 <span className="relative z-10 apex-card-title text-[13px] truncate">
                   {t(item.labelEn, item.labelRu)}
                 </span>
+                {item.id === "stutter" && stutterRecorderActive && (
+                  <span
+                    className="relative z-10 ml-auto h-2 w-2 rounded-full bg-emerald-400 animate-pulse shrink-0"
+                    title={t("ETW Recorder Active", "ETW регистратор активен")}
+                  />
+                )}
               </motion.button>
             );
           })}

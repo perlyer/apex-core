@@ -12,8 +12,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_LOCATE_DEVNODE_NORMAL, CM_RESTYPE, CR_SUCCESS, MEM_LARGE_RESOURCE, MEM_RESOURCE,
 };
 use windows::Win32::Devices::Properties::{
-    DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName,
-    DEVPROPKEY, DEVPROPTYPE, DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT32,
+    DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_DriverDate,
+    DEVPKEY_Device_DriverVersion, DEVPKEY_Device_FriendlyName, DEVPROPKEY, DEVPROPTYPE,
+    DEVPROP_TYPE_FILETIME, DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT32,
 };
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
@@ -74,6 +75,10 @@ pub struct PciDeviceInfo {
     pub pcie_max_link_width: Option<u32>,
     pub pcie_link_speed: Option<u32>,
     pub pcie_max_link_speed: Option<u32>,
+    #[serde(default)]
+    pub driver_version: Option<String>,
+    #[serde(default)]
+    pub driver_date_unix: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +217,18 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
                 (None, None, None, None)
             };
 
+            let (driver_version, driver_date_unix) = if matches!(
+                category,
+                PciDeviceCategory::Gpu | PciDeviceCategory::Network | PciDeviceCategory::Storage
+            ) {
+                (
+                    read_devnode_property_string(devinst, &DEVPKEY_Device_DriverVersion),
+                    read_devnode_property_filetime_unix(devinst, &DEVPKEY_Device_DriverDate),
+                )
+            } else {
+                (None, None)
+            };
+
             devices.push(PciDeviceInfo {
                 pnp_instance_id,
                 registry_path: inst_subkey,
@@ -237,6 +254,8 @@ pub fn scan_pci_devices() -> Result<Vec<PciDeviceInfo>, String> {
                 pcie_max_link_width,
                 pcie_link_speed,
                 pcie_max_link_speed,
+                driver_version,
+                driver_date_unix,
             });
         }
     }
@@ -707,6 +726,30 @@ fn read_devnode_property_u32(devinst: u32, prop_key: &DEVPROPKEY) -> Option<u32>
         } else {
             None
         }
+    }
+}
+
+fn read_devnode_property_filetime_unix(devinst: u32, prop_key: &DEVPROPKEY) -> Option<i64> {
+    unsafe {
+        let mut prop_type = DEVPROPTYPE(0);
+        let mut ft: u64 = 0;
+        let mut size = std::mem::size_of::<u64>() as u32;
+        let cr = CM_Get_DevNode_PropertyW(
+            devinst,
+            prop_key,
+            &mut prop_type,
+            Some((&mut ft as *mut u64).cast()),
+            &mut size,
+            0,
+        );
+        if cr == CR_SUCCESS && prop_type == DEVPROP_TYPE_FILETIME && size >= 8 {
+            // Convert Windows FILETIME (100-ns ticks since 1601-01-01) to Unix seconds
+            const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+            if ft > EPOCH_DIFF_100NS {
+                return Some(((ft - EPOCH_DIFF_100NS) / 10_000_000) as i64);
+            }
+        }
+        None
     }
 }
 

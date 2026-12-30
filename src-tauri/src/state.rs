@@ -4,6 +4,7 @@ use crate::modules::cpu_manager::{
 };
 use crate::modules::diagnostics::{ConflictAppInfo, SystemAuditReport};
 use crate::modules::drift_guard::{DriftGuardState, DriftedTweakItem};
+use crate::modules::etw_recorder::{EtwRecorderState, StutterRecorderSnapshot};
 use crate::modules::gpu_interrupts::{GamingFeaturesStatus, PciDeviceInfo, RegistryActionOutcome};
 use crate::modules::memory_timer::{
     AutoPurgeConfig, MemorySnapshot, MemoryTimerState, PurgeMode, TimerResolutionInfo,
@@ -127,6 +128,7 @@ pub struct InitialAppSnapshot {
     pub config_drift: Vec<DriftedTweakItem>,
     pub power_source: PowerSourceStatus,
     pub conflicts: Vec<ConflictAppInfo>,
+    pub stutter_recorder: StutterRecorderSnapshot,
 }
 
 pub struct AppState {
@@ -137,6 +139,8 @@ pub struct AppState {
     pub settings: Arc<SettingsState>,
     pub session_history: Arc<SessionHistoryState>,
     pub drift: Arc<DriftGuardState>,
+    pub etw: Arc<EtwRecorderState>,
+    pub primary_gpu_driver_date_unix: Mutex<Option<i64>>,
     pub lang_override: Option<String>,
     pub boost_transition_lock: Mutex<()>,
     pub gaming_mode_active: Arc<Mutex<bool>>,
@@ -345,7 +349,9 @@ pub fn restore_runtime_os_state(
     cpu: &CpuManagerState,
     power: &PowerPlanState,
     safety: &SafetyVault,
+    etw: &EtwRecorderState,
 ) {
+    etw.stop(None);
     memory.release_timer_on_exit();
     cpu.restore_all_modified_processes(safety);
     power.restore_on_exit();
@@ -354,7 +360,13 @@ pub fn restore_runtime_os_state(
 pub fn release_runtime_guards(state: &AppState) {
     *lock_or_recover(&state.single_instance_guard) = None;
     state.allow_quit.store(true, Ordering::SeqCst);
-    restore_runtime_os_state(&state.memory, &state.cpu, &state.power, &state.safety);
+    restore_runtime_os_state(
+        &state.memory,
+        &state.cpu,
+        &state.power,
+        &state.safety,
+        &state.etw,
+    );
 }
 
 pub fn revert_all_state(app: &AppHandle, state: &AppState) -> Result<RevertReport, String> {
@@ -677,6 +689,7 @@ fn apply_gaming_mode_state_locked(
                         standby_reclaimed_mb: state.memory.session_reclaimed_mb(),
                         profile: cfg.boost_profile.clone(),
                         dpc_samples: downsample_dpc_samples(&dpc_series_raw, 60),
+                        stutter_summary: state.etw.session_summary(),
                     };
                     state.session_history.record(rec);
                     let _ = app.emit("session-history-changed", state.session_history.list());
@@ -785,6 +798,15 @@ fn apply_gaming_mode_state_locked(
         state.cpu.restore_all_modified_processes(&state.safety);
         SmartActivitySnapshot::default()
     };
+
+    if enabled {
+        let hint_exe = active_game_profile
+            .as_ref()
+            .map(|p| p.exe_name.clone())
+            .or_else(|| activity.boosted_games.first().cloned())
+            .or_else(|| activity.protected_games.first().cloned());
+        state.etw.set_active_game_hint(hint_exe);
+    }
 
     let watchdog_step = build_watchdog_step(
         enabled,

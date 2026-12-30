@@ -1821,9 +1821,15 @@ export function DashboardPage({
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-3 font-mono text-[11px] text-zinc-300 shrink-0">
+                  <div className="flex items-center gap-3 font-mono text-[11px] text-zinc-300 shrink-0 flex-wrap">
                     <span>⏱ {formatDurationMMSS(s.duration_secs)}</span>
                     <span>DPC {s.avg_dpc_pct.toFixed(2)}% / {s.peak_dpc_pct.toFixed(2)}%</span>
+                    {s.stutter_summary && (
+                      <span className="text-blue-300">
+                        1%L {s.stutter_summary.low_1_fps.toFixed(0)} · {s.stutter_summary.stutter_count}{" "}
+                        {t("stut", "фриз")}
+                      </span>
+                    )}
                     <span className="text-emerald-300">+{s.standby_reclaimed_mb} {t("MB", "МБ")}</span>
                   </div>
                 </div>

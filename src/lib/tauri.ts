@@ -33,6 +33,7 @@ import type {
   SafetyStatus,
   ShaderCacheSummary,
   ShaderCleanResult,
+  StutterRecorderSnapshot,
   SystemAuditReport,
   TimerResolutionInfo,
   UpdateCheckResult,
@@ -308,8 +309,11 @@ export const api = {
   setCoreParkingDisabled: (disableParking: boolean) =>
     callBackend<RegistryActionOutcome>("set_core_parking_disabled", { disableParking }),
   inspectShaderCaches: () => callBackend<ShaderCacheSummary>("inspect_shader_caches"),
-  cleanShaderCaches: (targetIds?: string[]) =>
-    callBackend<ShaderCleanResult>("clean_shader_caches", { targetIds: targetIds ?? null }),
+  cleanShaderCaches: (targetIds?: string[], staleOnly?: boolean) =>
+    callBackend<ShaderCleanResult>("clean_shader_caches", {
+      targetIds: targetIds ?? null,
+      staleOnly: staleOnly ?? false,
+    }),
 
   // RAM & System Timer
   getMemorySnapshot: () => callBackend<MemorySnapshot>("get_memory_snapshot"),
@@ -337,4 +341,18 @@ export const api = {
     callBackend<RegistryActionOutcome>("apply_audit_fix", { action, target: target ?? null }),
   runLatencyBenchmark: () => callBackend<LatencyBenchmarkReport>("run_latency_benchmark"),
   scanInstalledGames: () => callBackend<InstalledGameInfo[]>("scan_installed_games"),
+
+  // ETW Stutter Flight Recorder
+  getStutterRecorderSnapshot: () =>
+    callBackend<StutterRecorderSnapshot>("get_stutter_recorder_snapshot"),
+  startStutterRecorder: () =>
+    callBackend<StutterRecorderSnapshot>("start_stutter_recorder"),
+  stopStutterRecorder: () =>
+    callBackend<StutterRecorderSnapshot>("stop_stutter_recorder"),
+  setStutterSensitivity: (sensitivity: string) =>
+    callBackend<StutterRecorderSnapshot>("set_stutter_sensitivity", { sensitivity }),
+  clearStutterReports: () =>
+    callBackend<StutterRecorderSnapshot>("clear_stutter_reports"),
+  exportStutterReportsJson: () =>
+    callBackend<string>("export_stutter_reports_json"),
 };

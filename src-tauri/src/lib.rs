@@ -6,6 +6,7 @@ mod tray;
 
 use modules::cpu_manager::CpuManagerState;
 use modules::drift_guard::DriftGuardState;
+use modules::etw_recorder::EtwRecorderState;
 use modules::memory_timer::MemoryTimerState;
 use modules::power_plan::{query_power_source_status, PowerPlanState};
 use modules::safety_vault::{
@@ -98,6 +99,7 @@ pub fn run() {
     let settings = Arc::new(SettingsState::new(safety.base_dir()));
     let session_history = Arc::new(SessionHistoryState::new(safety.base_dir()));
     let drift = Arc::new(DriftGuardState::new(safety.base_dir()));
+    let etw = Arc::new(EtwRecorderState::new(safety.base_dir()));
     let initial_cfg = settings.get();
     let initial_is_en = resolve_is_english(&initial_cfg.language, lang_override.as_deref());
     let initial_report = BoostStatusReport::idle(
@@ -116,6 +118,8 @@ pub fn run() {
         settings: Arc::clone(&settings),
         session_history: Arc::clone(&session_history),
         drift: Arc::clone(&drift),
+        etw: Arc::clone(&etw),
+        primary_gpu_driver_date_unix: Mutex::new(None),
         lang_override,
         boost_transition_lock: Mutex::new(()),
         gaming_mode_active: Arc::new(Mutex::new(false)),
@@ -149,6 +153,7 @@ pub fn run() {
     let cpu_on_exit = Arc::clone(&cpu);
     let power_on_exit = Arc::clone(&power);
     let safety_on_exit = Arc::clone(&safety);
+    let etw_on_exit = Arc::clone(&etw);
 
     let app = tauri::Builder::default()
         .manage(app_state)
@@ -307,6 +312,12 @@ pub fn run() {
             commands::apply_audit_fix,
             commands::run_latency_benchmark,
             commands::scan_installed_games,
+            commands::get_stutter_recorder_snapshot,
+            commands::start_stutter_recorder,
+            commands::stop_stutter_recorder,
+            commands::set_stutter_sensitivity,
+            commands::clear_stutter_reports,
+            commands::export_stutter_reports_json,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ApexCore");
@@ -318,6 +329,7 @@ pub fn run() {
                 &cpu_on_exit,
                 &power_on_exit,
                 &safety_on_exit,
+                &etw_on_exit,
             );
         }
     });

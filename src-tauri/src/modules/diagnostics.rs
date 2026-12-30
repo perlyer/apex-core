@@ -18,7 +18,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH};
 use windows::Win32::Graphics::Gdi::{
@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS,
     ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -90,6 +91,8 @@ pub struct InstalledGameInfo {
     pub has_watchdog_rule: bool,
     pub icon_data_url: Option<String>,
     pub is_running: bool,
+    #[serde(default)]
+    pub anti_cheat: Option<String>,
 }
 
 struct ScopedTimerHold {
@@ -1161,6 +1164,9 @@ fn query_primary_display_refresh_hz() -> Option<(u32, u32)> {
     }
 }
 
+const DEFAULT_STALE_SHADER_DAYS: u64 = 30;
+const LOW_DISK_FREE_GB_THRESHOLD: f64 = 15.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShaderCacheEntry {
     pub id: String,
@@ -1169,12 +1175,26 @@ pub struct ShaderCacheEntry {
     pub path: String,
     pub size_mb: f64,
     pub file_count: usize,
+    #[serde(default)]
+    pub stale_mb: f64,
+    #[serde(default)]
+    pub stale_files: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShaderCacheSummary {
     pub total_mb: f64,
     pub total_files: usize,
+    #[serde(default)]
+    pub total_stale_mb: f64,
+    #[serde(default)]
+    pub total_stale_files: usize,
+    #[serde(default)]
+    pub stale_days_threshold: u64,
+    #[serde(default)]
+    pub disk_free_gb: Option<f64>,
+    #[serde(default)]
+    pub disk_low_warning: bool,
     pub entries: Vec<ShaderCacheEntry>,
 }
 
@@ -1205,6 +1225,12 @@ fn shader_cache_targets() -> Vec<(&'static str, &'static str, &'static str, Path
                 root.join("NVIDIA").join("GLCache"),
             ),
             (
+                "nvidia_compute_cache",
+                "NVIDIA",
+                "ComputeCache (CUDA/Compute)",
+                root.join("NVIDIA").join("ComputeCache"),
+            ),
+            (
                 "nvidia_nv_cache_local",
                 "NVIDIA",
                 "NV_Cache (Local)",
@@ -1215,6 +1241,12 @@ fn shader_cache_targets() -> Vec<(&'static str, &'static str, &'static str, Path
                 "AMD",
                 "DxCache (DirectX)",
                 root.join("AMD").join("DxCache"),
+            ),
+            (
+                "amd_dxccache",
+                "AMD",
+                "DxcCache (DX12 Modern)",
+                root.join("AMD").join("DxcCache"),
             ),
             (
                 "amd_glcache",
@@ -1255,6 +1287,36 @@ fn shader_cache_targets() -> Vec<(&'static str, &'static str, &'static str, Path
     out
 }
 
+pub fn compute_stale_shader_cutoff(now_unix: i64, gpu_driver_date_unix: Option<i64>) -> i64 {
+    let age_cutoff = now_unix.saturating_sub((DEFAULT_STALE_SHADER_DAYS * 86_400) as i64);
+    if let Some(drv_ts) = gpu_driver_date_unix {
+        // If GPU driver was installed/released more recently than 30 days ago (and not in the future),
+        // shader cache files older than the driver are obsolete from the previous driver version.
+        if drv_ts > age_cutoff && drv_ts <= now_unix {
+            return drv_ts;
+        }
+    }
+    age_cutoff
+}
+
+fn file_modified_unix(meta: &fs::Metadata) -> Option<i64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+}
+
+fn query_disk_free_gb(dir: &Path) -> Option<f64> {
+    let wide = to_wide_null(&dir.to_string_lossy());
+    let mut free_avail: u64 = 0;
+    unsafe {
+        if GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None).is_ok() {
+            return Some((free_avail as f64) / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+    None
+}
+
 fn is_symlink_or_reparse(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return true;
@@ -1273,14 +1335,20 @@ fn is_symlink_or_reparse(path: &Path) -> bool {
     false
 }
 
-fn dir_size_and_count(dir: &Path, depth: usize) -> (u64, usize) {
+fn dir_size_and_stale_counts(
+    dir: &Path,
+    depth: usize,
+    stale_cutoff_unix: i64,
+) -> (u64, usize, u64, usize) {
     if depth > MAX_FS_WALK_DEPTH || is_symlink_or_reparse(dir) {
-        return (0, 0);
+        return (0, 0, 0, 0);
     }
     let mut bytes = 0u64;
     let mut files = 0usize;
+    let mut stale_bytes = 0u64;
+    let mut stale_files = 0usize;
     let Ok(entries) = fs::read_dir(dir) else {
-        return (0, 0);
+        return (0, 0, 0, 0);
     };
     for entry in entries.flatten() {
         let p = entry.path();
@@ -1291,29 +1359,51 @@ fn dir_size_and_count(dir: &Path, depth: usize) -> (u64, usize) {
             continue;
         };
         if meta.is_dir() {
-            let (b, c) = dir_size_and_count(&p, depth + 1);
+            let (b, c, sb, sc) = dir_size_and_stale_counts(&p, depth + 1, stale_cutoff_unix);
             bytes = bytes.saturating_add(b);
             files += c;
+            stale_bytes = stale_bytes.saturating_add(sb);
+            stale_files += sc;
         } else if meta.is_file() {
-            bytes = bytes.saturating_add(meta.len());
+            let len = meta.len();
+            bytes = bytes.saturating_add(len);
             files += 1;
+            if file_modified_unix(&meta).is_some_and(|ts| ts < stale_cutoff_unix) {
+                stale_bytes = stale_bytes.saturating_add(len);
+                stale_files += 1;
+            }
         }
     }
-    (bytes, files)
+    (bytes, files, stale_bytes, stale_files)
 }
 
-pub fn inspect_shader_caches() -> ShaderCacheSummary {
+pub fn inspect_shader_caches(gpu_driver_date_unix: Option<i64>) -> ShaderCacheSummary {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let stale_cutoff = compute_stale_shader_cutoff(now_unix, gpu_driver_date_unix);
+    let disk_free_gb = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .and_then(|p| query_disk_free_gb(&p))
+        .map(|gb| (gb * 10.0).round() / 10.0);
+    let disk_low_warning = disk_free_gb.is_some_and(|gb| gb < LOW_DISK_FREE_GB_THRESHOLD);
+
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
     let mut total_files = 0usize;
+    let mut total_stale_bytes = 0u64;
+    let mut total_stale_files = 0usize;
 
     for (id, vendor, label, path) in shader_cache_targets() {
         if !path.exists() || is_symlink_or_reparse(&path) {
             continue;
         }
-        let (bytes, count) = dir_size_and_count(&path, 0);
+        let (bytes, count, stale_b, stale_c) = dir_size_and_stale_counts(&path, 0, stale_cutoff);
         total_bytes = total_bytes.saturating_add(bytes);
         total_files += count;
+        total_stale_bytes = total_stale_bytes.saturating_add(stale_b);
+        total_stale_files += stale_c;
         entries.push(ShaderCacheEntry {
             id: id.to_string(),
             vendor: vendor.to_string(),
@@ -1321,12 +1411,19 @@ pub fn inspect_shader_caches() -> ShaderCacheSummary {
             path: path.to_string_lossy().to_string(),
             size_mb: (bytes as f64) / (1024.0 * 1024.0),
             file_count: count,
+            stale_mb: (stale_b as f64) / (1024.0 * 1024.0),
+            stale_files: stale_c,
         });
     }
 
     ShaderCacheSummary {
         total_mb: (total_bytes as f64) / (1024.0 * 1024.0),
         total_files,
+        total_stale_mb: (total_stale_bytes as f64) / (1024.0 * 1024.0),
+        total_stale_files,
+        stale_days_threshold: DEFAULT_STALE_SHADER_DAYS,
+        disk_free_gb,
+        disk_low_warning,
         entries,
     }
 }
@@ -1334,6 +1431,7 @@ pub fn inspect_shader_caches() -> ShaderCacheSummary {
 fn clean_files_recursive(
     dir: &Path,
     depth: usize,
+    stale_cutoff_unix: Option<i64>,
     freed: &mut u64,
     deleted: &mut usize,
     skipped: &mut usize,
@@ -1355,12 +1453,19 @@ fn clean_files_recursive(
             continue;
         };
         if meta.is_dir() {
-            clean_files_recursive(&p, depth + 1, freed, deleted, skipped);
+            clean_files_recursive(&p, depth + 1, stale_cutoff_unix, freed, deleted, skipped);
             continue;
         }
         if !meta.is_file() {
             *skipped += 1;
             continue;
+        }
+        if let Some(cutoff) = stale_cutoff_unix {
+            let is_stale = file_modified_unix(&meta).is_some_and(|ts| ts < cutoff);
+            if !is_stale {
+                *skipped += 1;
+                continue;
+            }
         }
         let size = meta.len();
         match fs::remove_file(&p) {
@@ -1379,32 +1484,63 @@ pub fn clean_shader_caches(
     safety: &SafetyVault,
     is_en: bool,
     target_ids: Option<&[String]>,
+    stale_only: bool,
+    gpu_driver_date_unix: Option<i64>,
 ) -> ShaderCleanResult {
     let filter_ids: Option<HashSet<&str>> = target_ids
         .filter(|ids| !ids.is_empty())
         .map(|ids| ids.iter().map(String::as_str).collect());
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let cutoff = if stale_only {
+        Some(compute_stale_shader_cutoff(now_unix, gpu_driver_date_unix))
+    } else {
+        None
+    };
     let dry_run = safety.is_dry_run();
     if dry_run {
-        let summary = inspect_shader_caches();
+        let summary = inspect_shader_caches(gpu_driver_date_unix);
         let (total_files, total_mb) = if let Some(ref wanted) = filter_ids {
             summary
                 .entries
                 .iter()
                 .filter(|e| wanted.contains(e.id.as_str()))
                 .fold((0usize, 0.0f64), |(f, m), e| {
-                    (f + e.file_count, m + e.size_mb)
+                    if stale_only {
+                        (f + e.stale_files, m + e.stale_mb)
+                    } else {
+                        (f + e.file_count, m + e.size_mb)
+                    }
                 })
+        } else if stale_only {
+            (summary.total_stale_files, summary.total_stale_mb)
         } else {
             (summary.total_files, summary.total_mb)
         };
-        let msg = if is_en {
-            format!("[Dry-Run] Would clean {total_files} shader cache file(s) (~{total_mb:.1} MB).")
+        let mode_en = if stale_only { "stale " } else { "" };
+        let mode_ru = if stale_only {
+            "устаревших "
         } else {
-            format!("[Dry-Run] Очистил бы {total_files} файл(ов) шейдеров (~{total_mb:.1} МБ).")
+            ""
+        };
+        let msg = if is_en {
+            format!(
+                "[Dry-Run] Would clean {total_files} {mode_en}shader cache file(s) (~{total_mb:.1} MB)."
+            )
+        } else {
+            format!(
+                "[Dry-Run] Очистил бы {total_files} {mode_ru}файл(ов) шейдеров (~{total_mb:.1} МБ)."
+            )
         };
         safety.record_log(
             "gpu",
-            "Clean Shader Cache (Dry-Run)",
+            if stale_only {
+                "Clean Stale Shader Cache (Dry-Run)"
+            } else {
+                "Clean Shader Cache (Dry-Run)"
+            },
             "%LOCALAPPDATA%\\NVIDIA|AMD|Intel|D3DSCache",
             true,
             true,
@@ -1427,13 +1563,30 @@ pub fn clean_shader_caches(
             continue;
         }
         if path.exists() && !is_symlink_or_reparse(&path) {
-            clean_files_recursive(&path, 0, &mut freed_bytes, &mut deleted, &mut skipped);
+            clean_files_recursive(
+                &path,
+                0,
+                cutoff,
+                &mut freed_bytes,
+                &mut deleted,
+                &mut skipped,
+            );
         }
     }
     let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
     let msg = if is_en {
+        if stale_only {
+            format!(
+                "Cleaned {deleted} stale shader file(s) ({freed_mb:.1} MB freed, {skipped} fresh/active preserved)."
+            )
+        } else {
+            format!(
+                "Cleaned {deleted} shader cache file(s) ({freed_mb:.1} MB freed, {skipped} in use skipped)."
+            )
+        }
+    } else if stale_only {
         format!(
-            "Cleaned {deleted} shader cache file(s) ({freed_mb:.1} MB freed, {skipped} in use skipped)."
+            "Очищено {deleted} устаревших файлов кэша (освобождено {freed_mb:.1} МБ, сохранено свежих/занятых: {skipped})."
         )
     } else {
         format!(
@@ -1442,7 +1595,11 @@ pub fn clean_shader_caches(
     };
     safety.record_log(
         "gpu",
-        "Clean Shader Cache",
+        if stale_only {
+            "Clean Stale Shader Cache"
+        } else {
+            "Clean Shader Cache"
+        },
         "%LOCALAPPDATA%\\NVIDIA|AMD|Intel|D3DSCache",
         false,
         true,
@@ -1853,6 +2010,82 @@ pub fn parse_epic_item_manifest(content: &str) -> Option<(String, String, PathBu
     Some((name, exe_name, PathBuf::from(install_loc)))
 }
 
+/// Static symlink-safe check for known anti-cheat binaries/folders inside a game installation.
+pub fn detect_anti_cheat_in_dir(game_root: &Path, exe_name: &str) -> Option<String> {
+    let exe_lower = exe_name.to_ascii_lowercase();
+    if exe_lower.contains("valorant") || exe_lower == "league of legends.exe" {
+        return Some("Vanguard".to_string());
+    }
+    if exe_lower == "cod.exe" {
+        return Some("Ricochet".to_string());
+    }
+
+    fn walk_ac(dir: &Path, depth: usize) -> Option<&'static str> {
+        if depth > 2 || !dir.is_dir() || is_symlink_or_reparse(dir) {
+            return None;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return None;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("easyanticheat")
+                || lower == "start_protected_game.exe"
+                || lower == "eac_server.dll"
+            {
+                return Some("EAC");
+            }
+            if lower == "battleye"
+                || lower.starts_with("beclient")
+                || lower.starts_with("beservice")
+            {
+                return Some("BattlEye");
+            }
+            if lower.contains("eaanticheat") {
+                return Some("EA AntiCheat");
+            }
+            if lower.contains("atvi-randgrid") || lower.contains("ricochet") {
+                return Some("Ricochet");
+            }
+            if lower == "gameguard" || lower.starts_with("gamemon") {
+                return Some("GameGuard");
+            }
+            if lower.contains("denuvo-anti-cheat") || lower.contains("denuvo_anticheat") {
+                return Some("Denuvo AC");
+            }
+            if lower.contains("xigncode") {
+                return Some("XIGNCODE3");
+            }
+            if depth < 2 && p.is_dir() && !is_symlink_or_reparse(&p) {
+                subdirs.push(p);
+            }
+        }
+        for sub in subdirs {
+            if let Some(hit) = walk_ac(&sub, depth + 1) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    // Check both the executable's folder and up to 2 parent folders (Unreal Win64 binaries live 3 levels deep)
+    let mut probe = Some(game_root);
+    for _ in 0..3 {
+        if let Some(dir) = probe {
+            if let Some(ac) = walk_ac(dir, 0) {
+                return Some(ac.to_string());
+            }
+            probe = dir.parent();
+        }
+    }
+    None
+}
+
 pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGameInfo> {
     let mut results: Vec<InstalledGameInfo> = Vec::new();
     let mut seen_exes: HashSet<String> = HashSet::new();
@@ -1862,28 +2095,35 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
         .map(|r| r.exe_name.to_ascii_lowercase())
         .collect();
 
-    let mut push_item =
-        |name: String, exe_name: String, launcher: &str, exe_path: &Path, is_running: bool| {
-            let lower = exe_name.to_ascii_lowercase();
-            if lower.is_empty() || !seen_exes.insert(lower.clone()) {
-                return;
-            }
-            let icon_data_url = extract_exe_icon_data_url(exe_path);
-            let install_dir = exe_path
-                .parent()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            results.push(InstalledGameInfo {
-                name,
-                auto_recognized: is_known_game_exe(&exe_name),
-                has_watchdog_rule: rule_set.contains(&lower),
-                exe_name,
-                launcher: launcher.to_string(),
-                install_dir,
-                icon_data_url,
-                is_running,
-            });
-        };
+    let mut push_item = |name: String,
+                         exe_name: String,
+                         launcher: &str,
+                         exe_path: &Path,
+                         game_root: Option<&Path>,
+                         is_running: bool| {
+        let lower = exe_name.to_ascii_lowercase();
+        if lower.is_empty() || !seen_exes.insert(lower.clone()) {
+            return;
+        }
+        let icon_data_url = extract_exe_icon_data_url(exe_path);
+        let install_dir_path = exe_path.parent();
+        let install_dir = install_dir_path
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ac_root = game_root.or(install_dir_path);
+        let anti_cheat = ac_root.and_then(|root| detect_anti_cheat_in_dir(root, &exe_name));
+        results.push(InstalledGameInfo {
+            name,
+            auto_recognized: is_known_game_exe(&exe_name),
+            has_watchdog_rule: rule_set.contains(&lower),
+            exe_name,
+            launcher: launcher.to_string(),
+            install_dir,
+            icon_data_url,
+            is_running,
+            anti_cheat,
+        });
+    };
 
     // 1. Steam Libraries
     let steam_root =
@@ -1935,7 +2175,7 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
                 continue;
             }
             if let Some((exe, exe_path)) = find_primary_game_exe(&game_dir) {
-                push_item(name, exe, "Steam", &exe_path, false);
+                push_item(name, exe, "Steam", &exe_path, Some(&game_dir), false);
             }
         }
     }
@@ -1960,7 +2200,7 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
                             .map(|rel| install_dir.join(rel.replace('/', "\\")))
                     })
                     .unwrap_or_else(|| install_dir.join(&exe));
-                push_item(name, exe, "Epic", &full_exe, false);
+                push_item(name, exe, "Epic", &full_exe, Some(&install_dir), false);
             }
         }
     }
@@ -1995,7 +2235,14 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
         for (name, p) in candidates {
             if p.exists() {
                 if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                    push_item(name.to_string(), fname.to_string(), "Riot", &p, false);
+                    push_item(
+                        name.to_string(),
+                        fname.to_string(),
+                        "Riot",
+                        &p,
+                        Some(root),
+                        false,
+                    );
                 }
             }
         }
@@ -2024,7 +2271,7 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
             if let (Some(n), Some(p)) = (name, exe_full) {
                 if p.exists() {
                     if let Some(fname) = p.file_name().and_then(|f| f.to_str()) {
-                        push_item(n, fname.to_string(), "GOG", &p, false);
+                        push_item(n, fname.to_string(), "GOG", &p, p.parent(), false);
                     }
                 }
             }
@@ -2054,7 +2301,118 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
                     .and_then(|n| n.to_str())
                     .unwrap_or(&exe)
                     .to_string();
-                push_item(display_name, exe, "Xbox", &exe_path, false);
+                push_item(display_name, exe, "Xbox", &exe_path, Some(&game_dir), false);
+            }
+        }
+    }
+
+    // 3d. Ubisoft Connect (registry)
+    if let Ok(ubi_ids) = enumerate_registry_subkeys(
+        HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\WOW6432Node\\Ubisoft\\Launcher\\Installs",
+    ) {
+        for uid in ubi_ids {
+            let sub = format!("SOFTWARE\\WOW6432Node\\Ubisoft\\Launcher\\Installs\\{uid}");
+            if let Ok(Some(RegistryValueData::String(dir_str))) =
+                read_registry_value_raw(RegistryHive::Hklm, &sub, "InstallDir")
+            {
+                let game_dir = PathBuf::from(dir_str.trim());
+                if game_dir.is_dir() {
+                    if let Some((exe, exe_path)) = find_primary_game_exe(&game_dir) {
+                        let name = game_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&exe)
+                            .to_string();
+                        push_item(name, exe, "Ubisoft", &exe_path, Some(&game_dir), false);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3e. EA App / Origin (registry + common EA Games folders)
+    let mut ea_dirs: Vec<(Option<String>, PathBuf)> = Vec::new();
+    if let Ok(ea_keys) =
+        enumerate_registry_subkeys(HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\EA Games")
+    {
+        for key in ea_keys {
+            let sub = format!("SOFTWARE\\WOW6432Node\\EA Games\\{key}");
+            if let Ok(Some(RegistryValueData::String(dir_str))) =
+                read_registry_value_raw(RegistryHive::Hklm, &sub, "Install Dir")
+            {
+                ea_dirs.push((Some(key), PathBuf::from(dir_str.trim())));
+            }
+        }
+    }
+    for root_str in [r"C:\Program Files\EA Games", r"D:\EA Games", r"E:\EA Games"] {
+        let root = PathBuf::from(root_str);
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && !ea_dirs.iter().any(|(_, existing)| existing == &p) {
+                    ea_dirs.push((None, p));
+                }
+            }
+        }
+    }
+    for (reg_name, game_dir) in ea_dirs {
+        if !game_dir.is_dir() {
+            continue;
+        }
+        if let Some((exe, exe_path)) = find_primary_game_exe(&game_dir) {
+            let name = reg_name.unwrap_or_else(|| {
+                game_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&exe)
+                    .to_string()
+            });
+            push_item(name, exe, "EA App", &exe_path, Some(&game_dir), false);
+        }
+    }
+
+    // 3f. Battle.net (Uninstall registry entries published by Blizzard Entertainment)
+    if let Ok(uninst_keys) = enumerate_registry_subkeys(
+        HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    ) {
+        for uk in uninst_keys {
+            let sub = format!(
+                "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{uk}"
+            );
+            let publisher = read_registry_value_raw(RegistryHive::Hklm, &sub, "Publisher")
+                .ok()
+                .flatten()
+                .and_then(|v| match v {
+                    RegistryValueData::String(s) => Some(s),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if !publisher.to_ascii_lowercase().contains("blizzard") {
+                continue;
+            }
+            let display_name = read_registry_value_raw(RegistryHive::Hklm, &sub, "DisplayName")
+                .ok()
+                .flatten()
+                .and_then(|v| match v {
+                    RegistryValueData::String(s) if !s.trim().is_empty() => Some(s),
+                    _ => None,
+                });
+            let install_loc = read_registry_value_raw(RegistryHive::Hklm, &sub, "InstallLocation")
+                .ok()
+                .flatten()
+                .and_then(|v| match v {
+                    RegistryValueData::String(s) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+                    _ => None,
+                });
+            if let (Some(name), Some(game_dir)) = (display_name, install_loc) {
+                if name.to_ascii_lowercase().contains("battle.net") || !game_dir.is_dir() {
+                    continue;
+                }
+                if let Some((exe, exe_path)) = find_primary_game_exe(&game_dir) {
+                    push_item(name, exe, "Battle.net", &exe_path, Some(&game_dir), false);
+                }
             }
         }
     }
@@ -2088,6 +2446,9 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
         if !seen_exes.insert(lower.clone()) {
             continue;
         }
+        let anti_cheat = exe_path
+            .parent()
+            .and_then(|dir| detect_anti_cheat_in_dir(dir, &exe_name));
         results.push(InstalledGameInfo {
             name: display_name,
             auto_recognized: is_known_game_exe(&exe_name),
@@ -2100,6 +2461,7 @@ pub fn scan_installed_games(watchdog_rules: &[WatchdogRule]) -> Vec<InstalledGam
                 .unwrap_or_default(),
             icon_data_url,
             is_running: true,
+            anti_cheat,
         });
     }
 
@@ -2332,6 +2694,43 @@ mod tests {
             audit.items.len() >= 12,
             "Expected >= 12 audit items, got {}",
             audit.items.len()
+        );
+    }
+
+    #[test]
+    fn compute_stale_shader_cutoff_prefers_recent_gpu_driver_date() {
+        let now = 1_750_000_000i64;
+        let old_driver = now - (90 * 86_400);
+        let recent_driver = now - (5 * 86_400);
+        assert_eq!(
+            compute_stale_shader_cutoff(now, Some(old_driver)),
+            now - (DEFAULT_STALE_SHADER_DAYS * 86_400) as i64
+        );
+        assert_eq!(
+            compute_stale_shader_cutoff(now, Some(recent_driver)),
+            recent_driver
+        );
+        assert_eq!(
+            compute_stale_shader_cutoff(now, None),
+            now - (DEFAULT_STALE_SHADER_DAYS * 86_400) as i64
+        );
+    }
+
+    #[test]
+    fn detect_anti_cheat_in_dir_identifies_common_signatures() {
+        let dir = std::env::temp_dir().join(format!("apexcore_ac_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eac_dir = dir.join("EasyAntiCheat");
+        fs::create_dir_all(&eac_dir).expect("create eac dir");
+        assert_eq!(
+            detect_anti_cheat_in_dir(&dir, "game.exe").as_deref(),
+            Some("EAC")
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            detect_anti_cheat_in_dir(Path::new("."), "VALORANT-Win64-Shipping.exe").as_deref(),
+            Some("Vanguard")
         );
     }
 }

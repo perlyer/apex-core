@@ -57,7 +57,8 @@ Many legacy "PC optimizers" rely on placebo registry tweaks or ship vulnerable t
   * **Network Ping & Jitter Probe (`iphlpapi.dll`)**: Native Win32 `IcmpCreateFile` / `IcmpSendEcho` / `IcmpCloseHandle` probe (12 packets, RFC 3550 jitter, P95 RTT) for before/after NIC verification.
   * **Zero-PowerShell Elevated Autostart & Native Updater**: Uses `ShellExecuteExW("runas")` + `WaitForSingleObject` (`WAIT_OBJECT_0` verified, `create_new` random XML in `base_dir`) for Task Scheduler elevation and a built-in `--apex-update-helper` mode inside `ApexCore.exe` for NSIS/MSI/portable updates (zero `powershell.exe` invocations in `src-tauri/src/`).
   * **Battery / AC Auto-Adaptation (`GetSystemPowerStatus`)**: Detects laptop battery transitions and live setting toggles in real time, clamping Boost timer to `1.0 ms` (taking precedence over per-game overrides) while restoring the OS power plan when unplugged.
-  * **16-Point Audit, Symlink-Safe Shader Cleaner & Overlay Conflict Detector**: Extends the PCIe/SMBIOS/Startup audit with detection of known DPC-heavy overlays/RGB agents (Nahimic, Armoury Crate, iCUE, Wallpaper Engine, Overwolf, Medal, NZXT CAM, G HUB, RTSS) and 1-click EcoQoS offload; guards elevated shader cache cleanup against symlinks, NTFS junctions (`FILE_ATTRIBUTE_REPARSE_POINT`), and excessive directory depth.
+  * **16-Point Audit, Smart Shader Cache Manager, 8-Launcher Scanner & Overlay Conflict Detector**: Extends the PCIe/SMBIOS/Startup audit with detection of known DPC-heavy overlays/RGB agents (Nahimic, Armoury Crate, iCUE, Wallpaper Engine, Overwolf, Medal, NZXT CAM, G HUB, RTSS) and 1-click EcoQoS offload; manages NVIDIA/AMD/Intel/DirectX shader caches (`DXCache`, `DxcCache`, `ComputeCache`, `D3DSCache`) with stale-only pruning (>30 days or pre-GPU-driver-update cutoff), `%LOCALAPPDATA%` free-space checks (`GetDiskFreeSpaceExW`), symlink/junction protection (`FILE_ATTRIBUTE_REPARSE_POINT`), and static anti-cheat detection across Steam, Epic, Riot, GOG, Xbox, EA App, Ubisoft Connect, and Battle.net installs.
+  * **GPU Driver Update Drift Detection**: Reads `DEVPKEY_Device_DriverVersion` and `DEVPKEY_Device_DriverDate` via `CM_Get_DevNode_PropertyW`, persists baseline driver state in `gpu_driver_state.json`, and alerts via Config Drift Guardian when a GPU driver update may have reset MSI/IRQ settings and flushed the driver shader cache.
   * **Frame-Time A/B Analyzer**: Pure TypeScript PresentMon / CapFrameX / FrameView / RTSS CSV parser computing Avg, 1% Low, 0.1% Low, P99, and stutter deltas with overlaid dual SVG curves.
   * **PCIe Link, SMBIOS RAM & Startup Audit (16 checks)**: Reads live vs max PCIe link speed/width via `CM_Get_DevNode_PropertyW` (GPU, NVMe, NIC), parses SMBIOS Type 17 memory speed via `GetSystemFirmwareTable(RSMB, 0, ...)`, and audits enabled 64/32-bit startup entries (`Run`/`WOW6432Node` minus disabled `StartupApproved`).
   * **Auto-Updater (`WinHTTP`)**: Uses native Win32 `WinHTTP` (`winhttp_get`, `CARGO_PKG_VERSION` User-Agent) with HTTPS-only enforcement, `WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`, cached-release URL/SHA-256 validation, deterministic checksum selection (`<asset>.sha256` → `SHA256SUMS.txt`), staging in `%LOCALAPPDATA%\ApexCore\updates\` (never `%TEMP%`), and helper-side FIPS 180-4 SHA-256 re-verification before execution (with unquoted NSIS `raw_arg("/D=...")`).
@@ -99,6 +100,13 @@ Many legacy "PC optimizers" rely on placebo registry tweaks or ship vulnerable t
   * `NtQueryTimerResolution` / `NtSetTimerResolution` (`ntdll.dll`) allow requesting `0.500 ms` (`5000` 100-ns units) while gaming to reduce thread scheduler sleep jitter and input latency, automatically releasing the request when the game closes or when ApexCore exits.
   * Windows 11 `GlobalTimerResolutionRequests`: `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\kernel\GlobalTimerResolutionRequests` (`REG_DWORD = 1`), controlling whether per-process timer requests apply system-wide across background/foreground apps.
 
+### D. ETW Stutter Flight Recorder & Root-Cause Attribution (`etw_recorder.rs`)
+
+* **Zero Ring-0 Passive Tracing**: Opens two read-only real-time ETW sessions (`StartTraceW` / `EnableTraceEx2` / `OpenTraceW` / `ProcessTrace`) using `PROCESS_TRACE_MODE_RAW_TIMESTAMP` (unified QPC clock) with clean `ControlTraceW(EVENT_TRACE_CONTROL_STOP)` shutdown on stop/exit:
+  * **Kernel System Logger (`ApexCore-Kernel-ETW`, `EVENT_TRACE_SYSTEM_LOGGER_MODE`)**: Captures ISR/DPC bursts, hard page faults, and slow disk I/O without hijacking the legacy singleton `NT Kernel Logger`. Maps DPC/ISR routine addresses to exact `.sys` kernel drivers via lock-free binary search over a `NtQuerySystemInformation(SystemModuleInformation = 11)` module table (with `EnumDeviceDrivers` fallback).
+  * **Graphics & Audio Providers (`ApexCore-Frame-ETW`)**: Subscribes to `Microsoft-Windows-DXGI` (Present), `Microsoft-Windows-DxgKrnl` (Vulkan/DX12 flips without double-counting DXGI + VidMm VRAM paging), `Microsoft-Windows-D3D12` (PSO/shader compilation), `Microsoft-Windows-Dwm-Core` (`SCHEDULE_GLITCH` with 50 ms deduplication), `Microsoft-Windows-Audio` (`GlitchDetection` channel Event IDs 26–49), and `Microsoft-Windows-Antimalware-Engine`.
+* **Zero-Alloc Rolling Ring Buffer & ~280 ms Freeze**: Pre-allocates a 4096-slot circular buffer of fixed `Copy` events (`HotEvent`). Filters loading pauses (`≥ 2 s`), computes display-Hz-scaled spike and cadence-judder thresholds, and freezes a `[-250 ms, +30 ms]` window around each hitch to rank probable causes (`0.0–1.0` confidence) linked directly to ApexCore 1-click fixes.
+
 ---
 
 ## 3. Application Architecture
@@ -109,7 +117,7 @@ apex-core/
 │   └── RESEARCH_AND_ARCHITECTURE.md
 ├── src/                               # React 19 + TypeScript + Tailwind v4 Frontend
 │   ├── components/                    # Sidebar, TopBar, CompactHud, CommandPalette, OnboardingModal, FrametimeAnalyzerModal, TechInfoTooltip, UiMotion, Toast, BootSplash, BrandMark
-│   ├── pages/                         # Dashboard, CpuCores, GpuInterrupts, RamTimer, BackupsLogs
+│   ├── pages/                         # Dashboard, CpuCores, GpuInterrupts, RamTimer, StutterRecorder, BackupsLogs
 │   ├── lib/                           # Tauri invoke bridge (tauri.ts), i18n.tsx, frametimeParser.ts
 │   └── types/                         # Shared TypeScript DTO definitions
 └── src-tauri/                         # Rust Backend (Tauri v2)
@@ -122,10 +130,11 @@ apex-core/
         └── modules/
             ├── safety_vault.rs        # Elevation, Dry-Run, Baseline/Snapshots, Audit Log
             ├── settings.rs            # Settings, Built-in Presets, Share Codes, Session History, WinHTTP Updater
-            ├── drift_guard.rs         # desired_tweaks.json OS/driver drift detection & re-apply
-            ├── diagnostics.rs         # 16-Point Audit, Latency Benchmark, Shader Cache, Game & Conflict Scanners
+            ├── drift_guard.rs         # desired_tweaks.json & gpu_driver_state.json drift detection & re-apply
+            ├── etw_recorder.rs        # Passive ETW Flight Recorder, Live .sys DPC Attribution & Stutter Scoring
+            ├── diagnostics.rs         # 16-Point Audit, Latency Benchmark, Smart Shader Cache, 8-Launcher & Anti-Cheat Scanner
             ├── cpu_manager.rs         # CPPC2 Topology, Live Per-Core Load, Process Watchdog
-            ├── gpu_interrupts.rs      # PCI Enum, PCIe link, MSI Mode, IRQ Affinity, ReBAR, HAGS
+            ├── gpu_interrupts.rs      # PCI Enum, PCIe link, GPU Driver Version/Date, MSI Mode, IRQ Affinity, ReBAR, HAGS
             ├── nic_tuner.rs           # NIC Advanced Flags, Pure CfgMgr32 Reconnect, MMCSS Gaming Profile
             ├── power_plan.rs          # Native powrprof.dll Power Plans, USB Suspend, PCIe ASPM, Core Parking
             ├── net_probe.rs           # Native Win32 iphlpapi.dll ICMP ping & jitter probe
@@ -139,6 +148,8 @@ apex-core/
 * `backups/snapshot_YYYYMMDD_HHMMSS.json` — Timestamped pre-mutation snapshots.
 * `backups/audit_log.jsonl` — Append-only structured audit log of every Dry-Run and Live action (rotated above 512 KB to latest 500 entries).
 * `desired_tweaks.json` — Atomically persisted Registry and Power AC tweaks tracked by Config Drift Guardian (`%LOCALAPPDATA%\ApexCore\desired_tweaks.json`).
+* `gpu_driver_state.json` — Last-seen primary GPU driver version baseline for update drift alerts.
+* `stutter_events.json` — Latest captured ~280 ms ETW Flight Recorder stutter reports (up to 50 records).
 * `updates/` — Staged installer downloads verified by FIPS 180-4 SHA-256 before and inside `--apex-update-helper`.
 * `settings.json` — Persisted UI/behavior preferences, global hotkey, exclusions, and `onboarding_completed`.
 * `sessions.json` — Recent completed Live Boost session summaries (up to 20 records).

@@ -11,12 +11,14 @@ use crate::modules::diagnostics::{
     LatencyBenchmarkReport, ShaderCacheSummary, ShaderCleanResult, SystemAuditReport,
 };
 use crate::modules::drift_guard::{DriftReapplyResult, DriftedTweakItem};
+use crate::modules::etw_recorder::StutterRecorderSnapshot;
 use crate::modules::gpu_interrupts::{
     read_gaming_features, scan_pci_devices as scan_pci_devices_impl, set_interrupt_affinity,
     set_msi_mode, toggle_game_dvr as toggle_game_dvr_impl,
     toggle_game_mode as toggle_game_mode_impl, toggle_hags as toggle_hags_impl,
-    toggle_mpo_disabled as toggle_mpo_disabled_impl, GamingFeaturesStatus, PciDeviceInfo,
-    RegistryActionOutcome, DWM_SUBKEY, GAME_BAR_SUBKEY, GAME_CONFIG_STORE_SUBKEY, HAGS_SUBKEY,
+    toggle_mpo_disabled as toggle_mpo_disabled_impl, GamingFeaturesStatus, PciDeviceCategory,
+    PciDeviceInfo, RegistryActionOutcome, DWM_SUBKEY, GAME_BAR_SUBKEY, GAME_CONFIG_STORE_SUBKEY,
+    HAGS_SUBKEY,
 };
 use crate::modules::memory_timer::{
     AutoPurgeConfig, MemorySnapshot, PurgeMode, PurgeResult, TimerResolutionInfo,
@@ -77,6 +79,18 @@ pub(crate) async fn get_initial_snapshot(app: AppHandle) -> Result<InitialAppSna
         let watchdog = state.cpu.get_watchdog_state();
         let processes = state.cpu.list_processes().unwrap_or_default();
         let pci_devices = scan_pci_devices_impl().unwrap_or_default();
+        if let Some(primary_gpu) = pci_devices.iter().find(|d| d.is_discrete_gpu).or_else(|| {
+            pci_devices
+                .iter()
+                .find(|d| d.category == PciDeviceCategory::Gpu)
+        }) {
+            if let Some(ref drv_ver) = primary_gpu.driver_version {
+                state
+                    .drift
+                    .sync_gpu_driver_version(&primary_gpu.name, drv_ver);
+            }
+            *lock_or_recover(&state.primary_gpu_driver_date_unix) = primary_gpu.driver_date_unix;
+        }
         let gaming_features = read_gaming_features(&pci_devices);
         let nic_adapters = scan_network_adapters_impl().unwrap_or_default();
         let mmcss_status = read_mmcss_status();
@@ -115,6 +129,7 @@ pub(crate) async fn get_initial_snapshot(app: AppHandle) -> Result<InitialAppSna
         let pending_reboot_tweaks = lock_or_recover(&state.pending_reboot_tweaks).clone();
         let session_history = state.session_history.list();
         let config_drift = state.drift.detect_drift();
+        let stutter_recorder = state.etw.snapshot(&state.safety);
 
         InitialAppSnapshot {
             safety,
@@ -143,6 +158,7 @@ pub(crate) async fn get_initial_snapshot(app: AppHandle) -> Result<InitialAppSna
             config_drift,
             power_source,
             conflicts,
+            stutter_recorder,
         }
     })
     .await
@@ -1541,21 +1557,33 @@ pub(crate) async fn set_pcie_aspm(
 }
 
 #[tauri::command]
-pub(crate) async fn inspect_shader_caches() -> Result<ShaderCacheSummary, String> {
-    tokio::task::spawn_blocking(inspect_shader_caches_impl)
-        .await
-        .map_err(|e| format!("inspect_shader_caches task failed: {e}"))
+pub(crate) async fn inspect_shader_caches(app: AppHandle) -> Result<ShaderCacheSummary, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let drv_date = *lock_or_recover(&state.primary_gpu_driver_date_unix);
+        inspect_shader_caches_impl(drv_date)
+    })
+    .await
+    .map_err(|e| format!("inspect_shader_caches task failed: {e}"))
 }
 
 #[tauri::command]
 pub(crate) async fn clean_shader_caches(
     target_ids: Option<Vec<String>>,
+    stale_only: Option<bool>,
     app: AppHandle,
 ) -> Result<ShaderCleanResult, String> {
     tokio::task::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let is_en = state_is_english(&state);
-        clean_shader_caches_impl(&state.safety, is_en, target_ids.as_deref())
+        let drv_date = *lock_or_recover(&state.primary_gpu_driver_date_unix);
+        clean_shader_caches_impl(
+            &state.safety,
+            is_en,
+            target_ids.as_deref(),
+            stale_only.unwrap_or(false),
+            drv_date,
+        )
     })
     .await
     .map_err(|e| format!("clean_shader_caches task failed: {e}"))
@@ -2113,4 +2141,60 @@ pub(crate) async fn save_text_file(
         let _ = (title, default_name, filter_name, extension, content, app);
         Err("Native file save dialog is only implemented on Windows.".to_string())
     }
+}
+
+// --- ETW Stutter Flight Recorder & Live DPC Driver Attribution ---
+
+#[tauri::command]
+pub(crate) fn get_stutter_recorder_snapshot(state: State<'_, AppState>) -> StutterRecorderSnapshot {
+    state.etw.snapshot(&state.safety)
+}
+
+#[tauri::command]
+pub(crate) async fn start_stutter_recorder(
+    app: AppHandle,
+) -> Result<StutterRecorderSnapshot, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let snap = state.etw.start(&state.safety)?;
+        let _ = app.emit("stutter-recorder-changed", &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| format!("start_stutter_recorder task failed: {e}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn stop_stutter_recorder(
+    app: AppHandle,
+) -> Result<StutterRecorderSnapshot, String> {
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.etw.stop(Some(&state.safety));
+        let snap = state.etw.snapshot(&state.safety);
+        let _ = app.emit("stutter-recorder-changed", &snap);
+        snap
+    })
+    .await
+    .map_err(|e| format!("stop_stutter_recorder task failed: {e}"))
+}
+
+#[tauri::command]
+pub(crate) fn set_stutter_sensitivity(
+    sensitivity: String,
+    state: State<'_, AppState>,
+) -> StutterRecorderSnapshot {
+    let _ = state.etw.set_sensitivity(&sensitivity);
+    state.etw.snapshot(&state.safety)
+}
+
+#[tauri::command]
+pub(crate) fn clear_stutter_reports(state: State<'_, AppState>) -> StutterRecorderSnapshot {
+    state.etw.clear_reports();
+    state.etw.snapshot(&state.safety)
+}
+
+#[tauri::command]
+pub(crate) fn export_stutter_reports_json(state: State<'_, AppState>) -> Result<String, String> {
+    state.etw.export_reports_json()
 }

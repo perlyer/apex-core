@@ -195,6 +195,7 @@ export function CommandPalette({
       { id: "nav-cpu", labelEn: "Go to CPU Cores & Watchdog", labelRu: "Перейти: Ядра CPU и Watchdog", category: "nav", keywords: "cpu cores watchdog x3d ядра процессор", icon: "cpu", run: () => onNavigate("cpu") },
       { id: "nav-gpu", labelEn: "Go to GPU & IRQ Affinity", labelRu: "Перейти: GPU и IRQ", category: "nav", keywords: "gpu msi irq nic mmcss видеокарта сеть", icon: "gpu", run: () => onNavigate("gpu") },
       { id: "nav-mem", labelEn: "Go to RAM & System Timer", labelRu: "Перейти: RAM и Таймер", category: "nav", keywords: "ram timer ntapi память таймер", icon: "memory", run: () => onNavigate("memory") },
+      { id: "nav-stutter", labelEn: "Go to ETW Stutter Flight Recorder", labelRu: "Перейти: ETW Радар статтеров", category: "nav", keywords: "stutter etw dpc flight recorder audio glitch статтеры фризы драйвер", icon: "radio", run: () => onNavigate("stutter") },
       { id: "nav-cfg", labelEn: "Go to Settings & Rollback", labelRu: "Перейти: Настройки и Откат", category: "nav", keywords: "settings backup rollback logs настройки откат", icon: "settings", run: () => onNavigate("backups") }
     );
     return list;

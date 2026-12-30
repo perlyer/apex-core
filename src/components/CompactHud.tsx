@@ -5,6 +5,7 @@ import type {
   BoostStatusReport,
   CpuUsageSnapshot,
   MemorySnapshot,
+  StutterRecorderSnapshot,
   TimerResolutionInfo,
 } from "../types/apex";
 
@@ -15,6 +16,7 @@ interface CompactHudProps {
   memory: MemorySnapshot | null;
   timer: TimerResolutionInfo | null;
   boostReport: BoostStatusReport | null;
+  stutterRecorder?: StutterRecorderSnapshot | null;
   onToggleBoost: () => void;
   onPurgeStandby: () => void;
   onExpand: () => void;
@@ -27,11 +29,12 @@ export function CompactHud({
   memory,
   timer,
   boostReport,
+  stutterRecorder,
   onToggleBoost,
   onPurgeStandby,
   onExpand,
 }: CompactHudProps) {
-  const { t } = useLang();
+  const { isEn, t } = useLang();
   const isLive = gamingModeActive && !dryRun;
   const activeGame =
     boostReport?.active_game_profile?.exe_name ??
@@ -125,6 +128,26 @@ export function CompactHud({
           </div>
         </div>
       </div>
+
+      {stutterRecorder?.running && (
+        <div className="rounded-lg border border-blue-500/25 bg-[#101116] px-2.5 py-1.5 flex items-center justify-between gap-2 text-[10.5px] font-mono">
+          <span className="text-emerald-300 shrink-0">
+            1%L {stutterRecorder.low_1_fps > 0 ? stutterRecorder.low_1_fps.toFixed(0) : "—"}
+          </span>
+          <span className="text-red-300 shrink-0">
+            {t("Stut", "Фриз")}: {stutterRecorder.stutter_count}
+          </span>
+          <span className="text-zinc-400 truncate">
+            {stutterRecorder.recent_reports[0]?.causes[0]
+              ? isEn
+                ? stutterRecorder.recent_reports[0].causes[0].driver_or_target ??
+                  stutterRecorder.recent_reports[0].causes[0].title_en
+                : stutterRecorder.recent_reports[0].causes[0].driver_or_target ??
+                  stutterRecorder.recent_reports[0].causes[0].title_ru
+              : "ETW OK"}
+          </span>
+        </div>
+      )}
 
       <div className="flex items-center gap-2">
         <button
