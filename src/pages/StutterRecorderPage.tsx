@@ -1,5 +1,4 @@
 import { useMemo, useState } from "react";
-import { motion } from "framer-motion";
 import {
   Activity,
   AlertTriangle,
@@ -16,6 +15,16 @@ import {
   Wrench,
 } from "lucide-react";
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  IconButton,
+  SegmentedControl,
+  StatusDot,
+  type BadgeTone,
+} from "../components/ui";
 import { useLang } from "../lib/i18n";
 import type { StutterEventReport, StutterRecorderSnapshot } from "../types/apex";
 
@@ -32,20 +41,10 @@ interface StutterRecorderPageProps {
   onApplyCauseFix: (fixAction: string) => void;
 }
 
-const SENSITIVITIES: Array<{
-  id: "sensitive" | "balanced" | "strict";
-  labelEn: string;
-  labelRu: string;
-}> = [
-  { id: "sensitive", labelEn: "Sensitive", labelRu: "Чувствит." },
-  { id: "balanced", labelEn: "Balanced", labelRu: "Баланс" },
-  { id: "strict", labelEn: "Strict", labelRu: "Строгий" },
-];
-
-function confidenceColor(conf: number): string {
-  if (conf >= 0.8) return "bg-red-500/80 text-red-200 border-red-500/40";
-  if (conf >= 0.62) return "bg-amber-500/75 text-amber-200 border-amber-500/40";
-  return "bg-blue-500/75 text-blue-200 border-blue-500/40";
+function confidenceTone(conf: number): BadgeTone {
+  if (conf >= 0.8) return "err";
+  if (conf >= 0.62) return "warn";
+  return "info";
 }
 
 function FrametimeSparkline({
@@ -57,7 +56,7 @@ function FrametimeSparkline({
 }) {
   if (samples.length < 2) {
     return (
-      <div className="h-24 rounded-lg border border-dashed border-white/[0.08] bg-[#0b0c10] flex items-center justify-center text-xs text-zinc-500">
+      <div className="h-24 rounded-md border border-dashed border-[var(--border-default)] bg-[var(--bg-inset)] flex items-center justify-center text-xs text-[var(--fg-muted)] font-mono">
         —
       </div>
     );
@@ -78,14 +77,21 @@ function FrametimeSparkline({
   const threshY = h - Math.min(1, spikeThresh / maxMs) * (h - 10) - 4;
 
   return (
-    <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-2.5">
-      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-24 overflow-visible">
+    <Card.Inset className="p-2.5">
+      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-24 overflow-visible" aria-hidden="true">
+        <defs>
+          <linearGradient id="etw-frametime-fill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--series-blue)" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="var(--series-blue)" stopOpacity="0" />
+          </linearGradient>
+        </defs>
         <line
           x1="0"
           y1={baseY}
           x2={w}
           y2={baseY}
-          stroke="rgba(16,185,129,0.35)"
+          stroke="var(--accent)"
+          strokeOpacity="0.4"
           strokeDasharray="4 4"
           strokeWidth="1"
         />
@@ -94,13 +100,15 @@ function FrametimeSparkline({
           y1={threshY}
           x2={w}
           y2={threshY}
-          stroke="rgba(239,68,68,0.35)"
+          stroke="var(--status-err)"
+          strokeOpacity="0.4"
           strokeDasharray="3 3"
           strokeWidth="1"
         />
+        <polygon fill="url(#etw-frametime-fill)" points={`0,${h} ${points} ${w},${h}`} />
         <polyline
           fill="none"
-          stroke="#60a5fa"
+          stroke="var(--series-blue)"
           strokeWidth="1.75"
           strokeLinejoin="round"
           points={points}
@@ -109,10 +117,10 @@ function FrametimeSparkline({
           if (v < spikeThresh) return null;
           const cx = idx * stepX;
           const cy = h - Math.min(1, v / maxMs) * (h - 10) - 4;
-          return <circle key={idx} cx={cx} cy={cy} r="2.8" fill="#f87171" />;
+          return <circle key={idx} cx={cx} cy={cy} r="2.8" fill="var(--status-err)" />;
         })}
       </svg>
-    </div>
+    </Card.Inset>
   );
 }
 
@@ -144,28 +152,32 @@ export function StutterRecorderPage({
     return reports[0];
   }, [reports, selectedReportId]);
 
+  const currentSens =
+    snapshot?.sensitivity === "sensitive" || snapshot?.sensitivity === "strict"
+      ? snapshot.sensitivity
+      : "balanced";
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {/* Header & Controls */}
-      <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1">
+      <Card padding="lg" className="space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-3">
+          <div className="space-y-1 min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <Radio
-                className={`h-4 w-4 ${running ? "text-emerald-400 animate-pulse" : "text-blue-400"}`}
-              />
-              <h1 className="apex-hero-title text-base text-zinc-100">
-                {t("ETW Stutter Flight Recorder", "ETW «Чёрный ящик» статтеров")}
-              </h1>
-              <span
-                className={`apex-micro-badge px-2 py-0.5 rounded border ${
-                  running
-                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                    : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                className={`h-4 w-4 shrink-0 ${
+                  running ? "text-[var(--accent-text)]" : "text-[var(--fg-muted)]"
                 }`}
-              >
+                strokeWidth={1.65}
+                aria-hidden="true"
+              />
+              <h2 className="apex-hero-title text-[15.5px] text-[var(--fg-primary)]">
+                {t("ETW Stutter Flight Recorder", "ETW «Чёрный ящик» статтеров")}
+              </h2>
+              <Badge tone={running ? "ok" : "neutral"} mono>
+                <StatusDot tone={running ? "ok" : "idle"} pulse={running} />
                 {running ? t("RECORDING LIVE", "ЗАПИСЬ LIVE") : t("STANDBY", "ОЖИДАНИЕ")}
-              </span>
+              </Badge>
               <TechInfoTooltip
                 spec={{
                   title: t("Zero Ring-0 ETW Flight Recorder", "ETW-регистратор без Ring-0"),
@@ -181,7 +193,7 @@ export function StutterRecorderPage({
                 }}
               />
             </div>
-            <p className="text-xs text-zinc-400 max-w-2xl">
+            <p className="text-xs text-[var(--fg-secondary)] max-w-2xl leading-relaxed">
               {t(
                 "Captures real-time frame pacing, audio glitches, D3D12 shader compiles & exact .sys kernel DPC drivers in a rolling ring buffer — freezing 280 ms around each stutter to pinpoint the root cause.",
                 "Отслеживает фреймтаймы, аудио-глитчи, компиляцию шейдеров D3D12 и точные .sys драйверы DPC в кольцевом буфере — замораживая 280 мс вокруг каждого фриза для точной причины."
@@ -189,168 +201,142 @@ export function StutterRecorderPage({
             </p>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap shrink-0">
             {!isAdmin ? (
-              <button
-                type="button"
-                onClick={() => void onRequestElevation()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/45 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
-              >
-                <ShieldAlert className="h-3.5 w-3.5" />
-                <span>{t("Run as Admin for ETW", "Запустить от имени Админа")}</span>
-              </button>
+              <Button variant="warn" size="sm" onClick={() => void onRequestElevation()}>
+                <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+                <span>{t("Run as Admin for ETW", "Запустить от Админа")}</span>
+              </Button>
             ) : running ? (
-              <motion.button
-                type="button"
-                whileHover={{ y: -1 }}
-                whileTap={{ scale: 0.97 }}
-                disabled={busy}
-                onClick={() => void onStop()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/50 bg-red-500/15 px-3.5 py-2 text-xs font-semibold text-red-200 hover:bg-red-500/25 disabled:opacity-50"
-              >
-                <Square className="h-3.5 w-3.5 fill-current" />
+              <Button variant="danger" size="sm" disabled={busy} onClick={() => void onStop()}>
+                <Square className="h-3.5 w-3.5 fill-current" strokeWidth={1.65} aria-hidden="true" />
                 <span>{t("Stop Recorder", "Остановить запись")}</span>
-              </motion.button>
+              </Button>
             ) : (
-              <motion.button
-                type="button"
-                whileHover={{ y: -1 }}
-                whileTap={{ scale: 0.97 }}
-                disabled={busy}
-                onClick={() => void onStart()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/20 px-3.5 py-2 text-xs font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
-              >
-                <Play className="h-3.5 w-3.5 fill-current" />
+              <Button variant="primary" size="sm" disabled={busy} onClick={() => void onStart()}>
+                <Play className="h-3.5 w-3.5 fill-current" strokeWidth={1.65} aria-hidden="true" />
                 <span>{t("Start Flight Recorder", "Запустить регистратор")}</span>
-              </motion.button>
+              </Button>
             )}
 
-            <div className="inline-flex items-center rounded-lg border border-white/10 bg-[#0b0c10] p-0.5 text-[11px]">
-              {SENSITIVITIES.map((s) => {
-                const active = (snapshot?.sensitivity ?? "balanced") === s.id;
-                return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => void onSetSensitivity(s.id)}
-                    className={`px-2.5 py-1 rounded-md transition-colors ${
-                      active
-                        ? "bg-blue-500/25 text-blue-200 font-semibold"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    {t(s.labelEn, s.labelRu)}
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl
+              size="xs"
+              value={currentSens}
+              onChange={(s) => void onSetSensitivity(s)}
+              ariaLabel={t("Detection sensitivity", "Чувствительность детектора")}
+              options={[
+                { value: "sensitive", label: t("Sensitive", "Чувств.") },
+                { value: "balanced", label: t("Balanced", "Баланс") },
+                { value: "strict", label: t("Strict", "Строгий") },
+              ]}
+            />
 
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="xs"
               disabled={reports.length === 0}
               onClick={() => void onExportReports()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#0b0c10] px-2.5 py-2 text-xs text-zinc-200 hover:border-zinc-500 disabled:opacity-40"
               title={t("Export stutter reports as JSON", "Экспортировать отчёты в JSON")}
             >
-              <Download className="h-3.5 w-3.5" />
+              <Download className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
               <span>JSON</span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <IconButton
+              variant="secondary"
+              size="xs"
               disabled={reports.length === 0 && topDrivers.length === 0}
               onClick={() => void onClearReports()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#0b0c10] px-2.5 py-2 text-xs text-zinc-300 hover:border-red-500/45 hover:text-red-200 disabled:opacity-40"
+              aria-label={t("Clear captured reports", "Очистить отчёты")}
               title={t("Clear captured reports", "Очистить отчёты")}
             >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+            </IconButton>
           </div>
         </div>
 
         {snapshot?.last_error && (
-          <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
+          <div className="rounded-lg border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-3 py-2 text-xs text-[var(--status-warn-text)] flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.65} aria-hidden="true" />
             <span>{snapshot.last_error}</span>
           </div>
         )}
 
         {/* Live Telemetry Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
-            <div className="text-[10.5px] text-zinc-500">{t("Avg FPS", "Средний FPS")}</div>
-            <div className="font-mono text-base font-bold text-zinc-100 mt-0.5 tabular-nums">
+          <Card.Inset className="p-3 min-w-0">
+            <div className="text-[11px] text-[var(--fg-muted)]">{t("Avg FPS", "Средний FPS")}</div>
+            <div className="font-mono text-base font-semibold text-[var(--fg-primary)] mt-0.5 tabular-nums">
               {snapshot && snapshot.avg_fps > 0 ? snapshot.avg_fps.toFixed(1) : "—"}
             </div>
-            <div className="text-[10px] font-mono text-zinc-500">
+            <div className="text-[10.5px] font-mono text-[var(--fg-muted)] truncate">
               {snapshot?.display_hz ?? 60} Hz {snapshot?.target_exe ? `· ${snapshot.target_exe}` : ""}
             </div>
-          </div>
+          </Card.Inset>
 
-          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
-            <div className="text-[10.5px] text-zinc-500">1% Low</div>
-            <div className="font-mono text-base font-bold text-emerald-300 mt-0.5 tabular-nums">
+          <Card.Inset className="p-3 min-w-0">
+            <div className="text-[11px] text-[var(--fg-muted)]">1% Low</div>
+            <div className="font-mono text-base font-semibold text-[var(--accent-text)] mt-0.5 tabular-nums">
               {snapshot && snapshot.low_1_fps > 0 ? snapshot.low_1_fps.toFixed(1) : "—"}
             </div>
-            <div className="text-[10px] font-mono text-zinc-500">
-              0.1% Low:{" "}
-              {snapshot && snapshot.low_01_fps > 0 ? snapshot.low_01_fps.toFixed(1) : "—"}
+            <div className="text-[10.5px] font-mono text-[var(--fg-muted)] tabular-nums">
+              0.1%L: {snapshot && snapshot.low_01_fps > 0 ? snapshot.low_01_fps.toFixed(1) : "—"}
             </div>
-          </div>
+          </Card.Inset>
 
-          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
-            <div className="text-[10.5px] text-zinc-500">P99 / Median</div>
-            <div className="font-mono text-base font-bold text-blue-300 mt-0.5 tabular-nums">
+          <Card.Inset className="p-3 min-w-0">
+            <div className="text-[11px] text-[var(--fg-muted)]">P99 / Median</div>
+            <div className="font-mono text-base font-semibold text-[var(--series-blue-text)] mt-0.5 tabular-nums">
               {snapshot && snapshot.p99_ms > 0 ? `${snapshot.p99_ms.toFixed(1)} ms` : "—"}
             </div>
-            <div className="text-[10px] font-mono text-zinc-500">
+            <div className="text-[10.5px] font-mono text-[var(--fg-muted)] tabular-nums">
               med: {snapshot && snapshot.median_ms > 0 ? `${snapshot.median_ms.toFixed(1)} ms` : "—"}
             </div>
-          </div>
+          </Card.Inset>
 
-          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
-            <div className="text-[10.5px] text-zinc-500">{t("Stutters", "Статтеры")}</div>
-            <div className="font-mono text-base font-bold text-red-300 mt-0.5 tabular-nums">
+          <Card.Inset className="p-3 min-w-0">
+            <div className="text-[11px] text-[var(--fg-muted)]">{t("Stutters", "Статтеры")}</div>
+            <div className="font-mono text-base font-semibold text-[var(--status-err-text)] mt-0.5 tabular-nums">
               {snapshot?.stutter_count ?? 0}
             </div>
-            <div className="text-[10px] font-mono text-zinc-500">
+            <div className="text-[10.5px] font-mono text-[var(--fg-muted)] tabular-nums">
               {t("Judder", "Джаддер")}: {snapshot?.judder_count ?? 0}
             </div>
-          </div>
+          </Card.Inset>
 
-          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
-            <div className="text-[10.5px] text-zinc-500">{t("Audio / DWM", "Аудио / DWM")}</div>
-            <div className="font-mono text-base font-bold text-amber-300 mt-0.5 tabular-nums">
+          <Card.Inset className="p-3 min-w-0">
+            <div className="text-[11px] text-[var(--fg-muted)]">{t("Audio / DWM", "Аудио / DWM")}</div>
+            <div className="font-mono text-base font-semibold text-[var(--status-warn-text)] mt-0.5 tabular-nums">
               {snapshot?.audio_glitch_count ?? 0}{" "}
-              <span className="text-xs text-zinc-500">/ {snapshot?.dwm_glitch_count ?? 0}</span>
+              <span className="text-xs text-[var(--fg-muted)]">/ {snapshot?.dwm_glitch_count ?? 0}</span>
             </div>
-            <div className="text-[10px] font-mono text-zinc-500">
-              {t("GlitchDetection ETW", "GlitchDetection ETW")}
+            <div className="text-[10.5px] font-mono text-[var(--fg-muted)] truncate">
+              ETW Glitch
             </div>
-          </div>
+          </Card.Inset>
 
-          <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-3">
-            <div className="text-[10.5px] text-zinc-500">{t("Active Frames", "Кадров")}</div>
-            <div className="font-mono text-base font-bold text-zinc-200 mt-0.5 tabular-nums">
+          <Card.Inset className="p-3 min-w-0">
+            <div className="text-[11px] text-[var(--fg-muted)]">{t("Frames", "Кадров")}</div>
+            <div className="font-mono text-base font-semibold text-[var(--fg-primary)] mt-0.5 tabular-nums">
               {snapshot?.total_frames ?? 0}
             </div>
-            <div className="text-[10px] font-mono text-zinc-500">
-              {t("Lost ETW", "Потерь ETW")}: {snapshot?.events_lost ?? 0}
+            <div className="text-[10.5px] font-mono text-[var(--fg-muted)] tabular-nums">
+              {t("Lost ETW", "Потерь")}: {snapshot?.events_lost ?? 0}
             </div>
-          </div>
+          </Card.Inset>
         </div>
 
         {/* Live Frame-Time Sparkline */}
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--fg-secondary)]">
             <span className="inline-flex items-center gap-1.5">
-              <Activity className="h-3.5 w-3.5 text-blue-400" />
+              <Activity className="h-3.5 w-3.5 text-[var(--series-blue-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
               {t(
                 "Live Frame-Time Cadence (DXGI / DxgKrnl · loading pauses ≥ 2s filtered)",
-                "Живой ритм фреймтаймов (DXGI / DxgKrnl · экраны загрузки ≥ 2с отфильтрованы)"
+                "Живой ритм фреймтаймов (DXGI / DxgKrnl · загрузки ≥ 2с отфильтрованы)"
               )}
             </span>
-            <span className="font-mono text-[10px] text-zinc-500">
+            <span className="font-mono text-[10.5px] text-[var(--fg-muted)]">
               {t("Green = median · Red = spike threshold", "Зелёная = медиана · Красная = порог спайка")}
             </span>
           </div>
@@ -359,40 +345,36 @@ export function StutterRecorderPage({
             baselineMs={snapshot?.median_ms || 16.67}
           />
         </div>
-      </div>
+      </Card>
 
       {/* Main 2-Column Diagnostics: Frozen Reports + Top Kernel DPC Drivers */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        {/* Left: Frozen 280ms Flight Recorder Reports (7 cols) */}
-        <div className="xl:col-span-7 rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-4">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <Card padding="lg" className="xl:col-span-7 space-y-4">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Flame className="h-4 w-4 text-red-400" />
-              <h2 className="apex-card-title text-sm text-zinc-100">
+            <div className="flex items-center gap-2 min-w-0">
+              <Flame className="h-4 w-4 text-[var(--status-err-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
+              <h3 className="apex-card-title text-sm text-[var(--fg-primary)] truncate">
                 {t("Captured Stutter Reports (~280 ms Window)", "Зафиксированные фризы (окно ~280 мс)")}
-              </h2>
-              <span className="apex-micro-badge text-zinc-400">{reports.length}</span>
+              </h3>
             </div>
+            <Badge mono>{reports.length}</Badge>
           </div>
 
           {reports.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-white/[0.08] bg-[#0b0c10] p-6 text-center space-y-1.5">
-              <ShieldCheck className="h-6 w-6 text-emerald-400/80 mx-auto" />
-              <div className="text-xs font-medium text-zinc-300">
-                {running
-                  ? t(
-                      "Monitoring active — no frame stutters triggered yet.",
-                      "Мониторинг активен — фризы пока не зафиксированы."
-                    )
-                  : t(
-                      "Start the Flight Recorder and launch a game to capture root-cause stutter snapshots.",
-                      "Запустите регистратор и откройте игру — при любом фризе здесь появится разбор причины."
-                    )}
-              </div>
-            </div>
+            <EmptyState
+              icon={<ShieldCheck className="h-5 w-5 text-[var(--accent-text)]" strokeWidth={1.65} aria-hidden="true" />}
+              title={
+                running
+                  ? t("Monitoring active — no frame stutters triggered yet", "Мониторинг активен — фризы пока не зафиксированы")
+                  : t("No stutter snapshots yet", "Снимков статтеров пока нет")
+              }
+              description={t(
+                "Start the Flight Recorder and launch a game to capture root-cause stutter snapshots.",
+                "Запустите регистратор и откройте игру — при любом фризе здесь появится разбор причины."
+              )}
+            />
           ) : (
             <div className="space-y-3">
-              {/* Compact clickable list */}
               <div className="flex gap-2 overflow-x-auto pb-1">
                 {reports.slice(0, 12).map((rep) => {
                   const active = selectedReport?.id === rep.id;
@@ -402,30 +384,32 @@ export function StutterRecorderPage({
                       key={rep.id}
                       type="button"
                       onClick={() => setSelectedReportId(rep.id)}
-                      className={`shrink-0 text-left rounded-lg border px-3 py-2 transition-colors min-w-[165px] ${
+                      className={`shrink-0 text-left rounded-lg border px-3 py-2 min-w-[168px] ${
                         active
-                          ? "border-blue-500/50 bg-[#151824]"
-                          : "border-white/[0.08] bg-[#0b0c10] hover:border-white/[0.18]"
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                          : "border-[var(--border-default)] bg-[var(--bg-inset)] hover:border-[var(--border-strong)]"
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] font-bold text-red-300">
+                        <span className="font-mono text-xs font-semibold tabular-nums text-[var(--status-err-text)]">
                           {rep.frame_ms.toFixed(1)} ms
                         </span>
-                        <span className="text-[10px] font-mono text-zinc-500">{rep.timestamp}</span>
+                        <span className="text-[10.5px] font-mono text-[var(--fg-muted)]">
+                          {rep.timestamp}
+                        </span>
                       </div>
-                      <div className="text-[10.5px] text-zinc-300 truncate mt-0.5">
+                      <div className="text-[11px] text-[var(--fg-primary)] truncate mt-0.5">
                         {top ? (isEn ? top.title_en : top.title_ru) : rep.trigger_kind}
                       </div>
-                      <div className="flex items-center gap-1.5 mt-1">
-                        <span className="px-1.5 py-0.2 rounded bg-zinc-800 text-[9.5px] font-mono uppercase text-zinc-400">
+                      <div className="flex items-center gap-1.5 mt-1.5">
+                        <Badge mono className="px-1.5 py-0 text-[10px] uppercase">
                           {rep.trigger_kind}
-                        </span>
+                        </Badge>
                         {rep.audio_correl && (
-                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-500/15 text-[9.5px] font-mono text-amber-300">
-                            <Volume2 className="h-2.5 w-2.5" />
+                          <Badge tone="warn" mono className="px-1.5 py-0 text-[10px]">
+                            <Volume2 className="h-2.5 w-2.5" aria-hidden="true" />
                             Audio
-                          </span>
+                          </Badge>
                         )}
                       </div>
                     </button>
@@ -433,118 +417,115 @@ export function StutterRecorderPage({
                 })}
               </div>
 
-              {/* Detailed inspector for selected stutter */}
               {selectedReport && (
-                <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] p-4 space-y-3.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
+                <Card.Inset className="p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono text-sm font-bold text-red-300">
+                      <span className="font-mono text-sm font-semibold tabular-nums text-[var(--status-err-text)]">
                         {selectedReport.frame_ms.toFixed(1)} ms
                       </span>
-                      <span className="text-xs text-zinc-500">
+                      <span className="text-xs text-[var(--fg-secondary)] font-mono tabular-nums">
                         vs {selectedReport.baseline_ms.toFixed(1)} ms {t("baseline", "база")} ·{" "}
                         {selectedReport.display_hz} Hz
                       </span>
                       {selectedReport.target_exe && (
-                        <span className="px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 font-mono text-[10.5px]">
+                        <Badge tone="accent" mono>
                           {selectedReport.target_exe}
-                        </span>
+                        </Badge>
                       )}
                     </div>
-                    <span className="font-mono text-[11px] text-zinc-500">
-                      {selectedReport.timestamp} · {selectedReport.window_ms} ms window
+                    <span className="font-mono text-[11px] text-[var(--fg-muted)]">
+                      {selectedReport.timestamp} · {selectedReport.window_ms} ms
                     </span>
                   </div>
 
-                  {/* Probable Causes with Confidence & 1-Click Fix */}
                   <div className="space-y-2">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    <div className="apex-micro-badge text-[var(--fg-muted)]">
                       {t("Ranked Probable Causes", "Вероятные причины (Confidence)")}
                     </div>
                     {selectedReport.causes.map((cause, idx) => (
                       <div
                         key={`${cause.cause_id}-${idx}`}
-                        className="rounded-lg border border-white/[0.07] bg-[#101116] p-3 space-y-1.5"
+                        className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 space-y-1.5"
                       >
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <div className="flex items-center gap-2 min-w-0">
-                            <span
-                              className={`px-1.5 py-0.5 rounded border font-mono text-[10.5px] font-bold shrink-0 ${confidenceColor(
-                                cause.confidence
-                              )}`}
-                            >
+                            <Badge tone={confidenceTone(cause.confidence)} mono>
                               {Math.round(cause.confidence * 100)}%
-                            </span>
-                            <span className="text-xs font-semibold text-zinc-100 truncate">
+                            </Badge>
+                            <span className="text-xs font-semibold text-[var(--fg-primary)] truncate">
                               {isEn ? cause.title_en : cause.title_ru}
                             </span>
                           </div>
                           {cause.fix_action && (
-                            <button
-                              type="button"
+                            <Button
+                              variant="primary"
+                              size="xs"
                               onClick={() => onApplyCauseFix(cause.fix_action!)}
-                              className="inline-flex items-center gap-1 rounded-md border border-blue-500/45 bg-blue-500/15 px-2.5 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-500/25 shrink-0"
                             >
-                              <Wrench className="h-3 w-3" />
+                              <Wrench className="h-3 w-3" strokeWidth={1.65} aria-hidden="true" />
                               <span>
                                 {isEn
                                   ? cause.fix_label_en ?? "Fix in ApexCore"
                                   : cause.fix_label_ru ?? "Исправить"}
                               </span>
-                            </button>
+                            </Button>
                           )}
                         </div>
-                        <p className="text-[11.5px] text-zinc-400 leading-relaxed">
+                        <p className="text-xs text-[var(--fg-secondary)] leading-relaxed">
                           {isEn ? cause.detail_en : cause.detail_ru}
                         </p>
                       </div>
                     ))}
                   </div>
 
-                  {/* Supporting Evidence Timeline */}
                   {selectedReport.timeline.length > 0 && (
                     <div className="space-y-1.5 pt-1">
-                      <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      <div className="apex-micro-badge text-[var(--fg-muted)]">
                         {t("Frozen Window Timeline", "Таймлайн событий в окне")}
                       </div>
-                      <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
+                      <div className="max-h-44 overflow-y-auto overscroll-contain space-y-1 pr-1">
                         {selectedReport.timeline.map((ev, i) => (
                           <div
                             key={i}
-                            className="flex items-center justify-between gap-2 text-[11px] font-mono rounded bg-[#101116] px-2.5 py-1 border border-white/[0.04]"
+                            className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums rounded bg-[var(--bg-surface)] px-2.5 py-1 border border-[var(--border-subtle)]"
                           >
-                            <span className="text-zinc-500 w-16 shrink-0">
-                              {ev.offset_ms >= 0 ? `+${ev.offset_ms.toFixed(1)}` : ev.offset_ms.toFixed(1)}{" "}
+                            <span className="text-[var(--fg-muted)] w-16 shrink-0">
+                              {ev.offset_ms >= 0
+                                ? `+${ev.offset_ms.toFixed(1)}`
+                                : ev.offset_ms.toFixed(1)}{" "}
                               ms
                             </span>
-                            <span className="px-1.5 rounded bg-zinc-800 text-zinc-300 text-[10px] shrink-0">
+                            <Badge mono className="px-1.5 py-0 text-[10px]">
                               {ev.kind}
+                            </Badge>
+                            <span className="text-[var(--fg-primary)] truncate flex-1">
+                              {ev.label}
                             </span>
-                            <span className="text-zinc-300 truncate flex-1">{ev.label}</span>
                           </div>
                         ))}
                       </div>
                     </div>
                   )}
-                </div>
+                </Card.Inset>
               )}
             </div>
           )}
-        </div>
+        </Card>
 
         {/* Right: Live Kernel DPC/ISR Top Drivers (5 cols) */}
-        <div className="xl:col-span-5 rounded-xl border border-white/[0.08] bg-[#101116] p-5 space-y-3.5">
+        <Card padding="lg" className="xl:col-span-5 space-y-3.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Cpu className="h-4 w-4 text-blue-400" />
-              <h2 className="apex-card-title text-sm text-zinc-100">
+            <div className="flex items-center gap-2 min-w-0">
+              <Cpu className="h-4 w-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
+              <h3 className="apex-card-title text-sm text-[var(--fg-primary)] truncate">
                 {t("Top Kernel DPC / ISR Drivers (.sys)", "Топ драйверов DPC / ISR (.sys)")}
-              </h2>
+              </h3>
             </div>
-            <span className="apex-micro-badge text-zinc-500">{topDrivers.length}</span>
+            <Badge mono>{topDrivers.length}</Badge>
           </div>
 
-          <p className="text-xs text-zinc-400">
+          <p className="text-xs text-[var(--fg-secondary)] leading-relaxed">
             {t(
               "Live per-driver interrupt & DPC execution peaks resolved from kernel ETW (zero Ring-0 driver).",
               "Живые пики прерываний и DPC по конкретным .sys-драйверам из системного ETW (без Ring-0 драйвера)."
@@ -552,44 +533,48 @@ export function StutterRecorderPage({
           </p>
 
           {topDrivers.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-white/[0.08] bg-[#0b0c10] p-6 text-center text-xs text-zinc-500">
-              {running
-                ? t("Waiting for kernel DPC/ISR samples...", "Ожидание данных DPC/ISR от ядра...")
-                : t(
-                    "Start the Flight Recorder to identify which .sys drivers cause DPC latency spikes.",
-                    "Запустите регистратор, чтобы увидеть, какие .sys-драйверы создают DPC-спайки."
-                  )}
-            </div>
+            <EmptyState
+              title={
+                running
+                  ? t("Waiting for kernel DPC/ISR samples…", "Ожидание данных DPC/ISR…")
+                  : t("No driver samples yet", "Данных по драйверам пока нет")
+              }
+              description={t(
+                "Start the Flight Recorder to identify which .sys drivers cause DPC latency spikes.",
+                "Запустите регистратор, чтобы увидеть, какие .sys-драйверы создают DPC-спайки."
+              )}
+            />
           ) : (
-            <div className="space-y-2 max-h-[540px] overflow-y-auto pr-1">
+            <div className="space-y-2 max-h-[540px] overflow-y-auto overscroll-contain pr-1">
               {topDrivers.map((drv) => {
                 const maxMs = drv.max_us / 1000;
                 const hot = maxMs >= 1.5;
                 const warn = maxMs >= 0.5 && !hot;
                 return (
-                  <div
-                    key={drv.driver_name}
-                    className="rounded-lg border border-white/[0.07] bg-[#0b0c10] p-3 space-y-1.5"
-                  >
+                  <Card.Inset key={drv.driver_name} className="p-3 space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-mono text-xs font-semibold text-zinc-100 truncate">
+                        <span className="font-mono text-xs font-semibold text-[var(--fg-primary)] truncate">
                           {drv.driver_name}
                         </span>
-                        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-400 shrink-0">
+                        <Badge mono className="px-1.5 py-0 text-[10px]">
                           {drv.category}
-                        </span>
+                        </Badge>
                       </div>
                       <span
-                        className={`font-mono text-xs font-bold shrink-0 tabular-nums ${
-                          hot ? "text-red-300" : warn ? "text-amber-300" : "text-emerald-300"
+                        className={`font-mono text-xs font-semibold shrink-0 tabular-nums ${
+                          hot
+                            ? "text-[var(--status-err-text)]"
+                            : warn
+                              ? "text-[var(--status-warn-text)]"
+                              : "text-[var(--accent-text)]"
                         }`}
                       >
                         {maxMs.toFixed(2)} ms
                       </span>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-zinc-500">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
                       <span>
                         avg {drv.avg_us.toFixed(0)} µs · {drv.spike_count}{" "}
                         {t("spikes", "спайк.")} · CPU {drv.last_core}
@@ -598,18 +583,18 @@ export function StutterRecorderPage({
                         <button
                           type="button"
                           onClick={() => onApplyCauseFix(drv.suggested_fix!)}
-                          className="text-blue-300 hover:text-blue-200 underline underline-offset-2"
+                          className="font-sans font-medium text-[var(--accent-text)] hover:underline shrink-0"
                         >
-                          {t("Optimize →", "Оптимизировать →")}
+                          {t("Optimize →", "Исправить →")}
                         </button>
                       )}
                     </div>
-                  </div>
+                  </Card.Inset>
                 );
               })}
             </div>
           )}
-        </div>
+        </Card>
       </div>
     </div>
   );

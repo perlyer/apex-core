@@ -2,20 +2,16 @@ import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 
-export const APEX_EASE: [number, number, number, number] = [0.22, 1, 0.36, 1];
+export const APEX_EASE: [number, number, number, number] = [0.2, 0, 0, 1];
 
 export const APEX_SPRING = {
-  type: "spring" as const,
-  stiffness: 460,
-  damping: 32,
-  mass: 0.8,
+  duration: 0.15,
+  ease: APEX_EASE,
 };
 
 export const APEX_SPRING_SNAPPY = {
-  type: "spring" as const,
-  stiffness: 560,
-  damping: 34,
-  mass: 0.7,
+  duration: 0.12,
+  ease: APEX_EASE,
 };
 
 // Shared LIFO Escape stack so pressing Escape only dismisses the topmost active overlay
@@ -151,9 +147,9 @@ export function AnimatedModal({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1, pointerEvents: "auto" }}
           exit={{ opacity: 0, pointerEvents: "none" }}
-          transition={{ duration: 0.18, ease: APEX_EASE }}
+          transition={{ duration: 0.16, ease: APEX_EASE }}
           onClick={onClose}
-          className="fixed inset-0 z-[80] bg-black/72 backdrop-blur-sm flex items-center justify-center p-4 overscroll-contain"
+          className="fixed inset-0 z-[80] bg-[var(--bg-overlay)] backdrop-blur-xs flex items-center justify-center p-4 overscroll-contain"
         >
           <motion.div
             ref={dialogRef}
@@ -162,12 +158,12 @@ export function AnimatedModal({
             aria-label={ariaLabel}
             data-modal-active={open ? "true" : undefined}
             tabIndex={-1}
-            initial={{ opacity: 0, scale: 0.94, y: 12 }}
+            initial={{ opacity: 0, scale: 0.975, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96, y: 8 }}
-            transition={APEX_SPRING}
+            exit={{ opacity: 0, scale: 0.985, y: 4 }}
+            transition={{ duration: 0.17, ease: APEX_EASE }}
             onClick={(e) => e.stopPropagation()}
-            className={`w-full ${maxWidthClass} max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-2xl border border-zinc-700/90 bg-[#101116] p-5 shadow-2xl shadow-black/75 focus:outline-none`}
+            className={`w-full ${maxWidthClass} max-h-[calc(100dvh-2rem)] overflow-y-auto overscroll-contain rounded-xl apex-elevated p-5 text-[var(--fg-primary)] focus:outline-none`}
           >
             {children}
           </motion.div>
@@ -185,7 +181,7 @@ export function AnimatedModal({
 interface ToggleSwitchProps {
   checked: boolean;
   onChange: (next: boolean) => void;
-  accent?: "blue" | "emerald" | "amber";
+  accent?: "blue" | "emerald" | "amber" | "accent";
   disabled?: boolean;
   ariaLabel?: string;
 }
@@ -193,23 +189,14 @@ interface ToggleSwitchProps {
 export function ToggleSwitch({
   checked,
   onChange,
-  accent = "blue",
+  accent = "accent",
   disabled = false,
   ariaLabel,
 }: ToggleSwitchProps) {
   const activeTrack =
-    accent === "emerald"
-      ? "border-emerald-500/60 bg-emerald-500/25 shadow-[0_0_12px_rgba(16,185,129,0.22)]"
-      : accent === "amber"
-        ? "border-amber-500/60 bg-amber-500/25 shadow-[0_0_12px_rgba(245,158,11,0.22)]"
-        : "border-blue-500/60 bg-blue-500/25 shadow-[0_0_12px_rgba(59,130,246,0.24)]";
-
-  const activeThumb =
-    accent === "emerald"
-      ? "bg-emerald-300"
-      : accent === "amber"
-        ? "bg-amber-300"
-        : "bg-blue-300";
+    accent === "amber"
+      ? "border-transparent bg-[var(--status-warn)]"
+      : "border-transparent bg-[var(--accent)]";
 
   return (
     <button
@@ -222,26 +209,28 @@ export function ToggleSwitch({
         e.stopPropagation();
         if (!disabled) onChange(!checked);
       }}
-      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border p-0.5 transition-colors disabled:opacity-40 ${
+      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border p-[2px] disabled:opacity-40 disabled:cursor-not-allowed ${
         checked
           ? `${activeTrack} justify-end`
-          : "border-white/15 bg-[#090A0D] justify-start hover:border-white/25"
+          : "border-[var(--border-strong)] bg-[var(--bg-inset)] justify-start hover:border-[var(--fg-muted)]"
       }`}
     >
       <motion.span
         layout
         transition={APEX_SPRING_SNAPPY}
-        className={`h-3.5 w-3.5 rounded-full shadow-sm ${checked ? activeThumb : "bg-zinc-400"}`}
+        className={`h-3.5 w-3.5 rounded-full shadow-xs ${
+          checked ? "bg-[var(--fg-on-accent)]" : "bg-[var(--fg-secondary)]"
+        }`}
       />
     </button>
   );
 }
 
 const BANNER_STYLES: Record<"blue" | "emerald" | "amber" | "red", string> = {
-  blue: "border-blue-500/35 bg-blue-500/10 text-blue-200",
-  emerald: "border-emerald-500/35 bg-emerald-500/10 text-emerald-200",
-  amber: "border-amber-500/35 bg-amber-500/10 text-amber-200",
-  red: "border-rose-500/40 bg-rose-500/10 text-rose-200",
+  blue: "border-[var(--series-blue-border)] bg-[var(--series-blue-bg)] text-[var(--series-blue-text)]",
+  emerald: "border-[var(--status-ok-border)] bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]",
+  amber: "border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[var(--status-warn-text)]",
+  red: "border-[var(--status-err-border)] bg-[var(--status-err-bg)] text-[var(--status-err-text)]",
 };
 
 interface AnimatedBannerProps {
@@ -261,11 +250,11 @@ export function AnimatedBanner({
     <AnimatePresence initial={false}>
       {show && (
         <motion.div
-          initial={{ opacity: 0, y: -6, scale: 0.985 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          exit={{ opacity: 0, y: -6, scale: 0.985 }}
-          transition={{ duration: 0.18, ease: APEX_EASE }}
-          className={`rounded-xl border px-4 py-2.5 text-xs ${BANNER_STYLES[tone]} ${className}`}
+          initial={{ opacity: 0, y: -4 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -4 }}
+          transition={{ duration: 0.14, ease: APEX_EASE }}
+          className={`rounded-lg border px-3.5 py-2.5 text-xs ${BANNER_STYLES[tone]} ${className}`}
         >
           {children}
         </motion.div>

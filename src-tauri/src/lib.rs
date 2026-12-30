@@ -186,10 +186,17 @@ pub fn run() {
                 match tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)
                     .and_then(|b| b.data_directory(webview_dir.clone()).build())
                 {
-                    Ok(_) => append_startup_log(&format!(
-                        "Main webview window created cleanly (data_dir={})",
-                        webview_dir.display()
-                    )),
+                    Ok(win) => {
+                        commands::apply_window_appearance_to_webview(
+                            &win,
+                            "dark",
+                            commands::WindowMaterial::Acrylic,
+                        );
+                        append_startup_log(&format!(
+                            "Main webview window created cleanly (data_dir={})",
+                            webview_dir.display()
+                        ));
+                    }
                     Err(err) => {
                         append_startup_log(&format!("Main webview window creation failed: {err}"));
                         return Err(Box::new(err));
@@ -253,6 +260,7 @@ pub fn run() {
             commands::dismiss_config_drift,
             commands::clear_session_history,
             commands::show_main_window,
+            commands::set_window_appearance,
             commands::set_compact_mode,
             commands::open_github_repo,
             commands::set_autostart,

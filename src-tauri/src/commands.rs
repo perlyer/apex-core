@@ -115,7 +115,7 @@ pub(crate) async fn get_initial_snapshot(app: AppHandle) -> Result<InitialAppSna
                 Some((g, n)) => (Some(g.as_str()), Some(n.as_str())),
                 None => (None, None),
             };
-            build_system_audit(
+            let mut audit = build_system_audit(
                 &pci_devices,
                 &gaming_features,
                 t,
@@ -124,7 +124,9 @@ pub(crate) async fn get_initial_snapshot(app: AppHandle) -> Result<InitialAppSna
                 &mmcss_status,
                 &bus_power_status,
                 &processes,
-            )
+            );
+            reconcile_audit_conflicts(&mut audit, &conflicts, &settings.offload_exclusions);
+            audit
         });
         let pending_reboot_tweaks = lock_or_recover(&state.pending_reboot_tweaks).clone();
         let session_history = state.session_history.list();
@@ -330,6 +332,122 @@ pub(crate) fn show_main_window(app: AppHandle, state: State<'_, AppState>) {
         return;
     }
     reveal_main_window(&app);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowMaterial {
+    Solid,
+    Mica,
+    MicaAlt,
+    Acrylic,
+}
+
+pub(crate) fn parse_window_material(raw: &str) -> WindowMaterial {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "solid" | "opaque" | "off" => WindowMaterial::Solid,
+        "mica" => WindowMaterial::Mica,
+        "mica_alt" | "tabbed" => WindowMaterial::MicaAlt,
+        "acrylic" | "glass" => WindowMaterial::Acrylic,
+        _ => WindowMaterial::Acrylic,
+    }
+}
+
+pub(crate) fn apply_window_appearance_to_webview(
+    window: &tauri::WebviewWindow,
+    resolved_theme: &str,
+    material: WindowMaterial,
+) {
+    let is_dark = !resolved_theme.trim().eq_ignore_ascii_case("light");
+    let theme = if is_dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    };
+    let _ = window.set_theme(Some(theme));
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use tauri::window::{Effect, EffectsBuilder};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        };
+        use windows::Win32::UI::Controls::MARGINS;
+
+        if let Ok(raw_hwnd) = window.hwnd() {
+            let hwnd = HWND(raw_hwnd.0 as *mut c_void);
+            let dark_flag: u32 = if is_dark { 1 } else { 0 };
+            let margins = if material == WindowMaterial::Solid {
+                MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 0,
+                    cyBottomHeight: 0,
+                }
+            } else {
+                // Extending DWM frame across the full client area is required on Windows 11 22H2+
+                // so DWMWA_SYSTEMBACKDROP_TYPE (Acrylic / Mica / Tabbed) paints behind WebView2.
+                MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                }
+            };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dark_flag as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            }
+        }
+
+        let effect_cfg = match material {
+            WindowMaterial::Solid => None,
+            WindowMaterial::Mica => Some(
+                EffectsBuilder::new()
+                    .effect(if is_dark {
+                        Effect::MicaDark
+                    } else {
+                        Effect::MicaLight
+                    })
+                    .build(),
+            ),
+            WindowMaterial::MicaAlt => Some(
+                EffectsBuilder::new()
+                    .effect(if is_dark {
+                        Effect::TabbedDark
+                    } else {
+                        Effect::TabbedLight
+                    })
+                    .build(),
+            ),
+            WindowMaterial::Acrylic => Some(EffectsBuilder::new().effect(Effect::Acrylic).build()),
+        };
+        let _ = window.set_effects(effect_cfg);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = material;
+    }
+}
+
+#[tauri::command]
+pub(crate) fn set_window_appearance(
+    resolved_theme: String,
+    material: String,
+    app: AppHandle,
+) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let parsed = parse_window_material(&material);
+        apply_window_appearance_to_webview(&window, &resolved_theme, parsed);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1678,6 +1796,37 @@ pub(crate) async fn set_gaming_mode(
     .map_err(|e| format!("set_gaming_mode task failed: {e}"))
 }
 
+fn reconcile_audit_conflicts(
+    audit: &mut SystemAuditReport,
+    conflicts: &[ConflictAppInfo],
+    exclusions: &[String],
+) {
+    if conflicts.is_empty() {
+        return;
+    }
+    let is_handled = |c: &ConflictAppInfo| -> bool {
+        c.is_offloaded
+            || exclusions
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&c.exe_name))
+    };
+    let unhandled_warn: Vec<&ConflictAppInfo> = conflicts
+        .iter()
+        .filter(|c| c.severity == "warn" && !is_handled(c))
+        .collect();
+    if unhandled_warn.is_empty() {
+        if let Some(item) = audit.items.iter_mut().find(|i| i.id == "conflict_apps") {
+            let count = conflicts.len();
+            item.status = "ok".to_string();
+            item.detail_en =
+                format!("Handled {count} background overlay/RGB app(s) via EcoQoS or exclusions");
+            item.detail_ru =
+                format!("Обработано фоновых оверлеев/RGB: {count} (EcoQoS или исключения)");
+        }
+        audit.passed = audit.items.iter().filter(|i| i.status == "ok").count();
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn run_system_audit(app: AppHandle) -> Result<SystemAuditReport, String> {
     tokio::task::spawn_blocking(move || {
@@ -1693,9 +1842,16 @@ pub(crate) async fn run_system_audit(app: AppHandle) -> Result<SystemAuditReport
         let mmcss = read_mmcss_status();
         let bus_power = query_bus_power_status();
         let procs = state.cpu.list_processes().unwrap_or_default();
-        Ok(build_system_audit(
+        let mut conflicts = detect_conflicting_processes_in_list(&procs);
+        for c in &mut conflicts {
+            c.is_offloaded = state.cpu.is_pid_offloaded(c.pid);
+        }
+        let cfg = state.settings.get();
+        let mut audit = build_system_audit(
             &devices, &features, &timer, guid, name, &mmcss, &bus_power, &procs,
-        ))
+        );
+        reconcile_audit_conflicts(&mut audit, &conflicts, &cfg.offload_exclusions);
+        Ok(audit)
     })
     .await
     .map_err(|e| format!("run_system_audit task failed: {e}"))?
@@ -2197,4 +2353,53 @@ pub(crate) fn clear_stutter_reports(state: State<'_, AppState>) -> StutterRecord
 #[tauri::command]
 pub(crate) fn export_stutter_reports_json(state: State<'_, AppState>) -> Result<String, String> {
     state.etw.export_reports_json()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_window_material, reconcile_audit_conflicts, WindowMaterial};
+    use crate::modules::diagnostics::{AuditCheckItem, ConflictAppInfo, SystemAuditReport};
+
+    #[test]
+    fn parse_window_material_handles_all_variants() {
+        assert_eq!(parse_window_material("solid"), WindowMaterial::Solid);
+        assert_eq!(parse_window_material("opaque"), WindowMaterial::Solid);
+        assert_eq!(parse_window_material("mica"), WindowMaterial::Mica);
+        assert_eq!(parse_window_material("mica_alt"), WindowMaterial::MicaAlt);
+        assert_eq!(parse_window_material("tabbed"), WindowMaterial::MicaAlt);
+        assert_eq!(parse_window_material("acrylic"), WindowMaterial::Acrylic);
+        assert_eq!(parse_window_material("unknown"), WindowMaterial::Acrylic);
+    }
+
+    #[test]
+    fn reconcile_audit_conflicts_clears_warn_when_offloaded_or_excluded() {
+        let mut audit = SystemAuditReport {
+            passed: 0,
+            total: 1,
+            items: vec![AuditCheckItem {
+                id: "conflict_apps".to_string(),
+                status: "warn".to_string(),
+                title_en: "Overlays & RGB Conflicts".to_string(),
+                title_ru: "Конфликты оверлеев и RGB".to_string(),
+                detail_en: "Detected 1".to_string(),
+                detail_ru: "Обнаружено 1".to_string(),
+                fix_action: None,
+                fix_target: None,
+            }],
+        };
+        let conflicts = vec![ConflictAppInfo {
+            pid: 100,
+            exe_name: "wallpaper64.exe".to_string(),
+            product_name: "Wallpaper Engine".to_string(),
+            severity: "warn".to_string(),
+            reason_en: String::new(),
+            reason_ru: String::new(),
+            advice_en: String::new(),
+            advice_ru: String::new(),
+            is_offloaded: true,
+        }];
+        reconcile_audit_conflicts(&mut audit, &conflicts, &[]);
+        assert_eq!(audit.items[0].status, "ok");
+        assert_eq!(audit.passed, 1);
+    }
 }

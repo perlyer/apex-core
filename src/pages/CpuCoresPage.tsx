@@ -20,11 +20,22 @@ import {
 import { TechInfoTooltip } from "../components/TechInfoTooltip";
 import {
   APEX_EASE,
-  APEX_SPRING,
   AnimatedBanner,
   ToggleSwitch,
   registerOverlayEscape,
 } from "../components/UiMotion";
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  IconButton,
+  Input,
+  SegmentedControl,
+  Select,
+  StatusDot,
+  Tabs,
+} from "../components/ui";
 import { useLang } from "../lib/i18n";
 import type {
   CpuTopology,
@@ -39,6 +50,8 @@ import type {
 } from "../types/apex";
 
 type AppFilterTab = "all" | "games" | "running" | "added";
+type CpuSubTab = "topology" | "watchdog";
+
 interface CpuCoresPageProps {
   topology: CpuTopology | null;
   usage: CpuUsageSnapshot | null;
@@ -60,7 +73,7 @@ function formatPreset(preset: WatchdogPreset, isEn: boolean): string {
     case "pure_physical":
       return isEn ? "Pure Physical (no SMT)" : "Pure Physical (без SMT)";
     case "vcache_ccd":
-      return isEn ? "3D V-Cache CCD" : "3D V-Cache CCD";
+      return "3D V-Cache CCD";
     case "all_p_cores":
       return isEn ? "All P-Cores · SMT ON" : "Все P-ядра · SMT ВКЛ";
     case "golden_cores":
@@ -90,6 +103,7 @@ export function CpuCoresPage({
   onApplyPresetToPid,
 }: CpuCoresPageProps) {
   const { isEn, t } = useLang();
+  const [subTab, setSubTab] = useState<CpuSubTab>("topology");
   const [selectedCoreIndex, setSelectedCoreIndex] = useState<number | null>(null);
   const [exeInput, setExeInput] = useState("");
   const [presetType, setPresetType] = useState<WatchdogPreset["type"]>("pure_physical");
@@ -103,7 +117,6 @@ export function CpuCoresPage({
   const [appFilter, setAppFilter] = useState("");
   const [appTab, setAppTab] = useState<AppFilterTab>("all");
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [rescanSpin, setRescanSpin] = useState(0);
   const [scanningGames, setScanningGames] = useState(false);
   const [openMenuApp, setOpenMenuApp] = useState<{ exeName: string; name: string } | null>(null);
   const [menuPos, setMenuPos] = useState<{
@@ -116,7 +129,6 @@ export function CpuCoresPage({
   const menuPortalRef = useRef<HTMLDivElement | null>(null);
   const [hoveredDpcIdx, setHoveredDpcIdx] = useState<number | null>(null);
 
-  // Clamp initial customThreads whenever topology changes
   useEffect(() => {
     const count = topology?.logical_threads_count ?? 0;
     if (count > 0) {
@@ -131,10 +143,7 @@ export function CpuCoresPage({
       if (!silent) {
         onRefreshProcesses();
         setFeedback(
-          t(
-            `Libraries and running processes refreshed`,
-            `Список игр и активных процессов обновлён`
-          )
+          t("Libraries and running processes refreshed", "Список игр и активных процессов обновлён")
         );
       }
     } catch (err) {
@@ -267,16 +276,17 @@ export function CpuCoresPage({
     return list;
   }, [installedGames, processes, ruleByExe]);
 
-  const appCounts = useMemo(() => {
-    return {
+  const appCounts = useMemo(
+    () => ({
       all: mergedAppCatalog.length,
       games: mergedAppCatalog.filter((g) => g.launcher !== "App" || g.auto_recognized).length,
       running: mergedAppCatalog.filter(
         (g) => g.is_running || runningMetaByExe.has(g.exe_name.toLowerCase())
       ).length,
       added: mergedAppCatalog.filter((g) => ruleByExe.has(g.exe_name.toLowerCase())).length,
-    };
-  }, [mergedAppCatalog, runningMetaByExe, ruleByExe]);
+    }),
+    [mergedAppCatalog, runningMetaByExe, ruleByExe]
+  );
 
   const filteredApps = useMemo(() => {
     const q = appFilter.trim().toLowerCase();
@@ -389,11 +399,7 @@ export function CpuCoresPage({
     }
     setTriggerTimer(rule.trigger_gaming_timer);
     setTimerOverrideDraft(
-      rule.timer_ms_override === 0.5
-        ? "0.5"
-        : rule.timer_ms_override === 1
-          ? "1.0"
-          : ""
+      rule.timer_ms_override === 0.5 ? "0.5" : rule.timer_ms_override === 1 ? "1.0" : ""
     );
     setPowerOverride(
       rule.power_plan_override === "high" || rule.power_plan_override === "keep"
@@ -401,11 +407,7 @@ export function CpuCoresPage({
         : ""
     );
     setOffloadOverride(
-      rule.offload_background === true
-        ? "on"
-        : rule.offload_background === false
-          ? "off"
-          : ""
+      rule.offload_background === true ? "on" : rule.offload_background === false ? "off" : ""
     );
   }
 
@@ -432,19 +434,25 @@ export function CpuCoresPage({
       last_pid: null,
       timer_ms_override: timerOverrideDraft ? Number(timerOverrideDraft) : null,
       power_plan_override: powerOverride || null,
-      offload_background: offloadOverride === "on" ? true : offloadOverride === "off" ? false : null,
+      offload_background:
+        offloadOverride === "on" ? true : offloadOverride === "off" ? false : null,
     };
     try {
       await onSaveRule(rule);
       setFeedback(
-        t(`Watchdog rule saved for ${rule.exe_name}`, `Правило Watchdog для ${rule.exe_name} сохранено`)
+        t(
+          `Watchdog rule saved for ${rule.exe_name}`,
+          `Правило Watchdog для ${rule.exe_name} сохранено`
+        )
       );
       setExeInput("");
       setTimerOverrideDraft("");
       setPowerOverride("");
       setOffloadOverride("");
     } catch (err) {
-      setFeedback(t(`Failed to save rule: ${String(err)}`, `Ошибка сохранения правила: ${String(err)}`));
+      setFeedback(
+        t(`Failed to save rule: ${String(err)}`, `Ошибка сохранения правила: ${String(err)}`)
+      );
     }
   }
 
@@ -459,43 +467,36 @@ export function CpuCoresPage({
     topology?.cores[0] ??
     null;
 
+  const activeRulesCount = watchdog?.rules.filter((r) => r.enabled).length ?? 0;
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Header Summary Strip */}
-      <div className="grid grid-cols-1 xl:grid-cols-4 gap-4">
-        <div className="xl:col-span-2 rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex items-center justify-between gap-4">
+      <div className="grid grid-cols-1 xl:grid-cols-4 gap-3">
+        <Card padding="md" className="xl:col-span-2 flex items-center justify-between gap-4 min-w-0">
           <div className="min-w-0">
-            <div className="flex items-center gap-2 text-xs text-zinc-400">
-              <Cpu className="h-4 w-4 text-blue-400" />
+            <div className="flex items-center gap-1.5 text-xs text-[var(--fg-secondary)]">
+              <Cpu className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
               <span>{t("Processor Topology", "Топология процессора")}</span>
             </div>
-            <h2 className="text-base font-semibold text-zinc-100 mt-1 truncate">
-              {topology?.brand_name ?? t("Scanning CPU...", "Сканирование CPU...")}
+            <h2 className="apex-card-title text-[15px] text-[var(--fg-primary)] mt-1 truncate">
+              {topology?.brand_name ?? t("Scanning CPU…", "Сканирование CPU…")}
             </h2>
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-mono">
-              <span className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-200">
-                {topology?.physical_cores_count ?? 0} {t("Cores", "Физ.")} /{" "}
-                {topology?.logical_threads_count ?? 0} {t("Threads", "Потоков")}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30">
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <Badge mono>
+                {topology?.physical_cores_count ?? 0}C / {topology?.logical_threads_count ?? 0}T
+              </Badge>
+              <Badge tone="info" mono>
                 {topology?.p_core_count ?? 0} P-Cores
-              </span>
+              </Badge>
               {(topology?.e_core_count ?? 0) > 0 && (
-                <span className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                  {topology?.e_core_count} E-Cores
-                </span>
+                <Badge mono>{topology?.e_core_count} E-Cores</Badge>
               )}
-              <span
-                className={`px-2 py-0.5 rounded border ${
-                  topology?.cppc_detected
-                    ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
-                    : "bg-zinc-800 text-zinc-400 border-zinc-700"
-                }`}
-              >
+              <Badge tone={topology?.cppc_detected ? "warn" : "neutral"} mono>
                 {topology?.cppc_detected
                   ? t("CPPC2 / ITBM active", "CPPC2 / ITBM активен")
                   : t("Uniform SchedulingClass", "Единый SchedulingClass")}
-              </span>
+              </Badge>
             </div>
           </div>
 
@@ -509,35 +510,21 @@ export function CpuCoresPage({
                 ),
                 apiOrKey:
                   "kernel32.dll!GetSystemCpuSetInformation + GetLogicalProcessorInformationEx",
-                safetyNote: t("Read-only topology query; no kernel driver required.", "Запрос топологии только для чтения; драйверы не нужны."),
+                safetyNote: t(
+                  "Read-only topology query; no kernel driver required.",
+                  "Запрос топологии только для чтения; драйверы не нужны."
+                ),
               }}
             />
-            <motion.button
-              type="button"
-              whileHover={{ y: -1 }}
-              whileTap={{ scale: 0.95 }}
-              onClick={() => {
-                setRescanSpin((n) => n + 1);
-                onRefreshTopology();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-600"
-            >
-              <motion.span
-                key={rescanSpin}
-                initial={{ rotate: 0 }}
-                animate={{ rotate: rescanSpin > 0 ? 360 : 0 }}
-                transition={{ duration: 0.45, ease: APEX_EASE }}
-                className="inline-flex"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-              </motion.span>
+            <Button variant="secondary" size="xs" onClick={onRefreshTopology}>
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
               <span>{t("Refresh", "Обновить")}</span>
-            </motion.button>
+            </Button>
           </div>
-        </div>
+        </Card>
 
-        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between text-xs text-zinc-400">
+        <Card padding="md" className="flex flex-col justify-between min-w-0">
+          <div className="flex items-center justify-between text-xs text-[var(--fg-secondary)]">
             <span>{t("Total CPU Load", "Общая нагрузка CPU")}</span>
             <TechInfoTooltip
               spec={{
@@ -547,75 +534,90 @@ export function CpuCoresPage({
                   "Вычисляет дельты времени Idle, User, Kernel и DPC по каждому логическому потоку в реальном времени."
                 ),
                 apiOrKey: "ntdll.dll!NtQuerySystemInformation(SystemProcessorPerformanceInformation = 8)",
-                safetyNote: t("Standard read-only NT performance counter query.", "Стандартный user-mode запрос производительности NT."),
+                safetyNote: t(
+                  "Standard read-only NT performance counter query.",
+                  "Стандартный user-mode запрос производительности NT."
+                ),
               }}
             />
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-semibold font-mono tabular-nums text-zinc-100">
+          <div className="mt-1.5 flex items-baseline justify-between gap-2">
+            <span className="text-xl font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
               {usage ? `${usage.total_usage_pct.toFixed(1)}%` : "0.0%"}
             </span>
-            <span className="text-xs font-mono text-emerald-400">
+            <span className="text-xs font-mono tabular-nums text-[var(--accent-text)]">
               DPC {usage ? `${usage.avg_dpc_pct.toFixed(2)}%` : "0.00%"}
             </span>
           </div>
-          <div className="mt-2 h-1.5 w-full rounded-full bg-zinc-800 overflow-hidden">
+          <div className="mt-2 h-1.5 w-full rounded-full bg-[var(--bg-inset)] overflow-hidden">
             <div
-              className="h-full bg-blue-400 transition-all duration-300"
+              className="h-full bg-[var(--accent)] transition-[width] duration-200"
               style={{ width: `${Math.min(100, usage?.total_usage_pct ?? 0)}%` }}
             />
           </div>
-          {dpcHistory.length >= 2 && (() => {
-            const peak = Math.max(0.5, ...dpcHistory);
-            const pts = dpcHistory
-              .map((v, idx) => {
-                const x = (idx / Math.max(1, dpcHistory.length - 1)) * 120;
-                const y = 22 - Math.min(1, v / peak) * 19;
-                return `${x.toFixed(1)},${y.toFixed(1)}`;
-              })
-              .join(" ");
-            const hi = hoveredDpcIdx !== null && hoveredDpcIdx < dpcHistory.length ? hoveredDpcIdx : null;
-            const hiX = hi !== null ? (hi / Math.max(1, dpcHistory.length - 1)) * 120 : 0;
-            const hiY = hi !== null ? 22 - Math.min(1, dpcHistory[hi] / peak) * 19 : 0;
-            return (
-              <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex items-center justify-between gap-2">
-                <span className="text-[10px] font-mono text-zinc-500 tabular-nums">
-                  {hi !== null
-                    ? `-${dpcHistory.length - 1 - hi}s · ${dpcHistory[hi].toFixed(2)}%`
-                    : `${t("60s DPC", "DPC 60с")} · Peak ${Math.max(...dpcHistory).toFixed(2)}%`}
-                </span>
-                <svg
-                  viewBox="0 0 120 24"
-                  className="w-28 h-5 overflow-visible cursor-crosshair"
-                  onMouseMove={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const rel = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-                    setHoveredDpcIdx(Math.round(rel * (dpcHistory.length - 1)));
-                  }}
-                  onMouseLeave={() => setHoveredDpcIdx(null)}
-                >
-                  <polyline
-                    fill="none"
-                    stroke="#34d399"
-                    strokeWidth="1.5"
-                    strokeLinejoin="round"
-                    strokeLinecap="round"
-                    points={pts}
-                  />
-                  {hi !== null && (
-                    <>
-                      <line x1={hiX} x2={hiX} y1={0} y2={24} stroke="rgba(255,255,255,0.25)" strokeWidth="0.8" />
-                      <circle cx={hiX} cy={hiY} r="2.2" fill="#34d399" />
-                    </>
-                  )}
-                </svg>
-              </div>
-            );
-          })()}
-        </div>
+          {dpcHistory.length >= 2 &&
+            (() => {
+              const peak = Math.max(0.5, ...dpcHistory);
+              const pts = dpcHistory
+                .map((v, idx) => {
+                  const x = (idx / Math.max(1, dpcHistory.length - 1)) * 120;
+                  const y = 22 - Math.min(1, v / peak) * 19;
+                  return `${x.toFixed(1)},${y.toFixed(1)}`;
+                })
+                .join(" ");
+              const hi =
+                hoveredDpcIdx !== null && hoveredDpcIdx < dpcHistory.length ? hoveredDpcIdx : null;
+              const hiX = hi !== null ? (hi / Math.max(1, dpcHistory.length - 1)) * 120 : 0;
+              const hiY = hi !== null ? 22 - Math.min(1, dpcHistory[hi] / peak) * 19 : 0;
+              return (
+                <div className="mt-2 pt-2 border-t border-[var(--border-subtle)] flex items-center justify-between gap-2">
+                  <span className="text-[10.5px] font-mono text-[var(--fg-muted)] tabular-nums truncate">
+                    {hi !== null
+                      ? `-${dpcHistory.length - 1 - hi}s · ${dpcHistory[hi].toFixed(2)}%`
+                      : `${t("60s DPC", "DPC 60с")} · Peak ${Math.max(...dpcHistory).toFixed(2)}%`}
+                  </span>
+                  <svg
+                    viewBox="0 0 120 24"
+                    className="w-24 h-5 overflow-visible cursor-crosshair shrink-0"
+                    onMouseMove={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const rel = Math.max(
+                        0,
+                        Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+                      );
+                      setHoveredDpcIdx(Math.round(rel * (dpcHistory.length - 1)));
+                    }}
+                    onMouseLeave={() => setHoveredDpcIdx(null)}
+                  >
+                    <polyline
+                      fill="none"
+                      stroke="var(--accent)"
+                      strokeWidth="1.5"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                      points={pts}
+                    />
+                    {hi !== null && (
+                      <>
+                        <line
+                          x1={hiX}
+                          x2={hiX}
+                          y1={0}
+                          y2={24}
+                          stroke="var(--border-strong)"
+                          strokeWidth="0.9"
+                        />
+                        <circle cx={hiX} cy={hiY} r="2.2" fill="var(--accent)" />
+                      </>
+                    )}
+                  </svg>
+                </div>
+              );
+            })()}
+        </Card>
 
-        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between text-xs text-zinc-400">
+        <Card padding="md" className="flex flex-col justify-between min-w-0">
+          <div className="flex items-center justify-between text-xs text-[var(--fg-secondary)]">
             <span>Process Watchdog</span>
             <TechInfoTooltip
               spec={{
@@ -626,924 +628,901 @@ export function CpuCoresPage({
                 ),
                 apiOrKey:
                   "kernel32.dll!SetProcessDefaultCpuSets + SetProcessAffinityMask + SetPriorityClass",
-                safetyNote: t("User-mode scheduling only; respects Dry-Run mode.", "Планирование только в user-mode; учитывает режим Dry-Run."),
+                safetyNote: t(
+                  "User-mode scheduling only; respects Dry-Run mode.",
+                  "Планирование только в user-mode; учитывает режим Dry-Run."
+                ),
               }}
             />
           </div>
-          <div className="mt-2 flex items-center justify-between">
-            <span className="text-sm font-medium text-zinc-200">
-              {t("Active rules:", "Правил активно:")} {watchdog?.rules.filter((r) => r.enabled).length ?? 0}
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-[var(--fg-primary)]">
+              {t("Active rules:", "Правил:")}{" "}
+              <span className="font-mono tabular-nums">{activeRulesCount}</span>
             </span>
-            <button
-              type="button"
+            <Button
+              variant={watchdog?.watchdog_enabled ? "success" : "secondary"}
+              size="xs"
               onClick={() => onToggleWatchdog(!(watchdog?.watchdog_enabled ?? false))}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
-                watchdog?.watchdog_enabled
-                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                  : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600"
-              }`}
             >
               {watchdog?.watchdog_enabled ? t("Daemon ON", "Демон ВКЛ") : t("Daemon OFF", "Демон ВЫКЛ")}
-            </button>
+            </Button>
           </div>
-          <div className="mt-1 text-[11px] text-zinc-500 truncate">
+          <div className="mt-1.5 text-[11px] text-[var(--fg-muted)] truncate">
             {watchdog?.active_gaming_rule_match
-              ? t(`Active game: ${watchdog.active_gaming_rule_match}`, `Активная игра: ${watchdog.active_gaming_rule_match}`)
-              : t("Watching for rule-matched games", "Ожидание запущенных игр из правил")}
+              ? t(
+                  `Active game: ${watchdog.active_gaming_rule_match}`,
+                  `Активная игра: ${watchdog.active_gaming_rule_match}`
+                )
+              : t("Watching for rule-matched games", "Ожидание игр из списка правил")}
           </div>
-        </div>
+        </Card>
       </div>
 
-      <AnimatedBanner show={Boolean(feedback)} tone="blue" className="flex items-center justify-between">
-        <span className="font-mono">{feedback}</span>
+      <AnimatedBanner show={Boolean(feedback)} tone="emerald" className="flex items-center justify-between gap-3">
+        <span className="font-mono truncate">{feedback}</span>
         <button
           type="button"
           onClick={() => setFeedback(null)}
-          className="text-blue-300 hover:text-white text-[11px]"
+          className="text-[11px] underline shrink-0"
         >
           {t("Hide", "Скрыть")}
         </button>
       </AnimatedBanner>
 
-      {/* Core Matrix grouped by CCD / L3 Cache Domain + Core Inspector */}
-      <div className="grid grid-cols-1 xl:grid-cols-3 gap-5">
-        <div className="xl:col-span-2 space-y-4">
-          {(topology?.ccd_domains ?? []).map((ccd) => {
-            const ccdCores = ccd.core_indices
-              .map((idx) => coreByIndex.get(idx))
-              .filter((c): c is PhysicalCoreInfo => Boolean(c));
+      {/* Sub-tabs: Topology & Core Matrix vs Watchdog & Games */}
+      <Tabs value={subTab} onValueChange={setSubTab}>
+        <Tabs.List ariaLabel={t("CPU sections", "Разделы CPU")}>
+          <Tabs.Trigger
+            value="topology"
+            icon={<Layers className="h-3.5 w-3.5" strokeWidth={1.65} />}
+            badge={topology?.physical_cores_count ?? 0}
+          >
+            {t("Topology & Core Matrix", "Топология и ядра")}
+          </Tabs.Trigger>
+          <Tabs.Trigger
+            value="watchdog"
+            icon={<Gamepad2 className="h-3.5 w-3.5" strokeWidth={1.65} />}
+            badge={watchdog?.rules.length ?? 0}
+          >
+            {t("Watchdog Rules & Games", "Watchdog и игры")}
+          </Tabs.Trigger>
+        </Tabs.List>
 
-            return (
-              <div
-                key={ccd.id}
-                className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 space-y-3"
-              >
-                <div className="flex items-center justify-between flex-wrap gap-2">
-                  <div className="flex items-center gap-2">
-                    <Layers className="h-4 w-4 text-blue-400" />
-                    <span className="text-sm font-semibold text-zinc-100">
-                      {t(`CCD / L3 Domain #${ccd.id}`, `CCD / L3 Домен #${ccd.id}`)}
-                    </span>
-                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                      L3: {(ccd.l3_cache_kb / 1024).toFixed(0)} {t(`MB (${ccdCores.length} cores)`, `МБ (${ccdCores.length} ядер)`)}
-                    </span>
-                    {ccd.is_vcache && (
-                      <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/35">
-                        3D V-Cache
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-3 text-[11px] text-zinc-400">
-                    <span className="inline-flex items-center gap-1">
-                      <span className="h-2 w-2 rounded-full bg-amber-400" /> {t("Golden Core", "Золотое ядро")}
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="h-2 w-2 rounded-full bg-blue-400" /> P-Core
-                    </span>
-                    {topology?.is_hybrid && (
-                      <span className="inline-flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-full bg-zinc-500" /> E-Core
-                      </span>
-                    )}
-                  </div>
-                </div>
+        <Tabs.Panel value="topology">
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
+            <div className="xl:col-span-2 space-y-4">
+              {(topology?.ccd_domains ?? []).length === 0 ? (
+                <EmptyState
+                  icon={<Cpu className="h-5 w-5" strokeWidth={1.65} aria-hidden="true" />}
+                  title={t("No CPU topology data available", "Данные о топологии CPU пока недоступны")}
+                  description={t(
+                    "Launch the desktop application to read live CCD / L3 cache domains and CPPC2 core rankings.",
+                    "Запустите настольное приложение для чтения живой топологии CCD / L3 и рангов CPPC2."
+                  )}
+                />
+              ) : (
+                (topology?.ccd_domains ?? []).map((ccd) => {
+                  const ccdCores = ccd.core_indices
+                    .map((idx) => coreByIndex.get(idx))
+                    .filter((c): c is PhysicalCoreInfo => Boolean(c));
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                  {ccdCores.map((core) => {
-                    const isSelected = activeCore?.core_index === core.core_index;
-                    return (
-                      <motion.button
-                        key={core.core_index}
-                        type="button"
-                        whileHover={{ y: -2 }}
-                        whileTap={{ scale: 0.97 }}
-                        transition={APEX_SPRING}
-                        onClick={() => setSelectedCoreIndex(core.core_index)}
-                        className={`text-left rounded-xl border p-3 transition ${
-                          core.is_golden
-                            ? isSelected
-                              ? "border-amber-400 bg-amber-500/12 shadow-[0_0_20px_rgba(245,158,11,0.18)]"
-                              : "border-amber-500/45 bg-amber-500/[0.06] hover:border-amber-400/80"
-                            : isSelected
-                              ? "border-blue-400 bg-blue-500/10"
-                              : "border-white/[0.08] bg-[#0b0c10] hover:border-zinc-700"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-xs font-semibold font-mono text-zinc-100">
-                            {t(
-                              `Core #${core.display_index ?? core.core_index}`,
-                              `Ядро #${core.display_index ?? core.core_index}`
-                            )}
+                  return (
+                    <Card key={ccd.id} padding="md" className="space-y-3">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Layers className="h-4 w-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
+                          <h3 className="apex-card-title text-sm text-[var(--fg-primary)]">
+                            {t(`CCD / L3 Domain #${ccd.id}`, `CCD / L3 Домен #${ccd.id}`)}
+                          </h3>
+                          <Badge mono>
+                            L3: {(ccd.l3_cache_kb / 1024).toFixed(0)}{" "}
+                            {t(`MB (${ccdCores.length}C)`, `МБ (${ccdCores.length}Я)`)}
+                          </Badge>
+                          {ccd.is_vcache && (
+                            <Badge tone="vcache" mono>
+                              3D V-Cache
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3 text-[11px] text-[var(--fg-muted)]">
+                          <span className="inline-flex items-center gap-1">
+                            <span className="h-2 w-2 rounded-full bg-[var(--status-warn)]" />
+                            {t("Golden", "Золотое")}
                           </span>
-                          {core.is_golden ? (
-                            <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                              <Crown className="h-2.5 w-2.5" />
-                              {t(`Top #${core.golden_rank}`, `Топ #${core.golden_rank}`)}
+                          <span className="inline-flex items-center gap-1">
+                            <span className="h-2 w-2 rounded-full bg-[var(--series-blue)]" />
+                            P-Core
+                          </span>
+                          {topology?.is_hybrid && (
+                            <span className="inline-flex items-center gap-1">
+                              <span className="h-2 w-2 rounded-full bg-[var(--status-idle)]" />
+                              E-Core
                             </span>
-                          ) : (
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-mono ${
-                                core.core_kind === "p_core"
-                                  ? "bg-blue-500/15 text-blue-300"
-                                  : "bg-zinc-800 text-zinc-400"
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                        {ccdCores.map((core) => {
+                          const isSelected = activeCore?.core_index === core.core_index;
+                          return (
+                            <button
+                              key={core.core_index}
+                              type="button"
+                              onClick={() => setSelectedCoreIndex(core.core_index)}
+                              className={`text-left rounded-lg border p-3 min-w-0 ${
+                                isSelected
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                                  : core.is_golden
+                                    ? "border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] hover:border-[var(--status-warn)]"
+                                    : "border-[var(--border-default)] bg-[var(--bg-inset)] hover:border-[var(--border-strong)]"
                               }`}
                             >
-                              {core.core_kind === "p_core" ? "P-Core" : "E-Core"}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="mt-1.5 flex items-center justify-between text-[10.5px] font-mono text-zinc-400">
-                          <span>CPPC #{core.cppc_rank}</span>
-                          <span>Sched {core.scheduling_class}</span>
-                        </div>
-
-                        <div className="mt-2.5 space-y-1.5">
-                          {core.threads.map((th) => {
-                            const sample = usageByLogical.get(th.logical_index);
-                            const pct = sample?.usage ?? 0;
-                            return (
-                              <div key={th.logical_index} className="space-y-0.5">
-                                <div className="flex items-center justify-between text-[10px] font-mono">
-                                  <span className="text-zinc-300">
-                                    CPU {th.logical_index}{" "}
-                                    <span className="text-zinc-500">
-                                      {th.is_smt ? "(SMT)" : t("(Phys)", "(Физ)")}
-                                    </span>
-                                  </span>
-                                  <span className="tabular-nums text-zinc-300">
-                                    {pct.toFixed(0)}%
-                                  </span>
-                                </div>
-                                <div className="h-1.5 w-full rounded-full bg-zinc-800/90 overflow-hidden">
-                                  <div
-                                    className={`h-full transition-all duration-300 ${
-                                      core.is_golden
-                                        ? "bg-amber-400"
-                                        : th.is_smt
-                                          ? "bg-indigo-400/80"
-                                          : "bg-emerald-400"
-                                    }`}
-                                    style={{ width: `${Math.min(100, pct)}%` }}
-                                  />
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </motion.button>
-                    );
-                  })}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Selected Core Inspector */}
-        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-4 flex flex-col justify-between">
-          <AnimatePresence mode="wait" initial={false}>
-            {activeCore ? (
-              <motion.div
-                key={activeCore.core_index}
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.16, ease: APEX_EASE }}
-                className="space-y-4"
-              >
-                <div className="flex items-center justify-between border-b border-white/[0.08] pb-3">
-                  <div>
-                    <div className="text-[11px] uppercase tracking-wider text-zinc-500">
-                      {t("Core Inspector", "Инспектор ядра")}
-                    </div>
-                    <h3 className="text-base font-semibold text-zinc-100 mt-0.5">
-                      {t(
-                        `Physical Core #${activeCore.display_index ?? activeCore.core_index}`,
-                        `Физическое ядро #${activeCore.display_index ?? activeCore.core_index}`
-                      )}
-                    </h3>
-                  </div>
-                  {activeCore.is_golden && (
-                    <span className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 border border-amber-500/40 px-2.5 py-1 text-xs font-semibold text-amber-300">
-                      <Sparkles className="h-3.5 w-3.5" />
-                      {t(`Golden #${activeCore.golden_rank}`, `Золотое #${activeCore.golden_rank}`)}
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5 text-xs">
-                  <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-2.5">
-                    <div className="text-zinc-500 text-[11px]">{t("CPPC Rank", "Ранг CPPC")}</div>
-                    <div className="font-mono font-semibold text-zinc-100 mt-0.5">
-                      #{activeCore.cppc_rank} {t("of", "из")} {topology?.physical_cores_count}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-2.5">
-                    <div className="text-zinc-500 text-[11px]">{t("Sched / Eff Class", "Sched / Eff класс")}</div>
-                    <div className="font-mono font-semibold text-zinc-100 mt-0.5">
-                      {activeCore.scheduling_class} / {activeCore.efficiency_class}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-2.5">
-                    <div className="text-zinc-500 text-[11px]">{t("L1 / L2 Cache", "Кэш L1 / L2")}</div>
-                    <div className="font-mono font-semibold text-zinc-100 mt-0.5">
-                      {activeCore.l1_cache_kb} {t("KB", "КБ")} / {activeCore.l2_cache_kb} {t("KB", "КБ")}
-                    </div>
-                  </div>
-                  <div className="rounded-lg bg-[#0b0c10] border border-white/[0.08] p-2.5">
-                    <div className="text-zinc-500 text-[11px]">{t("L3 Domain / NUMA", "L3 Домен / NUMA")}</div>
-                    <div className="font-mono font-semibold text-zinc-100 mt-0.5">
-                      CCD {activeCore.ccd_index} · NUMA {activeCore.numa_node_index}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <div className="text-xs font-medium text-zinc-300">
-                    {t("Threads & CpuSet ID", "Потоки и CpuSet ID")}
-                  </div>
-                  {activeCore.threads.map((th) => {
-                    const sample = usageByLogical.get(th.logical_index);
-                    return (
-                      <div
-                        key={th.logical_index}
-                        className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-3 py-2 flex items-center justify-between text-xs font-mono"
-                      >
-                        <div>
-                          <span className="text-zinc-100">CPU {th.logical_index}</span>
-                          <span className="ml-2 text-zinc-500">
-                            {th.is_smt ? t("SMT Thread", "SMT-поток") : t("Physical Thread", "Физический поток")}
-                          </span>
-                        </div>
-                        <div className="text-right">
-                          <div className="text-zinc-200">
-                            CpuSet 0x{th.cpu_set_id.toString(16).toUpperCase()}
-                          </div>
-                          <div className="text-[10.5px] text-emerald-400">
-                            {t("Load", "Нагр.")} {(sample?.usage ?? 0).toFixed(1)}% · DPC{" "}
-                            {(sample?.dpc ?? 0).toFixed(2)}%
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </motion.div>
-            ) : (
-              <div className="text-xs text-zinc-500">
-                {t("Select a core on the left to inspect.", "Выберите ядро слева для инспекции.")}
-              </div>
-            )}
-          </AnimatePresence>
-
-          <div className="mt-4 pt-3 border-t border-white/[0.08] text-[11px] text-zinc-400 leading-relaxed">
-            <strong className="text-zinc-200">{t("Tip:", "Совет:")}</strong>{" "}
-            {t(
-              "avoid routing GPU interrupts to ",
-              "не направляйте прерывания GPU на "
-            )}
-            <code className="text-amber-300">CPU 0</code>.{" "}
-            {t(
-              "Pin games to Physical/Golden Cores and offload Discord / browsers to tail threads.",
-              "Используйте «Золотые ядра» для игр и выносите Discord / браузер на хвостовые потоки."
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Saved Watchdog Rules (with icons) + Spacious Games & Apps Scanner */}
-      <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
-        {/* Left Column: Added / Saved Rules + Custom Rule Form */}
-        <div className="xl:col-span-2 rounded-xl border border-white/[0.08] bg-[#101116] p-4 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h3 className="text-sm font-semibold text-zinc-100">
-                {t("Added Rules (Watchdog)", "Добавленные правила")}
-              </h3>
-              <p className="text-xs text-zinc-400">
-                {t(
-                  "Active rules applied automatically when processes start",
-                  "Активные правила, применяемые автоматически при запуске"
-                )}
-              </p>
-            </div>
-            <span className="px-2 py-0.5 rounded bg-white/[0.06] text-[11px] font-mono text-zinc-300">
-              {watchdog?.rules.length ?? 0}
-            </span>
-          </div>
-
-          {/* Saved Rules List with Native Icons */}
-          <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-            {(watchdog?.rules ?? []).length === 0 ? (
-              <div className="text-xs text-zinc-500 text-center py-5 border border-dashed border-white/[0.08] rounded-lg">
-                {t(
-                  "No rules yet — choose any game or app on the right.",
-                  "Правил пока нет — выберите игру или программу справа."
-                )}
-              </div>
-            ) : (
-              <AnimatePresence initial={false}>
-                {watchdog?.rules.map((rule) => {
-                  const iconUrl = iconByExe.get(rule.exe_name.toLowerCase());
-                  return (
-                    <motion.div
-                      key={rule.id}
-                      layout
-                      initial={{ opacity: 0, y: 6, scale: 0.98 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, x: -16, scale: 0.97 }}
-                      transition={APEX_SPRING}
-                      className={`rounded-lg border p-2.5 flex items-center justify-between gap-2.5 transition-opacity ${
-                        rule.enabled
-                          ? "border-white/[0.08] bg-[#0b0c10]"
-                          : "border-white/[0.05] bg-[#0b0c10]/60 opacity-60"
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="h-7 w-7 rounded-md bg-[#090A0D] border border-white/[0.08] flex items-center justify-center shrink-0 overflow-hidden">
-                          {iconUrl ? (
-                            <img
-                              src={iconUrl}
-                              alt={rule.exe_name}
-                              className="h-5 w-5 object-contain"
-                            />
-                          ) : rule.trigger_gaming_timer ? (
-                            <Gamepad2 className="h-3.5 w-3.5 text-blue-400" />
-                          ) : (
-                            <AppWindow className="h-3.5 w-3.5 text-zinc-400" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-xs font-mono font-semibold text-zinc-100 truncate">
-                              {rule.exe_name}
-                            </span>
-                            {rule.timer_ms_override != null ? (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono shrink-0">
-                                {rule.timer_ms_override.toFixed(1)}ms
-                              </span>
-                            ) : (
-                              rule.trigger_gaming_timer && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 shrink-0">
-                                  {t("0.5ms", "0.5мс")}
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-xs font-semibold font-mono text-[var(--fg-primary)]">
+                                  {t(
+                                    `Core #${core.display_index ?? core.core_index}`,
+                                    `Ядро #${core.display_index ?? core.core_index}`
+                                  )}
                                 </span>
-                              )
-                            )}
-                            {rule.power_plan_override === "high" && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 shrink-0">
-                                High Perf
-                              </span>
-                            )}
-                            {rule.power_plan_override === "keep" && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-700/60 text-zinc-300 shrink-0">
-                                {t("OS Plan", "План ОС")}
-                              </span>
-                            )}
-                            {rule.offload_background === false && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 shrink-0">
-                                {t("No Offload", "Без разгр.")}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-zinc-400 truncate">
-                            {formatPreset(rule.preset, isEn)}
-                          </div>
-                          {rule.last_applied && (
-                            <div className="text-[10px] font-mono text-emerald-400 mt-0.5">
-                              {t("Applied:", "Применено:")} {rule.last_applied} (PID {rule.last_pid})
-                            </div>
-                          )}
-                        </div>
+                                {core.is_golden ? (
+                                  <Badge tone="warn" mono className="px-1.5 py-0 text-[10px]">
+                                    <Crown className="h-2.5 w-2.5" aria-hidden="true" />
+                                    #{core.golden_rank}
+                                  </Badge>
+                                ) : (
+                                  <Badge
+                                    tone={core.core_kind === "p_core" ? "info" : "neutral"}
+                                    mono
+                                    className="px-1.5 py-0 text-[10px]"
+                                  >
+                                    {core.core_kind === "p_core" ? "P" : "E"}
+                                  </Badge>
+                                )}
+                              </div>
+
+                              <div className="mt-1.5 flex items-center justify-between text-[10.5px] font-mono text-[var(--fg-muted)]">
+                                <span>CPPC #{core.cppc_rank}</span>
+                                <span>Sched {core.scheduling_class}</span>
+                              </div>
+
+                              <div className="mt-2.5 space-y-1.5">
+                                {core.threads.map((th) => {
+                                  const sample = usageByLogical.get(th.logical_index);
+                                  const pct = sample?.usage ?? 0;
+                                  return (
+                                    <div key={th.logical_index} className="space-y-0.5">
+                                      <div className="flex items-center justify-between text-[10.5px] font-mono tabular-nums">
+                                        <span className="text-[var(--fg-secondary)]">
+                                          CPU {th.logical_index}{" "}
+                                          <span className="text-[var(--fg-muted)]">
+                                            {th.is_smt ? "(SMT)" : t("(Phys)", "(Физ)")}
+                                          </span>
+                                        </span>
+                                        <span className="text-[var(--fg-primary)]">
+                                          {pct.toFixed(0)}%
+                                        </span>
+                                      </div>
+                                      <div className="h-1.5 w-full rounded-full bg-[var(--bg-surface)] overflow-hidden">
+                                        <div
+                                          className={`h-full transition-[width] duration-200 ${
+                                            core.is_golden
+                                              ? "bg-[var(--status-warn)]"
+                                              : th.is_smt
+                                                ? "bg-[var(--series-blue)]"
+                                                : "bg-[var(--accent)]"
+                                          }`}
+                                          style={{ width: `${Math.min(100, pct)}%` }}
+                                        />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </button>
+                          );
+                        })}
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <ToggleSwitch
-                          checked={rule.enabled}
-                          onChange={(next) => {
-                            void onSaveRule({ ...rule, enabled: next }).catch((err) =>
-                              setFeedback(
-                                t(
-                                  `Failed to update rule: ${String(err)}`,
-                                  `Ошибка обновления правила: ${String(err)}`
-                                )
-                              )
-                            );
-                          }}
-                          accent="emerald"
-                          ariaLabel={t(
-                            `Toggle rule ${rule.exe_name}`,
-                            `Переключить правило ${rule.exe_name}`
-                          )}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => loadRuleIntoForm(rule)}
-                          aria-label={t(`Edit rule ${rule.exe_name}`, `Редактировать правило ${rule.exe_name}`)}
-                          className="p-1.5 rounded text-zinc-500 hover:text-blue-300 hover:bg-blue-500/10"
-                          title={t("Edit rule", "Редактировать правило")}
-                        >
-                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteRule(rule.id)}
-                          aria-label={t(`Delete rule ${rule.exe_name}`, `Удалить правило ${rule.exe_name}`)}
-                          className="p-1.5 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10"
-                          title={t("Delete rule", "Удалить правило")}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </motion.div>
+                    </Card>
                   );
-                })}
-              </AnimatePresence>
-            )}
-          </div>
-
-          <form
-            onSubmit={handleAddRule}
-            className="space-y-3 border border-white/[0.08] rounded-lg p-3 bg-[#0b0c10]"
-          >
-            <div className="text-[11px] font-medium text-zinc-300">
-              {t("Manual / Custom Mask Rule", "Ручное правило / своя маска")}
-            </div>
-            <div>
-              <label htmlFor="watchdog-exe-input" className="block text-[11px] text-zinc-400 mb-1">
-                {t("Executable (.exe)", "Исполняемый файл (.exe)")}
-              </label>
-              <input
-                id="watchdog-exe-input"
-                type="text"
-                value={exeInput}
-                onChange={(e) => setExeInput(e.target.value)}
-                placeholder={t("e.g. cs2.exe, discord.exe", "например cs2.exe, discord.exe")}
-                className="w-full rounded-lg border border-zinc-700 bg-[#090A0D] px-3 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="watchdog-preset-select" className="block text-[11px] text-zinc-400 mb-1">
-                {t("Scheduling Preset", "Пресет планирования")}
-              </label>
-              <select
-                id="watchdog-preset-select"
-                value={presetType}
-                onChange={(e) => setPresetType(e.target.value as WatchdogPreset["type"])}
-                className="w-full rounded-lg border border-zinc-700 bg-[#090A0D] px-3 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
-              >
-                <option value="pure_physical">
-                  {t("Pure Physical (no SMT) · High Priority", "Pure Physical (без SMT) · High Priority")}
-                </option>
-                {topology?.has_vcache_ccd && (
-                  <option value="vcache_ccd">
-                    {t("3D V-Cache CCD · High Priority", "3D V-Cache CCD · High Priority")}
-                  </option>
-                )}
-                <option value="all_p_cores">
-                  {t("All P-Cores · SMT ON · High Priority", "Все P-ядра · SMT ВКЛ · High Priority")}
-                </option>
-                <option value="golden_cores">
-                  {t("Golden Cores (CPPC Top-N) · High", "Golden Cores (CPPC Топ-N) · High")}
-                </option>
-                <option value="background_offload">
-                  {t("Background Offload (E-Cores / tail)", "Фоновая разгрузка (E-Cores / хвост)")}
-                </option>
-                <option value="custom">{t("Custom thread mask", "Своя маска потоков")}</option>
-              </select>
-            </div>
-
-            {presetType === "golden_cores" && (
-              <div className="flex items-center justify-between text-xs">
-                <label htmlFor="watchdog-golden-topn" className="text-zinc-400">
-                  {t("Top Golden P-Cores:", "Топ Golden P-Cores:")}
-                </label>
-                <input
-                  id="watchdog-golden-topn"
-                  type="number"
-                  min={1}
-                  max={topology?.p_core_count ?? 8}
-                  value={goldenTopNDraft}
-                  onChange={(e) => setGoldenTopNDraft(e.target.value)}
-                  onBlur={() => {
-                    const maxP = topology?.p_core_count ?? 8;
-                    const clamped = Math.max(1, Math.min(maxP, parseInt(goldenTopNDraft, 10) || 2));
-                    setGoldenTopNDraft(String(clamped));
-                  }}
-                  className="w-20 rounded border border-zinc-700 bg-[#090A0D] px-2 py-1 text-xs font-mono text-zinc-100"
-                />
-              </div>
-            )}
-
-            {presetType === "custom" && (
-              <div className="space-y-2">
-                <div className="flex flex-wrap gap-1">
-                  {Array.from({ length: topology?.logical_threads_count ?? 8 }).map((_, idx) => {
-                    const active = customThreads.includes(idx);
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => toggleCustomThread(idx)}
-                        className={`px-2 py-0.5 rounded text-[10.5px] font-mono border ${
-                          active
-                            ? "border-blue-500 bg-blue-500/20 text-blue-200"
-                            : "border-white/[0.08] bg-zinc-900 text-zinc-500"
-                        }`}
-                      >
-                        {idx}
-                      </button>
-                    );
-                  })}
-                </div>
-                <select
-                  aria-label={t("Custom process priority", "Приоритет процесса")}
-                  value={customPriority}
-                  onChange={(e) => setCustomPriority(e.target.value as ProcessPriority)}
-                  className="w-full rounded border border-zinc-700 bg-[#090A0D] px-2 py-1 text-xs text-zinc-200"
-                >
-                  <option value="high">High</option>
-                  <option value="above_normal">Above Normal</option>
-                  <option value="normal">Normal</option>
-                  <option value="below_normal">Below Normal</option>
-                  <option value="idle">Idle</option>
-                </select>
-              </div>
-            )}
-
-            <div className="flex items-center justify-between text-xs text-zinc-300">
-              <span>{t("Auto 0.5 ms timer on launch", "Авто-таймер 0.5 мс при запуске процесса")}</span>
-              <ToggleSwitch
-                checked={triggerTimer}
-                onChange={setTriggerTimer}
-                accent="blue"
-                ariaLabel={t("Auto 0.5 ms timer on launch", "Авто-таймер 0.5 мс при запуске процесса")}
-              />
-            </div>
-
-            <div className="grid grid-cols-3 gap-1.5 pt-1">
-              <select
-                value={timerOverrideDraft}
-                onChange={(e) => setTimerOverrideDraft(e.target.value as "" | "0.5" | "1.0")}
-                aria-label={t("Per-game timer override", "Таймер для игры")}
-                className="rounded border border-zinc-700 bg-[#090A0D] px-1.5 py-1 text-[10.5px] text-zinc-200 focus:border-blue-500 focus:outline-none"
-              >
-                <option value="">{t("Timer: Default", "Таймер: авто")}</option>
-                <option value="0.5">0.5 ms</option>
-                <option value="1.0">1.0 ms</option>
-              </select>
-              <select
-                value={powerOverride}
-                onChange={(e) => setPowerOverride(e.target.value as "" | "high" | "keep")}
-                aria-label={t("Per-game power plan override", "Питание для игры")}
-                className="rounded border border-zinc-700 bg-[#090A0D] px-1.5 py-1 text-[10.5px] text-zinc-200 focus:border-blue-500 focus:outline-none"
-              >
-                <option value="">{t("Plan: Default", "План: авто")}</option>
-                <option value="high">High Perf</option>
-                <option value="keep">{t("Keep OS Plan", "План ОС")}</option>
-              </select>
-              <select
-                value={offloadOverride}
-                onChange={(e) => setOffloadOverride(e.target.value as "" | "on" | "off")}
-                aria-label={t("Per-game background offload", "Разгрузка фона")}
-                className="rounded border border-zinc-700 bg-[#090A0D] px-1.5 py-1 text-[10.5px] text-zinc-200 focus:border-blue-500 focus:outline-none"
-              >
-                <option value="">{t("Offload: Auto", "Фон: авто")}</option>
-                <option value="on">{t("Offload ON", "Фон ВКЛ")}</option>
-                <option value="off">{t("No Offload", "Без разгр.")}</option>
-              </select>
-            </div>
-
-            <button
-              type="submit"
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-500/20 border border-blue-500/40 px-3 py-1.5 text-xs font-semibold text-blue-200 hover:bg-blue-500/30"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>{t("Save Rule", "Сохранить правило")}</span>
-            </button>
-          </form>
-        </div>
-
-        {/* Right Column: Spacious Games & Running Apps Picker with Icons + Search + Filters */}
-        <div className="xl:col-span-3 rounded-xl border border-white/[0.08] bg-[#101116] p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-sm font-semibold text-zinc-100">
-                {t("Games & Applications", "Игры и приложения")}
-              </h3>
-              <p className="text-xs text-zinc-400">
-                {t(
-                  "Installed Steam/Epic/Riot titles & live user apps with native icons — pick a preset or apply live",
-                  "Игры Steam/Epic/Riot и запущенные программы с иконками — выбор режима в 1 клик"
-                )}
-              </p>
-            </div>
-            <button
-              type="button"
-              disabled={scanningGames}
-              onClick={() => void handleScanLibraries(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:border-blue-500/45 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${scanningGames ? "animate-spin" : ""}`} />
-              <span>{scanningGames ? t("Scanning...", "Поиск...") : t("Refresh", "Обновить")}</span>
-            </button>
-          </div>
-
-          {/* Search Input + Quick Filter Pills */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="relative flex-1 min-w-[200px]">
-              <Search className="h-3.5 w-3.5 text-zinc-500 absolute left-3 top-2" aria-hidden="true" />
-              <input
-                type="text"
-                aria-label={t("Search games and applications", "Поиск игр и приложений")}
-                value={appFilter}
-                onChange={(e) => setAppFilter(e.target.value)}
-                placeholder={t(
-                  "Search by name, .exe, or PID...",
-                  "Поиск по названию, .exe или PID..."
-                )}
-                className="w-full rounded-lg border border-zinc-700 bg-[#090A0D] pl-8 pr-8 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-blue-500 focus:outline-none"
-              />
-              {appFilter && (
-                <button
-                  type="button"
-                  onClick={() => setAppFilter("")}
-                  aria-label={t("Clear search", "Очистить поиск")}
-                  className="absolute right-2.5 top-2 text-zinc-500 hover:text-zinc-200"
-                  title={t("Clear search", "Очистить поиск")}
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+                })
               )}
             </div>
 
-            <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-[#090A0D] p-0.5 text-[11px]">
-              {(
-                [
-                  { id: "all", label: t("All", "Все"), count: appCounts.all },
-                  { id: "games", label: t("Games", "Игры"), count: appCounts.games },
-                  { id: "running", label: t("Running", "Активные"), count: appCounts.running },
-                  { id: "added", label: t("Added", "В списке"), count: appCounts.added },
-                ] as const
-              ).map((tab) => {
-                const active = appTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setAppTab(tab.id)}
-                    className={`relative px-2.5 py-1 rounded-md transition-colors flex items-center gap-1.5 ${
-                      active ? "text-zinc-100 font-semibold" : "text-zinc-500 hover:text-zinc-300"
-                    }`}
+            {/* Selected Core Inspector */}
+            <Card padding="md" className="flex flex-col justify-between">
+              <AnimatePresence mode="wait" initial={false}>
+                {activeCore ? (
+                  <motion.div
+                    key={activeCore.core_index}
+                    initial={{ opacity: 0, y: 4 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -4 }}
+                    transition={{ duration: 0.13, ease: APEX_EASE }}
+                    className="space-y-4"
                   >
-                    {active && (
-                      <motion.span
-                        layoutId="app-filter-pill"
-                        transition={APEX_SPRING}
-                        className="absolute inset-0 rounded-md bg-white/10"
-                      />
-                    )}
-                    <span className="relative z-10">{tab.label}</span>
-                    <span className="relative z-10 font-mono text-[10px] opacity-70">
-                      {tab.count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+                    <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3 gap-2">
+                      <div className="min-w-0">
+                        <div className="apex-micro-badge text-[var(--fg-muted)]">
+                          {t("Core Inspector", "Инспектор ядра")}
+                        </div>
+                        <h3 className="apex-card-title text-[15px] text-[var(--fg-primary)] mt-0.5 truncate">
+                          {t(
+                            `Physical Core #${activeCore.display_index ?? activeCore.core_index}`,
+                            `Физическое ядро #${activeCore.display_index ?? activeCore.core_index}`
+                          )}
+                        </h3>
+                      </div>
+                      {activeCore.is_golden && (
+                        <Badge tone="warn">
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                          {t(`Golden #${activeCore.golden_rank}`, `Золотое #${activeCore.golden_rank}`)}
+                        </Badge>
+                      )}
+                    </div>
 
-          {/* Spacious Cards List */}
-          <div className="max-h-[470px] overflow-y-auto space-y-1.5 pr-1">
-            {filteredApps.length === 0 ? (
-              <div className="py-10 text-center text-xs text-zinc-500 border border-dashed border-white/[0.08] rounded-lg">
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <Card.Inset className="p-2.5">
+                        <div className="text-[11px] text-[var(--fg-muted)]">{t("CPPC Rank", "Ранг CPPC")}</div>
+                        <div className="font-mono font-semibold text-[var(--fg-primary)] mt-0.5 tabular-nums">
+                          #{activeCore.cppc_rank} / {topology?.physical_cores_count}
+                        </div>
+                      </Card.Inset>
+                      <Card.Inset className="p-2.5">
+                        <div className="text-[11px] text-[var(--fg-muted)]">{t("Sched / Eff", "Sched / Eff")}</div>
+                        <div className="font-mono font-semibold text-[var(--fg-primary)] mt-0.5 tabular-nums">
+                          {activeCore.scheduling_class} / {activeCore.efficiency_class}
+                        </div>
+                      </Card.Inset>
+                      <Card.Inset className="p-2.5">
+                        <div className="text-[11px] text-[var(--fg-muted)]">{t("L1 / L2 Cache", "Кэш L1 / L2")}</div>
+                        <div className="font-mono font-semibold text-[var(--fg-primary)] mt-0.5 tabular-nums">
+                          {activeCore.l1_cache_kb} / {activeCore.l2_cache_kb} {t("KB", "КБ")}
+                        </div>
+                      </Card.Inset>
+                      <Card.Inset className="p-2.5">
+                        <div className="text-[11px] text-[var(--fg-muted)]">{t("Domain / NUMA", "Домен / NUMA")}</div>
+                        <div className="font-mono font-semibold text-[var(--fg-primary)] mt-0.5 tabular-nums">
+                          CCD {activeCore.ccd_index} · NUMA {activeCore.numa_node_index}
+                        </div>
+                      </Card.Inset>
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="text-xs font-medium text-[var(--fg-secondary)]">
+                        {t("Threads & CpuSet ID", "Потоки и CpuSet ID")}
+                      </div>
+                      {activeCore.threads.map((th) => {
+                        const sample = usageByLogical.get(th.logical_index);
+                        return (
+                          <Card.Inset
+                            key={th.logical_index}
+                            className="px-3 py-2 flex items-center justify-between text-xs font-mono tabular-nums"
+                          >
+                            <div>
+                              <span className="text-[var(--fg-primary)]">CPU {th.logical_index}</span>
+                              <span className="ml-2 font-sans text-[11px] text-[var(--fg-muted)]">
+                                {th.is_smt ? t("SMT", "SMT") : t("Physical", "Физ.")}
+                              </span>
+                            </div>
+                            <div className="text-right">
+                              <div className="text-[var(--fg-primary)]">
+                                0x{th.cpu_set_id.toString(16).toUpperCase()}
+                              </div>
+                              <div className="text-[10.5px] text-[var(--accent-text)]">
+                                {(sample?.usage ?? 0).toFixed(1)}% · DPC {(sample?.dpc ?? 0).toFixed(2)}%
+                              </div>
+                            </div>
+                          </Card.Inset>
+                        );
+                      })}
+                    </div>
+                  </motion.div>
+                ) : (
+                  <EmptyState
+                    title={t("Select a core on the left to inspect.", "Выберите ядро слева для инспекции.")}
+                  />
+                )}
+              </AnimatePresence>
+
+              <div className="mt-4 pt-3 border-t border-[var(--border-subtle)] text-[11.5px] text-[var(--fg-secondary)] leading-relaxed">
+                <strong className="text-[var(--fg-primary)]">{t("Tip:", "Совет:")}</strong>{" "}
+                {t("avoid routing GPU interrupts to ", "не направляйте прерывания GPU на ")}
+                <code className="text-[var(--status-warn-text)] font-mono">CPU 0</code>.{" "}
                 {t(
-                  "No matching games or apps — try clearing filters or type a PID / .exe.",
-                  "Ничего не найдено — сбросьте фильтр или введите .exe / PID."
+                  "Pin games to Physical/Golden Cores and offload Discord or browsers to tail threads.",
+                  "Закрепляйте игры на физических/золотых ядрах, а Discord и браузеры — на хвостовых потоках."
                 )}
               </div>
-            ) : (
-              filteredApps.map((g) => {
-                const lower = g.exe_name.toLowerCase();
-                const existingRule = ruleByExe.get(lower);
-                const liveMeta = runningMetaByExe.get(lower);
-                const isLive = g.is_running || Boolean(liveMeta);
-                const menuOpen = openMenuApp?.exeName === g.exe_name;
+            </Card>
+          </div>
+        </Tabs.Panel>
 
-                return (
-                  <div
-                    key={`${g.launcher}-${g.exe_name}`}
-                    className="relative flex items-center justify-between gap-3 rounded-lg border border-white/[0.07] bg-[#0b0c10] hover:border-white/[0.15] px-3 py-2 transition-colors"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="h-8 w-8 rounded-lg bg-[#090A0D] border border-white/[0.08] flex items-center justify-center shrink-0 overflow-hidden">
-                        {g.icon_data_url ? (
-                          <img
-                            src={g.icon_data_url}
-                            alt={g.name}
-                            className="h-6 w-6 object-contain"
-                          />
-                        ) : g.launcher !== "App" ? (
-                          <Gamepad2 className="h-4 w-4 text-blue-400" />
-                        ) : (
-                          <AppWindow className="h-4 w-4 text-zinc-400" />
-                        )}
-                      </div>
+        <Tabs.Panel value="watchdog">
+          <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
+            {/* Left Column: Saved Rules + Manual Form */}
+            <Card padding="md" className="xl:col-span-2 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="apex-card-title text-sm text-[var(--fg-primary)]">
+                    {t("Saved Watchdog Rules", "Добавленные правила")}
+                  </h3>
+                  <p className="text-xs text-[var(--fg-secondary)]">
+                    {t(
+                      "Applied automatically when matching processes start",
+                      "Применяются автоматически при запуске процесса"
+                    )}
+                  </p>
+                </div>
+                <Badge mono>{watchdog?.rules.length ?? 0}</Badge>
+              </div>
 
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {isLive && (
-                            <span
-                              className="h-2 w-2 rounded-full bg-emerald-400 shrink-0"
-                              title={t("Currently running", "Сейчас запущено")}
-                            />
-                          )}
-                          <span className="text-xs font-semibold text-zinc-100 truncate">
-                            {g.name}
-                          </span>
-                          <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-400 shrink-0">
-                            {g.launcher}
-                          </span>
-                          {g.auto_recognized && (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-[10px] font-mono text-emerald-300 shrink-0">
-                              Auto
-                            </span>
-                          )}
-                          {g.anti_cheat && (
-                            <span
-                              className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300 shrink-0"
-                              title={t(
-                                `Detected ${g.anti_cheat} anti-cheat in game folder (ApexCore will keep this process read-only / anti-cheat safe).`,
-                                `В папке игры обнаружен античит ${g.anti_cheat} (ApexCore не вмешивается в процесс, полностью безопасно).`
-                              )}
-                            >
-                              {g.anti_cheat}
-                            </span>
-                          )}
-                        </div>
-                        <div className="font-mono text-[10.5px] text-zinc-500 truncate mt-0.5">
-                          {g.exe_name}
-                          {liveMeta
-                            ? ` · PID ${liveMeta.pid} · ${liveMeta.memoryMb.toFixed(0)} ${t("MB", "МБ")}`
-                            : ""}
-                          {existingRule
-                            ? ` · ${formatPreset(existingRule.preset, isEn)}`
-                            : ""}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="relative shrink-0">
-                      <button
-                        type="button"
-                        aria-expanded={menuOpen}
-                        aria-haspopup="menu"
-                        onClick={(e) => {
-                          if (menuOpen) {
-                            setOpenMenuApp(null);
-                          } else {
-                            menuTriggerRef.current = e.currentTarget;
-                            setOpenMenuApp({ exeName: g.exe_name, name: g.name });
-                          }
-                        }}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs border transition-colors ${
-                          existingRule
-                            ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/20"
-                            : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
+              <div className="space-y-2 max-h-64 overflow-y-auto overscroll-contain pr-1">
+                {(watchdog?.rules ?? []).length === 0 ? (
+                  <EmptyState
+                    title={t("No rules yet", "Правил пока нет")}
+                    description={t(
+                      "Pick any game or app on the right, or create a manual rule below.",
+                      "Выберите игру или программу справа либо добавьте правило вручную ниже."
+                    )}
+                  />
+                ) : (
+                  watchdog?.rules.map((rule) => {
+                    const iconUrl = iconByExe.get(rule.exe_name.toLowerCase());
+                    return (
+                      <Card.Inset
+                        key={rule.id}
+                        className={`p-2.5 flex items-center justify-between gap-2.5 ${
+                          rule.enabled ? "" : "opacity-60"
                         }`}
                       >
-                        {existingRule ? (
-                          <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                        ) : (
-                          <Plus className="h-3.5 w-3.5 text-blue-300" aria-hidden="true" />
-                        )}
-                        <span>
-                          {existingRule ? t("Added", "Добавлено") : t("Add", "Добавить")}
-                        </span>
-                        <ChevronDown className="h-3.5 w-3.5 opacity-80" aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
-          {openMenuApp &&
-            typeof document !== "undefined" &&
-            createPortal(
-              <div
-                ref={menuPortalRef}
-                role="menu"
-                aria-label={t(`Preset menu for ${openMenuApp.name}`, `Пресеты для ${openMenuApp.name}`)}
-                style={{
-                  position: "fixed",
-                  top: menuPos.top,
-                  left: menuPos.left,
-                  width: menuPos.width,
-                  maxHeight: menuPos.maxHeight,
-                }}
-                className="z-[90] overflow-y-auto overscroll-contain rounded-lg border border-zinc-700 bg-[#15161d] p-1 shadow-2xl shadow-black/80 text-left"
-              >
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() =>
-                    void handleAssignPresetForExe(
-                      openMenuApp.exeName,
-                      openMenuApp.name,
-                      { type: "pure_physical" },
-                      true
-                    )
-                  }
-                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-blue-500/20 hover:text-white flex items-center justify-between"
-                >
-                  <span>Pure Physical</span>
-                  <span className="text-[9.5px] font-mono text-zinc-400">High · No SMT</span>
-                </button>
-                {topology?.has_vcache_ccd && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() =>
-                      void handleAssignPresetForExe(
-                        openMenuApp.exeName,
-                        openMenuApp.name,
-                        { type: "vcache_ccd" },
-                        true
-                      )
-                    }
-                    className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-violet-500/20 hover:text-violet-200 flex items-center justify-between"
-                  >
-                    <span>3D V-Cache CCD</span>
-                    <span className="text-[9.5px] font-mono text-violet-400/90">X3D</span>
-                  </button>
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="h-7 w-7 rounded-md bg-[var(--bg-surface)] border border-[var(--border-default)] flex items-center justify-center shrink-0 overflow-hidden">
+                            {iconUrl ? (
+                              <img src={iconUrl} alt="" className="h-5 w-5 object-contain" />
+                            ) : rule.trigger_gaming_timer ? (
+                              <Gamepad2 className="h-3.5 w-3.5 text-[var(--accent-text)]" strokeWidth={1.65} aria-hidden="true" />
+                            ) : (
+                              <AppWindow className="h-3.5 w-3.5 text-[var(--fg-muted)]" strokeWidth={1.65} aria-hidden="true" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-mono font-semibold text-[var(--fg-primary)] truncate">
+                                {rule.exe_name}
+                              </span>
+                              {rule.timer_ms_override != null ? (
+                                <Badge tone="info" mono className="px-1.5 py-0 text-[10px]">
+                                  {rule.timer_ms_override.toFixed(1)}ms
+                                </Badge>
+                              ) : (
+                                rule.trigger_gaming_timer && (
+                                  <Badge tone="accent" mono className="px-1.5 py-0 text-[10px]">
+                                    0.5ms
+                                  </Badge>
+                                )
+                              )}
+                              {rule.power_plan_override === "high" && (
+                                <Badge tone="warn" className="px-1.5 py-0 text-[10px]">
+                                  High Perf
+                                </Badge>
+                              )}
+                              {rule.power_plan_override === "keep" && (
+                                <Badge className="px-1.5 py-0 text-[10px]">
+                                  {t("OS Plan", "План ОС")}
+                                </Badge>
+                              )}
+                              {rule.offload_background === false && (
+                                <Badge tone="ok" className="px-1.5 py-0 text-[10px]">
+                                  {t("No Offload", "Без разгр.")}
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[var(--fg-secondary)] truncate">
+                              {formatPreset(rule.preset, isEn)}
+                            </div>
+                            {rule.last_applied && (
+                              <div className="text-[10.5px] font-mono text-[var(--status-ok-text)] mt-0.5">
+                                {t("Applied:", "Применено:")} {rule.last_applied} (PID {rule.last_pid})
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <ToggleSwitch
+                            checked={rule.enabled}
+                            onChange={(next) => {
+                              void onSaveRule({ ...rule, enabled: next }).catch((err) =>
+                                setFeedback(
+                                  t(
+                                    `Failed to update rule: ${String(err)}`,
+                                    `Ошибка обновления правила: ${String(err)}`
+                                  )
+                                )
+                              );
+                            }}
+                            accent="accent"
+                            ariaLabel={t(
+                              `Toggle rule ${rule.exe_name}`,
+                              `Переключить правило ${rule.exe_name}`
+                            )}
+                          />
+                          <IconButton
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => loadRuleIntoForm(rule)}
+                            aria-label={t(`Edit rule ${rule.exe_name}`, `Редактировать правило ${rule.exe_name}`)}
+                            title={t("Edit rule", "Редактировать правило")}
+                          >
+                            <Pencil className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+                          </IconButton>
+                          <IconButton
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => void onDeleteRule(rule.id)}
+                            aria-label={t(`Delete rule ${rule.exe_name}`, `Удалить правило ${rule.exe_name}`)}
+                            title={t("Delete rule", "Удалить правило")}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+                          </IconButton>
+                        </div>
+                      </Card.Inset>
+                    );
+                  })
                 )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() =>
-                    void handleAssignPresetForExe(
-                      openMenuApp.exeName,
-                      openMenuApp.name,
-                      { type: "all_p_cores" },
-                      true
-                    )
-                  }
-                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-emerald-500/20 hover:text-emerald-200 flex items-center justify-between"
+              </div>
+
+              <form onSubmit={handleAddRule} className="space-y-3 rounded-lg border border-[var(--border-default)] bg-[var(--bg-inset)] p-3">
+                <div className="text-xs font-semibold text-[var(--fg-primary)]">
+                  {t("Manual / Custom Mask Rule", "Ручное правило / своя маска")}
+                </div>
+
+                <div>
+                  <label htmlFor="watchdog-exe-input" className="block text-[11px] text-[var(--fg-secondary)] mb-1">
+                    {t("Executable (.exe)", "Исполняемый файл (.exe)")}
+                  </label>
+                  <Input
+                    id="watchdog-exe-input"
+                    type="text"
+                    spellCheck={false}
+                    autoComplete="off"
+                    value={exeInput}
+                    onChange={(e) => setExeInput(e.target.value)}
+                    placeholder={t("e.g. cs2.exe, discord.exe…", "например cs2.exe, discord.exe…")}
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="watchdog-preset-select" className="block text-[11px] text-[var(--fg-secondary)] mb-1">
+                    {t("Scheduling Preset", "Пресет планирования")}
+                  </label>
+                  <Select
+                    id="watchdog-preset-select"
+                    value={presetType}
+                    onChange={(e) => setPresetType(e.target.value as WatchdogPreset["type"])}
+                    className="w-full"
+                  >
+                    <option value="pure_physical">
+                      {t("Pure Physical (no SMT) · High Priority", "Pure Physical (без SMT) · High Priority")}
+                    </option>
+                    {topology?.has_vcache_ccd && (
+                      <option value="vcache_ccd">3D V-Cache CCD · High Priority</option>
+                    )}
+                    <option value="all_p_cores">
+                      {t("All P-Cores · SMT ON · High Priority", "Все P-ядра · SMT ВКЛ · High Priority")}
+                    </option>
+                    <option value="golden_cores">
+                      {t("Golden Cores (CPPC Top-N) · High", "Golden Cores (CPPC Топ-N) · High")}
+                    </option>
+                    <option value="background_offload">
+                      {t("Background Offload (E-Cores / tail)", "Фоновая разгрузка (E-Cores / хвост)")}
+                    </option>
+                    <option value="custom">{t("Custom thread mask", "Своя маска потоков")}</option>
+                  </Select>
+                </div>
+
+                {presetType === "golden_cores" && (
+                  <div className="flex items-center justify-between text-xs gap-2">
+                    <label htmlFor="watchdog-golden-topn" className="text-[var(--fg-secondary)]">
+                      {t("Top Golden P-Cores:", "Топ Golden P-Cores:")}
+                    </label>
+                    <Input
+                      id="watchdog-golden-topn"
+                      type="number"
+                      min={1}
+                      max={topology?.p_core_count ?? 8}
+                      value={goldenTopNDraft}
+                      onChange={(e) => setGoldenTopNDraft(e.target.value)}
+                      onBlur={() => {
+                        const maxP = topology?.p_core_count ?? 8;
+                        const clamped = Math.max(1, Math.min(maxP, parseInt(goldenTopNDraft, 10) || 2));
+                        setGoldenTopNDraft(String(clamped));
+                      }}
+                      className="w-20 font-mono"
+                    />
+                  </div>
+                )}
+
+                {presetType === "custom" && (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap gap-1">
+                      {Array.from({ length: topology?.logical_threads_count ?? 8 }).map((_, idx) => {
+                        const active = customThreads.includes(idx);
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => toggleCustomThread(idx)}
+                            className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                              active
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold"
+                                : "border-[var(--border-default)] bg-[var(--bg-control)] text-[var(--fg-muted)]"
+                            }`}
+                          >
+                            {idx}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <Select
+                      aria-label={t("Custom process priority", "Приоритет процесса")}
+                      value={customPriority}
+                      onChange={(e) => setCustomPriority(e.target.value as ProcessPriority)}
+                      className="w-full"
+                    >
+                      <option value="high">High</option>
+                      <option value="above_normal">Above Normal</option>
+                      <option value="normal">Normal</option>
+                      <option value="below_normal">Below Normal</option>
+                      <option value="idle">Idle</option>
+                    </Select>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 text-xs text-[var(--fg-primary)]">
+                  <span>{t("Auto 0.5 ms timer on launch", "Авто-таймер 0.5 мс при запуске")}</span>
+                  <ToggleSwitch
+                    checked={triggerTimer}
+                    onChange={setTriggerTimer}
+                    accent="accent"
+                    ariaLabel={t("Auto 0.5 ms timer on launch", "Авто-таймер 0.5 мс при запуске")}
+                  />
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  <Select
+                    value={timerOverrideDraft}
+                    onChange={(e) => setTimerOverrideDraft(e.target.value as "" | "0.5" | "1.0")}
+                    aria-label={t("Per-game timer override", "Таймер для игры")}
+                    className="h-7 px-1.5 text-[11px]"
+                  >
+                    <option value="">{t("Timer: Auto", "Таймер: авто")}</option>
+                    <option value="0.5">0.5 ms</option>
+                    <option value="1.0">1.0 ms</option>
+                  </Select>
+                  <Select
+                    value={powerOverride}
+                    onChange={(e) => setPowerOverride(e.target.value as "" | "high" | "keep")}
+                    aria-label={t("Per-game power plan override", "Питание для игры")}
+                    className="h-7 px-1.5 text-[11px]"
+                  >
+                    <option value="">{t("Plan: Auto", "План: авто")}</option>
+                    <option value="high">High Perf</option>
+                    <option value="keep">{t("OS Plan", "План ОС")}</option>
+                  </Select>
+                  <Select
+                    value={offloadOverride}
+                    onChange={(e) => setOffloadOverride(e.target.value as "" | "on" | "off")}
+                    aria-label={t("Per-game background offload", "Разгрузка фона")}
+                    className="h-7 px-1.5 text-[11px]"
+                  >
+                    <option value="">{t("Offload: Auto", "Фон: авто")}</option>
+                    <option value="on">{t("Offload ON", "Фон ВКЛ")}</option>
+                    <option value="off">{t("No Offload", "Без разгр.")}</option>
+                  </Select>
+                </div>
+
+                <Button type="submit" variant="primary" size="sm" className="w-full">
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.7} aria-hidden="true" />
+                  <span>{t("Save Rule", "Сохранить правило")}</span>
+                </Button>
+              </form>
+            </Card>
+
+            {/* Right Column: Games & Applications Picker */}
+            <Card padding="md" className="xl:col-span-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="apex-card-title text-sm text-[var(--fg-primary)]">
+                    {t("Games & Applications", "Игры и приложения")}
+                  </h3>
+                  <p className="text-xs text-[var(--fg-secondary)]">
+                    {t(
+                      "Installed Steam/Epic/Riot titles & live user apps — assign a preset in 1 click",
+                      "Игры Steam/Epic/Riot и запущенные программы — назначение режима в 1 клик"
+                    )}
+                  </p>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={scanningGames}
+                  onClick={() => void handleScanLibraries(false)}
                 >
-                  <span>{t("All P-Cores", "Все P-ядра")}</span>
-                  <span className="text-[9.5px] font-mono text-emerald-400/80">SMT ON</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() =>
-                    void handleAssignPresetForExe(
-                      openMenuApp.exeName,
-                      openMenuApp.name,
-                      { type: "golden_cores", top_n: 4 },
-                      true
-                    )
-                  }
-                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-amber-500/20 hover:text-amber-200 flex items-center justify-between"
-                >
-                  <span>{t("Golden Cores (Top 4)", "Golden Cores (Топ-4)")}</span>
-                  <span className="text-[9.5px] font-mono text-amber-400/80">CPPC2</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() =>
-                    void handleAssignPresetForExe(
-                      openMenuApp.exeName,
-                      openMenuApp.name,
-                      { type: "background_offload" },
-                      false
-                    )
-                  }
-                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-200 hover:bg-zinc-800 flex items-center justify-between"
-                >
-                  <span>{t("Background Offload", "Разгрузка фона")}</span>
-                  <span className="text-[9.5px] font-mono text-zinc-400">E-Cores</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setExeInput(openMenuApp.exeName);
-                    setPresetType("custom");
-                    setOpenMenuApp(null);
-                  }}
-                  className="w-full text-left rounded px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-zinc-800 border-t border-white/[0.06] mt-0.5 pt-1.5"
-                >
-                  {t("Custom thread mask...", "Своя маска потоков...")}
-                </button>
-              </div>,
-              document.body
-            )}
-        </div>
-      </div>
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${scanningGames ? "animate-spin" : ""}`}
+                    strokeWidth={1.65}
+                    aria-hidden="true"
+                  />
+                  <span>{scanningGames ? t("Scanning…", "Поиск…") : t("Refresh", "Обновить")}</span>
+                </Button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search
+                    className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-2.5 pointer-events-none"
+                    strokeWidth={1.65}
+                    aria-hidden="true"
+                  />
+                  <Input
+                    type="text"
+                    spellCheck={false}
+                    autoComplete="off"
+                    aria-label={t("Search games and applications", "Поиск игр и приложений")}
+                    value={appFilter}
+                    onChange={(e) => setAppFilter(e.target.value)}
+                    placeholder={t(
+                      "Search by name, .exe, or PID…",
+                      "Поиск по названию, .exe или PID…"
+                    )}
+                    className="pl-8 pr-8"
+                  />
+                  {appFilter && (
+                    <button
+                      type="button"
+                      onClick={() => setAppFilter("")}
+                      aria-label={t("Clear search", "Очистить поиск")}
+                      className="absolute right-2.5 top-2 text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                    >
+                      <X className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                <SegmentedControl
+                  size="xs"
+                  value={appTab}
+                  onChange={setAppTab}
+                  ariaLabel={t("Filter applications", "Фильтр приложений")}
+                  options={[
+                    { value: "all", label: `${t("All", "Все")} ${appCounts.all}` },
+                    { value: "games", label: `${t("Games", "Игры")} ${appCounts.games}` },
+                    { value: "running", label: `${t("Running", "Актив.")} ${appCounts.running}` },
+                    { value: "added", label: `${t("Added", "Правила")} ${appCounts.added}` },
+                  ]}
+                />
+              </div>
+
+              <div className="max-h-[470px] overflow-y-auto overscroll-contain space-y-1.5 pr-1">
+                {filteredApps.length === 0 ? (
+                  <EmptyState
+                    title={t("No matching games or apps", "Ничего не найдено")}
+                    description={t(
+                      "Try clearing filters or type a PID or .exe name.",
+                      "Сбросьте фильтр или введите .exe / PID."
+                    )}
+                  />
+                ) : (
+                  filteredApps.map((g) => {
+                    const lower = g.exe_name.toLowerCase();
+                    const existingRule = ruleByExe.get(lower);
+                    const liveMeta = runningMetaByExe.get(lower);
+                    const isLive = g.is_running || Boolean(liveMeta);
+                    const menuOpen = openMenuApp?.exeName === g.exe_name;
+
+                    return (
+                      <div
+                        key={`${g.launcher}-${g.exe_name}`}
+                        className="flex items-center justify-between gap-3 rounded-lg border border-[var(--border-default)] bg-[var(--bg-inset)] hover:border-[var(--border-strong)] px-3 py-2"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="h-8 w-8 rounded-md bg-[var(--bg-surface)] border border-[var(--border-default)] flex items-center justify-center shrink-0 overflow-hidden">
+                            {g.icon_data_url ? (
+                              <img src={g.icon_data_url} alt="" className="h-6 w-6 object-contain" />
+                            ) : g.launcher !== "App" ? (
+                              <Gamepad2 className="h-4 w-4 text-[var(--accent-text)]" strokeWidth={1.65} aria-hidden="true" />
+                            ) : (
+                              <AppWindow className="h-4 w-4 text-[var(--fg-muted)]" strokeWidth={1.65} aria-hidden="true" />
+                            )}
+                          </div>
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {isLive && <StatusDot tone="ok" />}
+                              <span className="text-xs font-semibold text-[var(--fg-primary)] truncate">
+                                {g.name}
+                              </span>
+                              <Badge mono className="px-1.5 py-0 text-[10px]">
+                                {g.launcher}
+                              </Badge>
+                              {g.auto_recognized && (
+                                <Badge tone="ok" mono className="px-1.5 py-0 text-[10px]">
+                                  Auto
+                                </Badge>
+                              )}
+                              {g.anti_cheat && (
+                                <Badge
+                                  tone="warn"
+                                  mono
+                                  className="px-1.5 py-0 text-[10px]"
+                                  title={t(
+                                    `Detected ${g.anti_cheat} anti-cheat (ApexCore keeps this process read-only / anti-cheat safe).`,
+                                    `Обнаружен античит ${g.anti_cheat} (ApexCore не вмешивается в процесс, полностью безопасно).`
+                                  )}
+                                >
+                                  {g.anti_cheat}
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="font-mono text-[11px] text-[var(--fg-muted)] truncate mt-0.5 tabular-nums">
+                              {g.exe_name}
+                              {liveMeta
+                                ? ` · PID ${liveMeta.pid} · ${liveMeta.memoryMb.toFixed(0)} ${t("MB", "МБ")}`
+                                : ""}
+                              {existingRule ? ` · ${formatPreset(existingRule.preset, isEn)}` : ""}
+                            </div>
+                          </div>
+                        </div>
+
+                        <Button
+                          variant={existingRule ? "success" : "secondary"}
+                          size="xs"
+                          aria-expanded={menuOpen}
+                          aria-haspopup="menu"
+                          onClick={(e) => {
+                            if (menuOpen) {
+                              setOpenMenuApp(null);
+                            } else {
+                              menuTriggerRef.current = e.currentTarget;
+                              setOpenMenuApp({ exeName: g.exe_name, name: g.name });
+                            }
+                          }}
+                          className="shrink-0"
+                        >
+                          {existingRule ? (
+                            <Check className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          ) : (
+                            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                          )}
+                          <span>{existingRule ? t("Added", "Добавлено") : t("Add", "Добавить")}</span>
+                          <ChevronDown className="h-3.5 w-3.5 opacity-75" strokeWidth={1.65} aria-hidden="true" />
+                        </Button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {openMenuApp &&
+                typeof document !== "undefined" &&
+                createPortal(
+                  <div
+                    ref={menuPortalRef}
+                    role="menu"
+                    aria-label={t(`Preset menu for ${openMenuApp.name}`, `Пресеты для ${openMenuApp.name}`)}
+                    style={{
+                      position: "fixed",
+                      top: menuPos.top,
+                      left: menuPos.left,
+                      width: menuPos.width,
+                      maxHeight: menuPos.maxHeight,
+                    }}
+                    className="z-[90] overflow-y-auto overscroll-contain rounded-lg apex-elevated p-1 text-left"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() =>
+                        void handleAssignPresetForExe(
+                          openMenuApp.exeName,
+                          openMenuApp.name,
+                          { type: "pure_physical" },
+                          true
+                        )
+                      }
+                      className="w-full text-left rounded-md px-2.5 py-1.5 text-xs text-[var(--fg-primary)] hover:bg-[var(--accent-soft)] flex items-center justify-between gap-2"
+                    >
+                      <span>Pure Physical</span>
+                      <span className="text-[10px] font-mono text-[var(--fg-muted)]">No SMT</span>
+                    </button>
+                    {topology?.has_vcache_ccd && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() =>
+                          void handleAssignPresetForExe(
+                            openMenuApp.exeName,
+                            openMenuApp.name,
+                            { type: "vcache_ccd" },
+                            true
+                          )
+                        }
+                        className="w-full text-left rounded-md px-2.5 py-1.5 text-xs text-[var(--fg-primary)] hover:bg-[var(--series-vcache-bg)] flex items-center justify-between gap-2"
+                      >
+                        <span>3D V-Cache CCD</span>
+                        <span className="text-[10px] font-mono text-[var(--series-vcache-text)]">X3D</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() =>
+                        void handleAssignPresetForExe(
+                          openMenuApp.exeName,
+                          openMenuApp.name,
+                          { type: "all_p_cores" },
+                          true
+                        )
+                      }
+                      className="w-full text-left rounded-md px-2.5 py-1.5 text-xs text-[var(--fg-primary)] hover:bg-[var(--accent-soft)] flex items-center justify-between gap-2"
+                    >
+                      <span>{t("All P-Cores", "Все P-ядра")}</span>
+                      <span className="text-[10px] font-mono text-[var(--accent-text)]">SMT ON</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() =>
+                        void handleAssignPresetForExe(
+                          openMenuApp.exeName,
+                          openMenuApp.name,
+                          { type: "golden_cores", top_n: 4 },
+                          true
+                        )
+                      }
+                      className="w-full text-left rounded-md px-2.5 py-1.5 text-xs text-[var(--fg-primary)] hover:bg-[var(--status-warn-bg)] flex items-center justify-between gap-2"
+                    >
+                      <span>{t("Golden Cores (Top 4)", "Golden Cores (Топ-4)")}</span>
+                      <span className="text-[10px] font-mono text-[var(--status-warn-text)]">CPPC2</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() =>
+                        void handleAssignPresetForExe(
+                          openMenuApp.exeName,
+                          openMenuApp.name,
+                          { type: "background_offload" },
+                          false
+                        )
+                      }
+                      className="w-full text-left rounded-md px-2.5 py-1.5 text-xs text-[var(--fg-primary)] hover:bg-[var(--bg-control)] flex items-center justify-between gap-2"
+                    >
+                      <span>{t("Background Offload", "Разгрузка фона")}</span>
+                      <span className="text-[10px] font-mono text-[var(--fg-muted)]">E-Cores</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setExeInput(openMenuApp.exeName);
+                        setPresetType("custom");
+                        setOpenMenuApp(null);
+                      }}
+                      className="w-full text-left rounded-md px-2.5 py-1.5 text-xs text-[var(--fg-secondary)] hover:bg-[var(--bg-control)] hover:text-[var(--fg-primary)] border-t border-[var(--border-subtle)] mt-1 pt-1.5"
+                    >
+                      {t("Custom thread mask…", "Своя маска потоков…")}
+                    </button>
+                  </div>,
+                  document.body
+                )}
+            </Card>
+          </div>
+        </Tabs.Panel>
+      </Tabs>
     </div>
   );
 }

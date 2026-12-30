@@ -1,69 +1,455 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Montserrat Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono Variable", "Cascadia Code", "Consolas", monospace;
+  --font-sans: "Inter Variable", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "Cascadia Code", Consolas, ui-monospace, monospace;
 }
 
-:root {
+/* ============================================================================
+ * Fluent Precision · Alpine Green — Flagship Optical Token System
+ * Supports Dark & Light × Windows 11 Desktop Acrylic, Mica Alt, and Solid
+ * ============================================================================ */
+
+:root,
+[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #090a0d;
-  background-color: var(--bg);
-  color: #f4f4f6;
-  font-family: "Montserrat Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
-  font-weight: 500;
+
+  --bg-canvas: #17181b;
+  --bg-chrome: #17181b;
+  --bg-content-well: #1c1d21;
+  --bg-surface: #23252a;
+  --bg-surface-hover: #2a2d34;
+  --bg-surface-elevated: #26282e;
+  --bg-control: #2c2f36;
+  --bg-control-hover: #363a43;
+  --bg-inset: #181a1f;
+  --bg-option: #23252b;
+  --bg-overlay: rgba(8, 9, 12, 0.62);
+
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.095);
+  --border-strong: rgba(255, 255, 255, 0.165);
+  --border-top-highlight: rgba(255, 255, 255, 0.12);
+
+  --fg-primary: #f4f5f7;
+  --fg-secondary: #adb2bd;
+  --fg-muted: #7c828f;
+  --fg-on-accent: #ffffff;
+
+  --accent-top: #26b46a;
+  --accent: #1f9d5c;
+  --accent-hover: #24ad66;
+  --accent-active: #18844c;
+  --accent-soft: rgba(31, 157, 92, 0.14);
+  --accent-border: rgba(31, 157, 92, 0.34);
+  --accent-text: #5cd394;
+  --accent-shadow: rgba(15, 118, 65, 0.32);
+  --focus-ring: rgba(92, 211, 148, 0.65);
+
+  --nav-active-bg: rgba(31, 157, 92, 0.15);
+  --nav-active-border: rgba(92, 211, 148, 0.24);
+
+  --hero-wash-idle: rgba(255, 255, 255, 0.045);
+  --hero-wash-active: rgba(34, 197, 94, 0.15);
+  --hero-wash-warn: rgba(217, 147, 38, 0.13);
+
+  --status-ok: #22c55e;
+  --status-ok-bg: rgba(34, 197, 94, 0.13);
+  --status-ok-border: rgba(34, 197, 94, 0.30);
+  --status-ok-text: #6ee79c;
+
+  --status-warn: #d99326;
+  --status-warn-bg: rgba(217, 147, 38, 0.13);
+  --status-warn-border: rgba(217, 147, 38, 0.30);
+  --status-warn-text: #f0be6b;
+
+  --status-err: #e5484d;
+  --status-err-bg: rgba(229, 72, 77, 0.13);
+  --status-err-border: rgba(229, 72, 77, 0.32);
+  --status-err-text: #f58e91;
+
+  --series-blue: #5b9bf3;
+  --series-blue-bg: rgba(91, 155, 243, 0.13);
+  --series-blue-border: rgba(91, 155, 243, 0.30);
+  --series-blue-text: #8bb9fa;
+
+  --series-vcache: #9e8cfc;
+  --series-vcache-bg: rgba(158, 140, 252, 0.14);
+  --series-vcache-border: rgba(158, 140, 252, 0.32);
+  --series-vcache-text: #beb1ff;
+
+  --status-idle: #6e7482;
+
+  --surface-blur: 0px;
+  --elevated-blur: 16px;
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-control: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 1px rgba(0, 0, 0, 0.16);
+  --shadow-elevated: 0 22px 54px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.30), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --shadow-primary-btn: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px var(--accent-shadow);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.15);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+}
+
+/* Dark × Windows 11 Desktop Acrylic (Frosted Glass) */
+[data-theme="dark"][data-material="acrylic"] {
+  --bg-canvas: rgba(16, 18, 22, 0.36);
+  --bg-chrome: transparent;
+  --bg-content-well: rgba(20, 22, 27, 0.42);
+  --bg-surface: rgba(34, 37, 44, 0.62);
+  --bg-surface-hover: rgba(45, 49, 58, 0.72);
+  --bg-surface-elevated: rgba(28, 30, 36, 0.84);
+  --bg-control: rgba(255, 255, 255, 0.065);
+  --bg-control-hover: rgba(255, 255, 255, 0.11);
+  --bg-inset: rgba(11, 12, 16, 0.42);
+
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-default: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.185);
+  --border-top-highlight: rgba(255, 255, 255, 0.17);
+
+  --surface-blur: 18px;
+  --elevated-blur: 28px;
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.085), 0 2px 8px rgba(0, 0, 0, 0.18);
+  --shadow-control: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+/* Dark × Windows 11 Mica Alt (Soft Wallpaper Diffusion) */
+[data-theme="dark"][data-material="mica"] {
+  --bg-canvas: rgba(17, 19, 24, 0.16);
+  --bg-chrome: transparent;
+  --bg-content-well: rgba(23, 25, 31, 0.48);
+  --bg-surface: rgba(38, 40, 48, 0.68);
+  --bg-surface-hover: rgba(48, 51, 60, 0.78);
+  --bg-surface-elevated: rgba(32, 34, 41, 0.90);
+  --bg-control: rgba(255, 255, 255, 0.06);
+  --bg-control-hover: rgba(255, 255, 255, 0.10);
+  --bg-inset: rgba(14, 16, 20, 0.40);
+
+  --border-subtle: rgba(255, 255, 255, 0.065);
+  --border-default: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.17);
+  --border-top-highlight: rgba(255, 255, 255, 0.14);
+
+  --surface-blur: 10px;
+  --elevated-blur: 22px;
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 1px 4px rgba(0, 0, 0, 0.16);
+}
+
+/* ============================================================================
+ * Light Theme — Windows 11 Fluent 2 Light
+ * ============================================================================ */
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: #eceef2;
+  --bg-chrome: #eceef2;
+  --bg-content-well: #f5f6f9;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #fafbfd;
+  --bg-surface-elevated: #ffffff;
+  --bg-control: #f7f8fa;
+  --bg-control-hover: #eeeff3;
+  --bg-inset: #eef0f4;
+  --bg-option: #ffffff;
+  --bg-overlay: rgba(15, 18, 26, 0.34);
+
+  --border-subtle: rgba(18, 22, 32, 0.06);
+  --border-default: rgba(18, 22, 32, 0.095);
+  --border-strong: rgba(18, 22, 32, 0.165);
+  --border-top-highlight: rgba(255, 255, 255, 0.92);
+
+  --fg-primary: #181a1f;
+  --fg-secondary: #525763;
+  --fg-muted: #707684;
+  --fg-on-accent: #ffffff;
+
+  --accent-top: #1a8e52;
+  --accent: #147a45;
+  --accent-hover: #116b3c;
+  --accent-active: #0d5730;
+  --accent-soft: rgba(20, 122, 69, 0.095);
+  --accent-border: rgba(20, 122, 69, 0.25);
+  --accent-text: #106538;
+  --accent-shadow: rgba(20, 122, 69, 0.22);
+  --focus-ring: rgba(20, 122, 69, 0.55);
+
+  --nav-active-bg: rgba(20, 122, 69, 0.105);
+  --nav-active-border: rgba(20, 122, 69, 0.20);
+
+  --hero-wash-idle: rgba(18, 22, 32, 0.028);
+  --hero-wash-active: rgba(21, 128, 61, 0.10);
+  --hero-wash-warn: rgba(180, 83, 9, 0.09);
+
+  --status-ok: #15803d;
+  --status-ok-bg: rgba(21, 128, 61, 0.09);
+  --status-ok-border: rgba(21, 128, 61, 0.24);
+  --status-ok-text: #146c35;
+
+  --status-warn: #b45309;
+  --status-warn-bg: rgba(180, 83, 9, 0.09);
+  --status-warn-border: rgba(180, 83, 9, 0.24);
+  --status-warn-text: #92400e;
+
+  --status-err: #c92a2a;
+  --status-err-bg: rgba(201, 42, 42, 0.08);
+  --status-err-border: rgba(201, 42, 42, 0.24);
+  --status-err-text: #a61e1e;
+
+  --series-blue: #1d5fcc;
+  --series-blue-bg: rgba(29, 95, 204, 0.09);
+  --series-blue-border: rgba(29, 95, 204, 0.24);
+  --series-blue-text: #174ea8;
+
+  --series-vcache: #6d28d9;
+  --series-vcache-bg: rgba(109, 40, 217, 0.09);
+  --series-vcache-border: rgba(109, 40, 217, 0.24);
+  --series-vcache-text: #5b21b6;
+
+  --status-idle: #9ca0aa;
+
+  --surface-blur: 0px;
+  --elevated-blur: 16px;
+  --shadow-card: 0 1px 2px rgba(15, 20, 30, 0.045), 0 3px 10px rgba(15, 20, 30, 0.025);
+  --shadow-control: 0 1px 1px rgba(15, 20, 30, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-elevated: 0 18px 44px rgba(15, 18, 28, 0.16), 0 2px 6px rgba(15, 18, 28, 0.06), 0 0 0 1px rgba(18, 22, 32, 0.06);
+  --shadow-primary-btn: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 2px rgba(15, 20, 30, 0.12), 0 4px 10px var(--accent-shadow);
+  --scrollbar-thumb: rgba(18, 22, 32, 0.16);
+  --scrollbar-thumb-hover: rgba(18, 22, 32, 0.30);
+}
+
+/* Light × Windows 11 Desktop Acrylic (Frosted Milk Glass) */
+[data-theme="light"][data-material="acrylic"] {
+  --bg-canvas: rgba(242, 245, 249, 0.44);
+  --bg-chrome: transparent;
+  --bg-content-well: rgba(248, 250, 253, 0.56);
+  --bg-surface: rgba(255, 255, 255, 0.74);
+  --bg-surface-hover: rgba(255, 255, 255, 0.88);
+  --bg-surface-elevated: rgba(255, 255, 255, 0.88);
+  --bg-control: rgba(255, 255, 255, 0.66);
+  --bg-control-hover: rgba(255, 255, 255, 0.90);
+  --bg-inset: rgba(18, 22, 32, 0.044);
+
+  --surface-blur: 18px;
+  --elevated-blur: 28px;
+  --shadow-card: 0 1px 2px rgba(15, 20, 30, 0.05), 0 4px 14px rgba(15, 20, 30, 0.03), inset 0 1px 0 rgba(255, 255, 255, 0.90);
+}
+
+/* Light × Windows 11 Mica Alt */
+[data-theme="light"][data-material="mica"] {
+  --bg-canvas: rgba(242, 244, 248, 0.22);
+  --bg-chrome: transparent;
+  --bg-content-well: rgba(249, 250, 253, 0.62);
+  --bg-surface: rgba(255, 255, 255, 0.80);
+  --bg-surface-hover: rgba(255, 255, 255, 0.92);
+  --bg-surface-elevated: rgba(255, 255, 255, 0.94);
+  --bg-control: rgba(255, 255, 255, 0.72);
+  --bg-control-hover: rgba(255, 255, 255, 0.95);
+  --bg-inset: rgba(18, 22, 32, 0.04);
+
+  --surface-blur: 10px;
+  --elevated-blur: 22px;
+  --shadow-card: 0 1px 2px rgba(15, 20, 30, 0.045), 0 3px 10px rgba(15, 20, 30, 0.025), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+@media (pointer: fine) {
+  html {
+    overscroll-behavior: none;
+  }
+}
+
+html,
+body {
+  margin: 0;
+  background-color: var(--bg-canvas);
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-weight: 450;
   line-height: 1.45;
+  letter-spacing: -0.006em;
+  overflow: hidden;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
 }
 
-body {
-  margin: 0;
-  background-color: var(--bg);
-  font-family: "Montserrat Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
-  font-weight: 500;
-  line-height: 1.45;
-  overflow: hidden;
-  -webkit-font-smoothing: antialiased;
-  text-rendering: optimizeLegibility;
+/* Native Tauri transparent surface so Windows 11 DWM Acrylic / Mica renders behind the shell */
+html[data-runtime="tauri"][data-material="acrylic"],
+html[data-runtime="tauri"][data-material="acrylic"] body,
+html[data-runtime="tauri"][data-material="mica"],
+html[data-runtime="tauri"][data-material="mica"] body {
+  background-color: transparent;
 }
 
+/* Browser preview ambient wallpaper simulation when previewing glass modes outside Windows */
+html[data-runtime="browser"][data-theme="dark"][data-material="acrylic"] body,
+html[data-runtime="browser"][data-theme="dark"][data-material="mica"] body {
+  background:
+    radial-gradient(ellipse 65% 55% at 14% 12%, rgba(31, 157, 92, 0.14), transparent 65%),
+    radial-gradient(ellipse 55% 50% at 88% 82%, rgba(91, 155, 243, 0.11), transparent 65%),
+    #14161a;
+}
+
+html[data-runtime="browser"][data-theme="light"][data-material="acrylic"] body,
+html[data-runtime="browser"][data-theme="light"][data-material="mica"] body {
+  background:
+    radial-gradient(ellipse 65% 55% at 14% 12%, rgba(20, 122, 69, 0.11), transparent 65%),
+    radial-gradient(ellipse 55% 50% at 88% 82%, rgba(59, 130, 246, 0.10), transparent 65%),
+    #e6eaf0;
+}
+
+::selection {
+  background-color: var(--accent-soft);
+  color: var(--fg-primary);
+}
+
+/* Typographic roles */
 .apex-hero-title {
-  font-family: "Montserrat Variable", system-ui, sans-serif;
-  font-weight: 800;
-  letter-spacing: -0.025em;
-  line-height: 1.15;
+  font-family: var(--font-sans);
+  font-weight: 650;
+  letter-spacing: -0.026em;
+  line-height: 1.2;
+  text-wrap: balance;
 }
 
 .apex-card-title {
-  font-family: "Montserrat Variable", system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.016em;
+  line-height: 1.3;
 }
 
 .apex-micro-badge {
-  font-family: "Montserrat Variable", system-ui, sans-serif;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
+  line-height: 1.2;
 }
 
 .font-mono,
 .tabular-nums,
 code,
 pre {
-  font-family: "JetBrains Mono Variable", "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums lining-nums;
 }
 
-.apex-dot-grid {
-  background-image: radial-gradient(rgba(255, 255, 255, 0.065) 1px, transparent 1px);
-  background-size: 18px 18px;
+/* Flagship Fluent 2 + Linear Surface Materials */
+.apex-surface {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-top-color: var(--border-top-highlight);
+  box-shadow: var(--shadow-card);
+  backdrop-filter: blur(var(--surface-blur)) saturate(135%);
+  -webkit-backdrop-filter: blur(var(--surface-blur)) saturate(135%);
 }
 
-/* Clean minimal scrollbar */
+.apex-elevated {
+  background-color: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-top-color: var(--border-top-highlight);
+  box-shadow: var(--shadow-elevated);
+  backdrop-filter: blur(var(--elevated-blur)) saturate(155%);
+  -webkit-backdrop-filter: blur(var(--elevated-blur)) saturate(155%);
+}
+
+/* Signature Hero Ambient Surface Wash + Windows 11 Fluent Reveal Cursor Catchlight */
+.apex-hero-card {
+  position: relative;
+  overflow: hidden;
+  background-image: radial-gradient(
+    ellipse 75% 65% at 8% 0%,
+    var(--hero-wash, var(--hero-wash-idle)),
+    transparent 72%
+  );
+}
+
+.apex-hero-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    320px circle at var(--mx, 50%) var(--my, 0%),
+    rgba(255, 255, 255, 0.065),
+    transparent 68%
+  );
+  transition: opacity 220ms ease;
+}
+
+[data-theme="light"] .apex-hero-card::before {
+  background: radial-gradient(
+    320px circle at var(--mx, 50%) var(--my, 0%),
+    rgba(20, 122, 69, 0.055),
+    transparent 68%
+  );
+}
+
+.apex-hero-card:hover::before {
+  opacity: 1;
+}
+
+.apex-tile-lift {
+  transition:
+    background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+    border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 180ms cubic-bezier(0.2, 0, 0, 1),
+    transform 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.apex-tile-lift:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.apex-tile-lift:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+/* Primary CTA tactile Fluent / Apple depth */
+.apex-btn-primary {
+  background: linear-gradient(180deg, var(--accent-top) 0%, var(--accent) 100%);
+  color: var(--fg-on-accent);
+  border-color: rgba(0, 0, 0, 0.14);
+  box-shadow: var(--shadow-primary-btn);
+}
+
+.apex-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, var(--accent-hover) 0%, var(--accent) 100%);
+  filter: brightness(1.03);
+}
+
+.apex-btn-primary:active:not(:disabled) {
+  background: var(--accent-active);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+
+.apex-btn-control {
+  background-color: var(--bg-control);
+  color: var(--fg-primary);
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-control);
+}
+
+.apex-btn-control:hover:not(:disabled) {
+  background-color: var(--bg-control-hover);
+  border-color: var(--border-strong);
+}
+
+/* Native select/option legibility across Windows dark & light WebView2 (always opaque options) */
+select {
+  background-color: var(--bg-control);
+  color: var(--fg-primary);
+}
+
+option {
+  background-color: var(--bg-option);
+  color: var(--fg-primary);
+}
+
+/* Minimal refined scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -74,25 +460,25 @@ pre {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: var(--scrollbar-thumb);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.24);
+  background: var(--scrollbar-thumb-hover);
 }
 
-/* Tactile Micro-Interactions & Focus Polish
- * Keep transform out of global button transitions so Framer Motion
- * whileHover/whileTap springs never fight CSS transitions. */
+/* Explicit transitions (never transition: all; never transform on buttons to avoid fighting Framer Motion) */
 button:not(:disabled) {
   cursor: pointer;
+  touch-action: manipulation;
   transition:
-    background-color 180ms ease,
-    border-color 180ms ease,
-    color 180ms ease,
-    box-shadow 180ms ease,
-    opacity 150ms ease;
+    background-color 140ms cubic-bezier(0.2, 0, 0, 1),
+    border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+    color 140ms cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 140ms cubic-bezier(0.2, 0, 0, 1),
+    filter 120ms ease,
+    opacity 120ms ease;
 }
 
 button:focus-visible,
@@ -101,21 +487,8 @@ input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
 [tabindex]:focus-visible {
-  outline: 2px solid rgba(59, 130, 246, 0.55);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
-}
-
-.apex-card-hover {
-  transition:
-    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 180ms ease,
-    background-color 180ms ease,
-    box-shadow 180ms ease;
-}
-
-.apex-card-hover:hover {
-  border-color: rgba(255, 255, 255, 0.16);
-  background-color: #13151c;
 }
 
 @media (prefers-reduced-motion: reduce) {

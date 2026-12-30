@@ -7,11 +7,11 @@
 **Безопасный user-mode игровой оптимизатор и FPS-бустер для Windows 10/11 (Zero Ring-0)**  
 Снижает input lag и микрофризы, поднимает 1% Low FPS — до **15.95× ниже задержка пробуждения планировщика (P99)**, **17.8× меньше джиттер кадра** и **5.66× выше 1% Low FPS** под фоновой нагрузкой в компактном установщике весом всего **3.31 МБ**.
 
-[![Rust](https://img.shields.io/badge/Rust-stable-090A0D?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
-[![Tauri v2](https://img.shields.io/badge/Tauri-v2-3B82F6?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
-[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-10B981?style=flat-square)](#возможности-и-архитектура)
-[![Safety](https://img.shields.io/badge/Драйверы%20ядра-Zero%20Ring--0-10B981?style=flat-square)](#безопасность-и-откат)
-[![Installer](https://img.shields.io/badge/NSIS%20Setup-3.30%20MiB-3B82F6?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
+[![Rust](https://img.shields.io/badge/Rust-stable-17181B?style=flat-square&logo=rust&logoColor=white)](src-tauri/Cargo.toml)
+[![Tauri v2](https://img.shields.io/badge/Tauri-v2-1F9D5C?style=flat-square&logo=tauri&logoColor=white)](src-tauri/tauri.conf.json)
+[![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1F9D5C?style=flat-square)](#возможности-и-архитектура)
+[![Safety](https://img.shields.io/badge/Драйверы%20ядра-Zero%20Ring--0-1F9D5C?style=flat-square)](#безопасность-и-откат)
+[![Installer](https://img.shields.io/badge/NSIS%20Setup-3.31%20MiB-2A2D34?style=flat-square)](https://github.com/perlyer/apex-core/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 
 [Скачать](https://github.com/perlyer/apex-core/releases/latest) · [Установка](#скачать-и-установить) · [Замеры](#реальные-замеры-на-железе-до--после) · [FAQ](#частые-вопросы) · [Сайт](https://perlyer.github.io/apex-core/) · [English](README.md) · [Changelog](CHANGELOG.md)
@@ -79,6 +79,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmarks.ps1
 
 ## Возможности и архитектура
 
+- **Интерфейс Windows 11 Fluent Precision и нативное матовое стекло DWM** — аппаратные материалы окна Windows 11 **Desktop Acrylic** (`DWMSBT_TRANSIENTWINDOW`), **Mica Alt** (`DWMSBT_TABBEDWINDOW`) и **Сплошной** с синхронизацией системного заголовка (`DWMWA_USE_IMMERSIVE_DARK_MODE`), авто-тема `Система` / `Тёмная` / `Светлая`, каркас NavigationView со сгруппированным сайдбаром и spring-перелётами, живой объект `CoreTelemetryEmblem`, 60-секундные спарклайны CPU/RAM, радиальное кольцо готовности, локальные шрифты `Inter Variable` + `JetBrains Mono Variable` и стеклянный **Compact Mini-HUD**.
 - **Boost в 1 клик, Per-Game overrides и Compact Mini-HUD** — автоматически распознаёт ~40 популярных игр и полноэкранные 3D-приложения (`Pure Physical` / `3D V-Cache CCD` + `High Priority` + отключение `EcoQoS` Power Throttling), уводит фоновые программы на хвостовые потоки с **Режимом стримера** (автозащита OBS, Streamlabs, NVIDIA Broadcast, Discord, Voicemeeter), поддерживает отдельные overrides на каждую игру (таймер / питание / разгрузка фона), профили `ПК (0.5 мс + High Perf)` / `Ноутбук (1.0 мс)` с **Battery Auto-Saver** (`GetSystemPowerStatus`), мини-окно **Compact Mini-HUD** (с живым индикатором `1% Low` и причины статтера), свой хоткей (`Ctrl+Shift+B`) и палитру команд `Ctrl+K`.
 - **ETW «Чёрный ящик» статтеров и живой топ `.sys`-драйверов DPC** — пассивно отслеживает провайдеры Windows ETW (`EVENT_TRACE_SYSTEM_LOGGER_MODE` + `DXGI`, `DxgKrnl`, `D3D12`, `Dwm-Core`, `Audio GlitchDetection`, `Antimalware`) в предвыделенный кольцевой буфер с нулевыми аллокациями (без Ring-0 драйверов и DLL-инжектов). Считает живые `Avg FPS`, `1% Low`, `0.1% Low`, `P99` и джаддер (отсекая экраны загрузки `≥ 2 с`), определяет точные `.sys`-драйверы пиков ISR/DPC (`NtQuerySystemInformation(11)`), замораживает окно `~280 мс` (`-250/+30 мс`) вокруг каждого фриза, ранжирует причины с оценкой уверенности (`0–100%`) и кнопками 1-click фиксов, экспортирует отчёты в JSON и прикрепляет сводку к истории сессий.
 - **16-пунктный Аудит, Детектор конфликтов и Frame-Time A/B** — встроенный 2-секундный тест `Sleep(1)` (`P99`, `Avg`, `Jitter`), анализатор CSV **Frame-Time A/B** (PresentMon / CapFrameX / FrameView / RTSS: `Avg`, `1% Low`, `0.1% Low`, статтеры и наложенный график), история сессий с наложенными 60-точечными DPC-кривыми и экспортом CSV, **Config Drift Guardian** (`desired_tweaks.json` + **детект обновлений драйвера GPU** через `DEVPKEY_Device_DriverVersion`) и проверка **16 параметров Windows** (`ReBAR`, `GPU MSI Mode`, `IRQ Affinity`, `Game Mode`, `GlobalTimerResolutionRequests`, схема питания, `MMCSS`, `Парковка ядер / USB / PCIe ASPM`, `GameDVR`, герцовка экрана, `HVCI/VBS`, `HAGS`, ширина/поколение `PCIe Link`, `RAM XMP/EXPO`, автозагрузка и **конфликты оверлеев/RGB**) с исправлением в 1 клик.

@@ -114,11 +114,16 @@ Many legacy "PC optimizers" rely on placebo registry tweaks or ship vulnerable t
 ```text
 apex-core/
 ├── docs/
+│   ├── index.html                     # Bilingual EN/RU Fluent Precision landing page (Dark/Light)
+│   ├── CODE_SIGNING.md
 │   └── RESEARCH_AND_ARCHITECTURE.md
+├── public/
+│   └── favicon.svg
 ├── src/                               # React 19 + TypeScript + Tailwind v4 Frontend
 │   ├── components/                    # Sidebar, TopBar, CompactHud, CommandPalette, OnboardingModal, FrametimeAnalyzerModal, TechInfoTooltip, UiMotion, Toast, BootSplash, BrandMark
+│   │   └── ui/                        # Shared Fluent Precision primitives (Button, Card, Badge, Tabs, SegmentedControl, Field, MetricTile, SectionHeader, EmptyState)
 │   ├── pages/                         # Dashboard, CpuCores, GpuInterrupts, RamTimer, StutterRecorder, BackupsLogs
-│   ├── lib/                           # Tauri invoke bridge (tauri.ts), i18n.tsx, frametimeParser.ts
+│   ├── lib/                           # Tauri invoke bridge (tauri.ts), i18n.tsx, theme.tsx (Theme + Windows 11 Acrylic/Mica/Solid), frametimeParser.ts
 │   └── types/                         # Shared TypeScript DTO definitions
 └── src-tauri/                         # Rust Backend (Tauri v2)
     └── src/
@@ -126,7 +131,7 @@ apex-core/
         ├── state.rs                   # AppState, Boost pipeline, pending-reboot helpers
         ├── tray.rs                    # System tray menu (Desktop/Laptop/Purge) & status icon
         ├── background.rs              # Hotkey listener, Autopilot/Watchdog & Auto-Purge loops
-        ├── commands.rs                # Typed async Tauri IPC commands
+        ├── commands.rs                # Typed async Tauri IPC commands + Windows 11 DWM Acrylic/Mica appearance (`set_window_appearance`)
         └── modules/
             ├── safety_vault.rs        # Elevation, Dry-Run, Baseline/Snapshots, Audit Log
             ├── settings.rs            # Settings, Built-in Presets, Share Codes, Session History, WinHTTP Updater

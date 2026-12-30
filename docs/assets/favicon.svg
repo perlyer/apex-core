@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#262A33"/>
+      <stop offset="100%" stop-color="#14171C"/>
+    </linearGradient>
+    <linearGradient id="emerald" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3ADB86"/>
+      <stop offset="100%" stop-color="#168A4E"/>
+    </linearGradient>
+    <linearGradient id="silver" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F6F8FB"/>
+      <stop offset="100%" stop-color="#D4DAE4"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="58" height="58" rx="13" fill="url(#bg)" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5"/>
+  <rect x="14.5" y="14.5" width="15.5" height="15.5" rx="3.8" fill="url(#silver)" fill-opacity="0.92"/>
+  <rect x="34" y="14.5" width="15.5" height="15.5" rx="3.8" fill="url(#emerald)"/>
+  <rect x="14.5" y="34" width="15.5" height="15.5" rx="3.8" fill="#F0F3F8" fill-opacity="0.30"/>
+  <rect x="34" y="34" width="15.5" height="15.5" rx="3.8" fill="url(#silver)" fill-opacity="0.92"/>
+</svg>

@@ -1,9 +1,25 @@
 import { useEffect } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Activity, ArrowUpRight, Cpu, HardDrive, Home, Radio, Settings, ShieldCheck, X } from "lucide-react";
+import {
+  Activity,
+  Blend,
+  Cpu,
+  HardDrive,
+  Home,
+  Monitor,
+  Moon,
+  Radio,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  Sun,
+  X,
+} from "lucide-react";
 import { BrandMark, GitHubIcon } from "./BrandMark";
-import { APEX_EASE, APEX_SPRING, registerOverlayEscape } from "./UiMotion";
+import { APEX_EASE, registerOverlayEscape } from "./UiMotion";
+import { IconButton, SegmentedControl, StatusDot } from "./ui";
 import { useLang, type AppLang } from "../lib/i18n";
+import { useTheme } from "../lib/theme";
 import type { NavTab } from "../types/apex";
 
 interface SidebarProps {
@@ -11,26 +27,53 @@ interface SidebarProps {
   onSelect: (tab: NavTab) => void;
   gamingModeActive: boolean;
   dryRun: boolean;
+  isElevated?: boolean;
   stutterRecorderActive?: boolean;
+  cpuPct?: number | null;
+  ramPct?: number | null;
+  hasUpdate?: boolean;
   appVersion?: string;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
+  onRequestElevation?: () => void;
   onChangeLanguage: (lang: AppLang) => void;
   onOpenGithub: () => void;
 }
 
-const NAV_ITEMS: Array<{
-  id: NavTab;
+interface NavGroup {
   labelEn: string;
   labelRu: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: "dashboard", labelEn: "Overview", labelRu: "Главная", icon: Home },
-  { id: "cpu", labelEn: "CPU Cores", labelRu: "Ядра CPU", icon: Cpu },
-  { id: "gpu", labelEn: "GPU & IRQ", labelRu: "GPU и IRQ", icon: HardDrive },
-  { id: "memory", labelEn: "RAM & Timer", labelRu: "RAM и Таймер", icon: Activity },
-  { id: "stutter", labelEn: "Stutter Radar", labelRu: "Радар статтеров", icon: Radio },
-  { id: "backups", labelEn: "Settings", labelRu: "Настройки", icon: Settings },
+  items: Array<{
+    id: NavTab;
+    labelEn: string;
+    labelRu: string;
+    icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+  }>;
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    labelEn: "Overview",
+    labelRu: "Обзор",
+    items: [{ id: "dashboard", labelEn: "Overview", labelRu: "Главная", icon: Home }],
+  },
+  {
+    labelEn: "System Tuning",
+    labelRu: "Тюнинг системы",
+    items: [
+      { id: "cpu", labelEn: "CPU Cores", labelRu: "Ядра CPU", icon: Cpu },
+      { id: "gpu", labelEn: "GPU & IRQ", labelRu: "GPU и IRQ", icon: HardDrive },
+      { id: "memory", labelEn: "RAM & Timer", labelRu: "RAM и Таймер", icon: Activity },
+    ],
+  },
+  {
+    labelEn: "Diagnostics",
+    labelRu: "Диагностика",
+    items: [
+      { id: "stutter", labelEn: "Stutter Radar", labelRu: "Статтеры", icon: Radio },
+      { id: "backups", labelEn: "Settings", labelRu: "Настройки", icon: Settings },
+    ],
+  },
 ];
 
 export function Sidebar({
@@ -38,198 +81,253 @@ export function Sidebar({
   onSelect,
   gamingModeActive,
   dryRun,
+  isElevated = false,
   stutterRecorderActive = false,
+  cpuPct = null,
+  ramPct = null,
+  hasUpdate = false,
   appVersion,
   mobileOpen = false,
   onCloseMobile,
+  onRequestElevation,
   onChangeLanguage,
   onOpenGithub,
 }: SidebarProps) {
   const { lang, t } = useLang();
+  const { mode: themeMode, material, cycleMode, cycleMaterial } = useTheme();
 
   useEffect(() => {
     if (!mobileOpen || !onCloseMobile) return;
     return registerOverlayEscape(onCloseMobile);
   }, [mobileOpen, onCloseMobile]);
 
+  const ThemeIcon = themeMode === "system" ? Monitor : themeMode === "dark" ? Moon : Sun;
+  const themeTooltip =
+    themeMode === "system"
+      ? t("Theme: System (click to switch)", "Тема: Системная (нажмите для смены)")
+      : themeMode === "dark"
+        ? t("Theme: Dark (click to switch)", "Тема: Тёмная (нажмите для смены)")
+        : t("Theme: Light (click to switch)", "Тема: Светлая (нажмите для смены)");
+
+  const materialTooltip =
+    material === "acrylic"
+      ? t("Glass: Acrylic (click to cycle Mica / Solid)", "Стекло: Акрил (нажмите для Mica / Сплошной)")
+      : material === "mica"
+        ? t("Glass: Mica (click to cycle Solid / Acrylic)", "Стекло: Mica (нажмите для Сплошной / Акрил)")
+        : t("Material: Solid (click to enable Windows 11 Glass)", "Материал: Сплошной (нажмите для матового стекла)");
+
+  const renderTrailingMeta = (id: NavTab) => {
+    if (id === "cpu" && cpuPct !== null) {
+      return (
+        <span className="font-mono text-[10.5px] tabular-nums text-[var(--fg-muted)] shrink-0">
+          {Math.round(cpuPct)}%
+        </span>
+      );
+    }
+    if (id === "memory" && ramPct !== null) {
+      return (
+        <span className="font-mono text-[10.5px] tabular-nums text-[var(--fg-muted)] shrink-0">
+          {Math.round(ramPct)}%
+        </span>
+      );
+    }
+    if (id === "stutter" && stutterRecorderActive) {
+      return (
+        <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--status-ok-text)] shrink-0">
+          <StatusDot tone="ok" pulse />
+          REC
+        </span>
+      );
+    }
+    if (id === "backups" && hasUpdate) {
+      return <StatusDot tone="accent" />;
+    }
+    return null;
+  };
+
   const renderContent = (isDrawer: boolean) => (
     <>
-      <div>
-        <div className="px-4 py-4 border-b border-white/[0.08] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-3 min-w-0">
-            <BrandMark size={34} boostActive={gamingModeActive} />
+      <div className="min-w-0">
+        <div className="h-[52px] px-4 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandMark size={30} boostActive={gamingModeActive} />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="apex-hero-title text-[15px] text-zinc-100">ApexCore</span>
-                <span className="apex-micro-badge px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400">
+                <span className="apex-card-title text-[14px] text-[var(--fg-primary)]" translate="no">
+                  ApexCore
+                </span>
+                <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-[var(--bg-control)] border border-[var(--border-subtle)] text-[var(--fg-muted)]">
                   {appVersion ?? "0.3.1"}
                 </span>
               </div>
-              <p className="text-[11px] text-zinc-500 truncate">User-Mode Optimizer</p>
+              <p className="text-[10.5px] text-[var(--fg-muted)] leading-none mt-1 truncate" translate="no">
+                User-Mode · Windows 11
+              </p>
             </div>
           </div>
           {isDrawer && onCloseMobile && (
-            <button
-              type="button"
+            <IconButton
+              variant="ghost"
+              size="xs"
               onClick={onCloseMobile}
               aria-label={t("Close navigation menu", "Закрыть меню навигации")}
-              className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-zinc-100 shrink-0"
             >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
+              <X className="h-4 w-4" strokeWidth={1.65} aria-hidden="true" />
+            </IconButton>
           )}
         </div>
 
-        <nav className="p-2.5 space-y-1" aria-label={t("Primary navigation", "Основная навигация")}>
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <motion.button
-                key={item.id}
-                type="button"
-                whileHover={{ x: 2 }}
-                whileTap={{ scale: 0.98 }}
-                transition={{ duration: 0.14 }}
-                onClick={() => {
-                  onSelect(item.id);
-                  if (isDrawer) onCloseMobile?.();
-                }}
-                aria-current={active ? "page" : undefined}
-                className={`relative w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left transition-colors ${
-                  active ? "text-zinc-100" : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.03]"
-                }`}
-              >
-                {active && !isDrawer && (
-                  <motion.div
-                    layoutId="sidebar-active-pill"
-                    transition={APEX_SPRING}
-                    className="absolute inset-0 rounded-lg bg-[#151824] border border-blue-500/40 shadow-[0_0_16px_rgba(59,130,246,0.12)]"
-                  />
-                )}
-                {active && isDrawer && (
-                  <div className="absolute inset-0 rounded-lg bg-[#151824] border border-blue-500/40 shadow-[0_0_16px_rgba(59,130,246,0.12)]" />
-                )}
-                {active && !isDrawer && (
-                  <motion.div
-                    layoutId="sidebar-active-bar"
-                    transition={APEX_SPRING}
-                    className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-blue-400"
-                  />
-                )}
-                {active && isDrawer && (
-                  <div className="absolute left-0 top-2 bottom-2 w-0.5 rounded-r bg-blue-400" />
-                )}
-                <Icon
-                  className={`relative z-10 h-4 w-4 shrink-0 transition-colors ${
-                    active ? "text-blue-400" : "text-zinc-500"
-                  }`}
-                />
-                <span className="relative z-10 apex-card-title text-[13px] truncate">
-                  {t(item.labelEn, item.labelRu)}
-                </span>
-                {item.id === "stutter" && stutterRecorderActive && (
-                  <span
-                    className="relative z-10 ml-auto h-2 w-2 rounded-full bg-emerald-400 animate-pulse shrink-0"
-                    title={t("ETW Recorder Active", "ETW регистратор активен")}
-                  />
-                )}
-              </motion.button>
-            );
-          })}
+        <nav className="px-2.5 pt-2 pb-3 space-y-4" aria-label={t("Primary navigation", "Основная навигация")}>
+          {NAV_GROUPS.map((group) => (
+            <div key={group.labelEn} className="space-y-1">
+              <div className="px-2.5 apex-micro-badge text-[var(--fg-muted)]">
+                {t(group.labelEn, group.labelRu)}
+              </div>
+              <div className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        onSelect(item.id);
+                        if (isDrawer) onCloseMobile?.();
+                      }}
+                      aria-current={active ? "page" : undefined}
+                      className={`relative w-full flex items-center gap-2.5 px-2.5 py-[7px] rounded-[7px] text-left text-[12.5px] min-w-0 ${
+                        active
+                          ? "text-[var(--fg-primary)] font-semibold"
+                          : "text-[var(--fg-secondary)] hover:bg-[var(--bg-control)] hover:text-[var(--fg-primary)] font-medium"
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId={isDrawer ? "apex-nav-pill-drawer" : "apex-nav-pill-desktop"}
+                          transition={{ type: "spring", stiffness: 520, damping: 38, mass: 0.8 }}
+                          aria-hidden="true"
+                          className="absolute inset-0 rounded-[7px] bg-[var(--nav-active-bg)] border border-[var(--nav-active-border)] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                        />
+                      )}
+                      <Icon
+                        strokeWidth={active ? 1.8 : 1.65}
+                        className={`relative z-10 h-4 w-4 shrink-0 ${
+                          active ? "text-[var(--accent-text)]" : "text-[var(--fg-muted)]"
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span className="relative z-10 truncate flex-1">{t(item.labelEn, item.labelRu)}</span>
+                      <span className="relative z-10">{renderTrailingMeta(item.id)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </nav>
       </div>
 
-      <div className="p-3 border-t border-white/[0.08] space-y-2.5">
-        <div className="rounded-lg border border-white/[0.08] bg-[#101116] px-3 py-2.5 flex items-center gap-2.5">
-          <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" aria-hidden="true" />
-          <div className="min-w-0 leading-tight">
-            <div className="text-[11px] font-medium text-zinc-200 leading-tight">Zero Ring-0</div>
-            <div className="text-[10px] text-zinc-500 leading-tight mt-0.5">
-              {t("Anti-Cheat Safe", "Античит-безопасно")}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between px-1">
-          <span className="text-[11px] text-zinc-500">{t("Status", "Статус")}</span>
-          <span
-            className={`apex-micro-badge flex items-center gap-1.5 ${
-              gamingModeActive
-                ? "text-emerald-400"
-                : dryRun
-                  ? "text-amber-400"
-                  : "text-zinc-300"
-            }`}
-          >
-            <motion.span
-              animate={gamingModeActive ? { scale: [1, 1.35, 1] } : { scale: 1 }}
-              transition={
+      <div className="p-3 space-y-2.5">
+        <div className="apex-surface rounded-[10px] px-3 py-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-[11.5px]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-primary)] truncate" translate="no">
+              <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" strokeWidth={1.7} aria-hidden="true" />
+              <span>Zero Ring-0</span>
+            </span>
+            <span
+              className={`inline-flex items-center gap-1.5 font-mono text-[10.5px] font-medium shrink-0 ${
                 gamingModeActive
-                  ? { repeat: Infinity, duration: 1.8, ease: "easeInOut" }
-                  : { duration: 0.15 }
-              }
-              className={`h-1.5 w-1.5 rounded-full ${
-                gamingModeActive ? "bg-emerald-400" : dryRun ? "bg-amber-400" : "bg-red-500"
+                  ? "text-[var(--status-ok-text)]"
+                  : dryRun
+                    ? "text-[var(--status-warn-text)]"
+                    : "text-[var(--fg-muted)]"
               }`}
-            />
-            {gamingModeActive ? "BOOST ON" : dryRun ? "DRY-RUN" : t("IDLE", "ОЖИДАНИЕ")}
-          </span>
-        </div>
+            >
+              <StatusDot tone={gamingModeActive ? "ok" : dryRun ? "warn" : "idle"} />
+              {gamingModeActive ? "BOOST" : dryRun ? "DRY" : t("IDLE", "ПОКОЙ")}
+            </span>
+          </div>
 
-        <div className="flex items-center justify-between px-1">
-          <span className="text-[11px] text-zinc-500">{t("Language", "Язык")}</span>
-          <div className="inline-flex items-center rounded-md border border-white/10 bg-[#101116] p-0.5 text-[10px] font-mono">
-            {(["en", "ru"] as const).map((code) => {
-              const selected = lang === code;
-              return (
-                <button
-                  key={code}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => onChangeLanguage(code)}
-                  className={`px-2 py-0.5 rounded transition-colors ${
-                    selected
-                      ? "bg-blue-500/25 text-blue-200 font-semibold"
-                      : "text-zinc-500 hover:text-zinc-200"
-                  }`}
-                >
-                  {code.toUpperCase()}
-                </button>
-              );
-            })}
+          <div className="flex items-center justify-between gap-2 text-[11px] pt-1.5 border-t border-[var(--border-subtle)]">
+            <span className="text-[var(--fg-muted)]">{t("Privileges", "Права ОС")}</span>
+            {isElevated ? (
+              <span className="font-mono text-[11px] text-[var(--status-ok-text)]">
+                {t("Admin", "Админ")}
+              </span>
+            ) : onRequestElevation ? (
+              <button
+                type="button"
+                onClick={onRequestElevation}
+                className="inline-flex items-center gap-1 font-mono text-[11px] text-[var(--status-warn-text)] hover:underline"
+              >
+                <ShieldAlert className="h-3 w-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+                <span>{t("Elevate", "Запросить")}</span>
+              </button>
+            ) : (
+              <span className="font-mono text-[11px] text-[var(--fg-muted)]">User</span>
+            )}
           </div>
         </div>
 
-        <motion.button
-          type="button"
-          whileHover={{ y: -1 }}
-          whileTap={{ scale: 0.97 }}
-          onClick={onOpenGithub}
-          title={t(
-            "Open GitHub repository (perlyer/apex-core)",
-            "Открыть репозиторий на GitHub (perlyer/apex-core)"
-          )}
-          className="w-full rounded-lg border border-white/[0.08] bg-[#101116] px-3 py-2 flex items-center justify-between text-xs text-zinc-300 hover:border-blue-500/45 hover:text-zinc-100"
-        >
-          <span className="inline-flex items-center gap-2 min-w-0">
-            <GitHubIcon className="h-3.5 w-3.5 text-zinc-200 shrink-0" />
-            <span className="truncate font-medium">perlyer/apex-core</span>
-          </span>
-          <ArrowUpRight className="h-3.5 w-3.5 text-zinc-500 shrink-0" aria-hidden="true" />
-        </motion.button>
+        <div className="flex items-center justify-between gap-1">
+          <SegmentedControl
+            size="xs"
+            value={lang}
+            onChange={onChangeLanguage}
+            ariaLabel={t("Language", "Язык")}
+            options={[
+              { value: "en", label: "EN" },
+              { value: "ru", label: "RU" },
+            ]}
+          />
+
+          <div className="flex items-center gap-1">
+            <IconButton
+              size="xs"
+              variant="secondary"
+              active={material !== "solid"}
+              onClick={cycleMaterial}
+              title={materialTooltip}
+              aria-label={materialTooltip}
+            >
+              <Blend className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+            </IconButton>
+
+            <IconButton
+              size="xs"
+              variant="secondary"
+              onClick={cycleMode}
+              title={themeTooltip}
+              aria-label={themeTooltip}
+            >
+              <ThemeIcon className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+            </IconButton>
+
+            <IconButton
+              size="xs"
+              variant="secondary"
+              onClick={onOpenGithub}
+              title={t(
+                "Open GitHub repository (perlyer/apex-core)",
+                "Открыть репозиторий на GitHub (perlyer/apex-core)"
+              )}
+              aria-label={t("Open GitHub repository", "Открыть репозиторий GitHub")}
+            >
+              <GitHubIcon className="h-3.5 w-3.5" />
+            </IconButton>
+          </div>
+        </div>
       </div>
     </>
   );
 
   return (
     <>
-      {/* Desktop persistent sidebar (md and wider) */}
-      <aside className="hidden md:flex w-56 shrink-0 border-r border-white/[0.08] bg-[#0b0c10] flex-col justify-between select-none">
+      <aside className="hidden md:flex w-[224px] shrink-0 bg-[var(--bg-chrome)] flex-col justify-between select-none">
         {renderContent(false)}
       </aside>
 
-      {/* Narrow viewport slide-over navigation drawer (<md) */}
       <AnimatePresence>
         {mobileOpen && (
           <>
@@ -237,19 +335,19 @@ export function Sidebar({
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              transition={{ duration: 0.16, ease: APEX_EASE }}
+              transition={{ duration: 0.14, ease: APEX_EASE }}
               onClick={onCloseMobile}
-              className="fixed inset-0 z-[70] bg-black/65 backdrop-blur-xs md:hidden"
+              className="fixed inset-0 z-[70] bg-[var(--bg-overlay)] backdrop-blur-xs md:hidden"
             />
             <motion.aside
               role="dialog"
               aria-modal="true"
               aria-label={t("Navigation menu", "Меню навигации")}
-              initial={{ x: -248 }}
+              initial={{ x: -240 }}
               animate={{ x: 0 }}
-              exit={{ x: -248 }}
-              transition={{ duration: 0.2, ease: APEX_EASE }}
-              className="fixed inset-y-0 left-0 z-[75] w-60 max-w-[82vw] border-r border-white/[0.1] bg-[#0b0c10] flex flex-col justify-between select-none overflow-y-auto overscroll-contain shadow-2xl md:hidden"
+              exit={{ x: -240 }}
+              transition={{ duration: 0.17, ease: APEX_EASE }}
+              className="fixed inset-y-0 left-0 z-[75] w-60 max-w-[82vw] border-r border-[var(--border-strong)] apex-elevated flex flex-col justify-between select-none overflow-y-auto overscroll-contain md:hidden"
             >
               {renderContent(true)}
             </motion.aside>

@@ -5,53 +5,64 @@ interface BrandMarkProps {
 }
 
 export function BrandMark({
-  size = 36,
+  size = 32,
   boostActive = false,
   className = "",
 }: BrandMarkProps) {
-  const accentColor = boostActive ? "#10B981" : "#3B82F6";
+  const accentTop = boostActive ? "#34d399" : "var(--accent-top)";
+  const accentBottom = boostActive ? "var(--status-ok)" : "var(--accent)";
 
   return (
     <div
       style={{ width: size, height: size }}
-      className={`relative shrink-0 rounded-[22%] border border-white/15 bg-[#0d0f16] overflow-hidden flex items-center justify-center shadow-inner ${className}`}
+      className={`relative shrink-0 rounded-[24%] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[var(--shadow-control)] flex items-center justify-center overflow-hidden ${className}`}
     >
-      {/* Subtle architectural dot pattern */}
-      <div
-        className="absolute inset-0 opacity-45"
-        style={{
-          backgroundImage: "radial-gradient(rgba(255,255,255,0.22) 1px, transparent 1px)",
-          backgroundSize: `${Math.max(5, Math.round(size * 0.17))}px ${Math.max(5, Math.round(size * 0.17))}px`,
-        }}
-      />
-      {/* Subtle ambient glow behind the accent square */}
-      <div
-        className="absolute -top-1 -right-1 rounded-full blur-md opacity-45 transition-colors duration-300"
-        style={{
-          width: size * 0.65,
-          height: size * 0.65,
-          backgroundColor: accentColor,
-        }}
-      />
-      {/* 4 clean squares (3 neutral + 1 accent) */}
       <svg
-        viewBox="0 0 32 32"
-        className="relative z-10"
-        style={{ width: size * 0.6, height: size * 0.6 }}
+        viewBox="0 0 28 28"
+        style={{ width: Math.round(size * 0.66), height: Math.round(size * 0.66) }}
         aria-hidden="true"
       >
-        <rect x="3" y="3" width="11.5" height="11.5" rx="3" fill="#DFE4F0" />
+        <defs>
+          <linearGradient id="apex-core-die" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={accentTop} />
+            <stop offset="100%" stopColor={accentBottom} />
+          </linearGradient>
+        </defs>
         <rect
-          x="17.5"
-          y="3"
-          width="11.5"
-          height="11.5"
-          rx="3"
-          fill={accentColor}
-          className="transition-colors duration-300"
+          x="2.5"
+          y="2.5"
+          width="10"
+          height="10"
+          rx="2.4"
+          fill="var(--fg-primary)"
+          fillOpacity="0.86"
         />
-        <rect x="3" y="17.5" width="11.5" height="11.5" rx="3" fill="#DFE4F0" />
-        <rect x="17.5" y="17.5" width="11.5" height="11.5" rx="3" fill="#DFE4F0" />
+        <rect
+          x="15.5"
+          y="2.5"
+          width="10"
+          height="10"
+          rx="2.4"
+          fill="url(#apex-core-die)"
+        />
+        <rect
+          x="2.5"
+          y="15.5"
+          width="10"
+          height="10"
+          rx="2.4"
+          fill="var(--fg-primary)"
+          fillOpacity="0.30"
+        />
+        <rect
+          x="15.5"
+          y="15.5"
+          width="10"
+          height="10"
+          rx="2.4"
+          fill="var(--fg-primary)"
+          fillOpacity="0.86"
+        />
       </svg>
     </div>
   );

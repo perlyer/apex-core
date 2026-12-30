@@ -20,7 +20,7 @@
         "minWidth": 960,
         "minHeight": 640,
         "visible": false,
-        "backgroundColor": "#090A0D"
+        "transparent": true
       }
     ],
     "security": {

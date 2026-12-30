@@ -1,6 +1,7 @@
 import { useState, type DragEvent } from "react";
-import { Activity, Sparkles, Trash2, Upload } from "lucide-react";
+import { Activity, Sparkles, Trash2, Upload, X } from "lucide-react";
 import { AnimatedModal } from "./UiMotion";
+import { Button, Card, EmptyState, IconButton } from "./ui";
 import { useLang } from "../lib/i18n";
 import { api } from "../lib/tauri";
 import {
@@ -15,7 +16,11 @@ interface FrametimeAnalyzerModalProps {
   onClose: () => void;
 }
 
-function formatSignedPct(before: number, after: number, higherIsBetter: boolean): {
+function formatSignedPct(
+  before: number,
+  after: number,
+  higherIsBetter: boolean
+): {
   text: string;
   good: boolean;
 } {
@@ -119,44 +124,42 @@ export function FrametimeAnalyzerModal({ open, onClose }: FrametimeAnalyzerModal
     baseline && boosted ? formatSignedPct(baseline.p99Ms, boosted.p99Ms, false) : null;
 
   return (
-    <AnimatedModal open={open} onClose={onClose} maxWidthClass="max-w-2xl">
+    <AnimatedModal
+      open={open}
+      onClose={onClose}
+      maxWidthClass="max-w-2xl"
+      ariaLabel={t("Frame-Time A/B Analyzer", "Сравнение Frame-Time A/B")}
+    >
       <div className="space-y-4">
-        <div className="flex items-start justify-between border-b border-white/[0.08] pb-3 gap-3">
-          <div>
-            <div className="apex-micro-badge text-emerald-400">
+        <div className="flex items-start justify-between border-b border-[var(--border-subtle)] pb-3 gap-3">
+          <div className="min-w-0">
+            <div className="apex-micro-badge text-[var(--accent-text)]">
               {t("PRESENTMON / CAPFRAMEX / RTSS CSV", "АНАЛИЗ КАДРОВОГО ВРЕМЕНИ CSV")}
             </div>
-            <h3 className="apex-card-title text-base text-zinc-100 mt-1 flex items-center gap-2">
-              <Activity className="h-4 w-4 text-emerald-400" />
+            <h2 className="apex-card-title text-base text-[var(--fg-primary)] mt-1 flex items-center gap-2">
+              <Activity className="h-4 w-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
               <span>{t("Frame-Time A/B Analyzer", "Сравнение Frame-Time A/B")}</span>
-            </h3>
+            </h2>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             {(baseline || boosted) && (
-              <button
-                type="button"
-                onClick={handleClear}
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-zinc-900 px-2 py-1 text-xs text-zinc-400 hover:text-rose-300"
-              >
-                <Trash2 className="h-3 w-3" />
+              <Button variant="ghost" size="xs" onClick={handleClear}>
+                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
                 <span>{t("Clear", "Сбросить")}</span>
-              </button>
+              </Button>
             )}
-            <button
-              type="button"
-              onClick={handleLoadDemo}
-              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
-            >
-              <Sparkles className="h-3 w-3" />
+            <Button variant="secondary" size="xs" onClick={handleLoadDemo}>
+              <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)]" strokeWidth={1.65} aria-hidden="true" />
               <span>{t("Load Demo A/B", "Демо A/B")}</span>
-            </button>
-            <button
-              type="button"
+            </Button>
+            <IconButton
+              variant="ghost"
+              size="xs"
               onClick={onClose}
-              className="text-xs text-zinc-400 hover:text-white px-1.5 py-1"
+              aria-label={t("Close", "Закрыть")}
             >
-              {t("Close", "Закрыть")}
-            </button>
+              <X className="h-4 w-4" strokeWidth={1.65} aria-hidden="true" />
+            </IconButton>
           </div>
         </div>
 
@@ -171,25 +174,25 @@ export function FrametimeAnalyzerModal({ open, onClose }: FrametimeAnalyzerModal
             }}
             onDragLeave={() => setDragSlot((cur) => (cur === "base" ? null : cur))}
             onDrop={(e) => handleDrop("base", e)}
-            className={`text-left rounded-xl border p-3 flex items-center justify-between gap-2 transition-colors disabled:opacity-60 ${
+            className={`text-left rounded-lg border p-3 flex items-center justify-between gap-2 disabled:opacity-60 ${
               dragSlot === "base"
-                ? "border-amber-300 bg-amber-500/20"
-                : "border-amber-500/35 bg-amber-500/[0.06] hover:border-amber-400/60 hover:bg-amber-500/[0.11]"
+                ? "border-[var(--status-warn)] bg-[var(--status-warn-bg)]"
+                : "border-[var(--status-warn-border)] bg-[var(--bg-inset)] hover:bg-[var(--bg-surface-hover)]"
             }`}
           >
             <div className="min-w-0">
-              <div className="font-semibold text-amber-200">
+              <div className="font-semibold text-[var(--status-warn-text)]">
                 {t("A · Baseline CSV (Before)", "A · Базовый CSV (До)")}
               </div>
-              <div className="font-mono text-[10.5px] text-zinc-400 truncate mt-0.5">
+              <div className="font-mono text-[11px] text-[var(--fg-secondary)] truncate mt-0.5">
                 {pickingSlot === "base"
-                  ? t("Opening file dialog...", "Открытие выбора файла...")
+                  ? t("Opening file dialog…", "Открытие выбора файла…")
                   : baseline
                     ? `${baseline.label} · ${baseline.frameCount}f`
                     : t("Click or drop PresentMon / CapFrameX CSV", "Нажмите или перетащите CSV")}
               </div>
             </div>
-            <Upload className="h-4 w-4 text-amber-300 shrink-0" />
+            <Upload className="h-4 w-4 text-[var(--status-warn-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
           </button>
 
           <button
@@ -202,136 +205,138 @@ export function FrametimeAnalyzerModal({ open, onClose }: FrametimeAnalyzerModal
             }}
             onDragLeave={() => setDragSlot((cur) => (cur === "boost" ? null : cur))}
             onDrop={(e) => handleDrop("boost", e)}
-            className={`text-left rounded-xl border p-3 flex items-center justify-between gap-2 transition-colors disabled:opacity-60 ${
+            className={`text-left rounded-lg border p-3 flex items-center justify-between gap-2 disabled:opacity-60 ${
               dragSlot === "boost"
-                ? "border-emerald-300 bg-emerald-500/20"
-                : "border-emerald-500/35 bg-emerald-500/[0.06] hover:border-emerald-400/60 hover:bg-emerald-500/[0.11]"
+                ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                : "border-[var(--accent-border)] bg-[var(--bg-inset)] hover:bg-[var(--bg-surface-hover)]"
             }`}
           >
             <div className="min-w-0">
-              <div className="font-semibold text-emerald-200">
+              <div className="font-semibold text-[var(--accent-text)]">
                 {t("B · ApexCore CSV (After)", "B · ApexCore CSV (После)")}
               </div>
-              <div className="font-mono text-[10.5px] text-zinc-400 truncate mt-0.5">
+              <div className="font-mono text-[11px] text-[var(--fg-secondary)] truncate mt-0.5">
                 {pickingSlot === "boost"
-                  ? t("Opening file dialog...", "Открытие выбора файла...")
+                  ? t("Opening file dialog…", "Открытие выбора файла…")
                   : boosted
                     ? `${boosted.label} · ${boosted.frameCount}f`
                     : t("Click or drop PresentMon / CapFrameX CSV", "Нажмите или перетащите CSV")}
               </div>
             </div>
-            <Upload className="h-4 w-4 text-emerald-300 shrink-0" />
+            <Upload className="h-4 w-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.65} aria-hidden="true" />
           </button>
         </div>
 
         {error && (
-          <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+          <div className="rounded-lg border border-[var(--status-err-border)] bg-[var(--status-err-bg)] px-3 py-2 text-xs text-[var(--status-err-text)]">
             {error}
           </div>
         )}
 
         {!baseline && !boosted && (
-          <div className="rounded-xl border border-dashed border-white/[0.10] bg-[#0b0c10]/60 px-4 py-6 text-center space-y-2 text-xs text-zinc-400">
-            <div>
-              {t(
-                "Pick two PresentMon, CapFrameX, FrameView, or RTSS CSV captures (or drag & drop them above) to compare Avg FPS, 1% / 0.1% Low, P99, and stutters.",
-                "Выберите два CSV-лога PresentMon, CapFrameX, FrameView или RTSS (либо перетащите их выше) для сравнения Avg FPS, 1% / 0.1% Low, P99 и статтеров."
-              )}
-            </div>
-            <div className="text-[11px] text-zinc-500">
-              {t(
-                "No logs yet? Click «Load Demo A/B» to preview an instant comparison.",
-                "Нет логов под рукой? Нажмите «Демо A/B», чтобы сразу посмотреть пример сравнения."
-              )}
-            </div>
-          </div>
+          <EmptyState
+            icon={<Activity className="h-5 w-5" strokeWidth={1.65} aria-hidden="true" />}
+            title={t("Compare before & after captures", "Сравните замеры «до» и «после»")}
+            description={t(
+              "Pick two PresentMon, CapFrameX, FrameView, or RTSS CSV captures above to compare Avg FPS, 1% / 0.1% Low, P99, and stutters — or click Load Demo A/B.",
+              "Выберите два CSV-лога PresentMon, CapFrameX, FrameView или RTSS выше для сравнения Avg FPS, 1% / 0.1% Low, P99 и статтеров — либо нажмите «Демо A/B»."
+            )}
+          />
         )}
 
         {(baseline || boosted) && (
           <div className="space-y-3">
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono">
-              <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-2.5 py-2">
-                <div className="text-[10px] font-sans text-zinc-500">Avg FPS</div>
-                <div className="text-sm font-bold text-zinc-100 mt-0.5">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono tabular-nums">
+              <Card.Inset className="px-2.5 py-2">
+                <div className="text-[10.5px] font-sans text-[var(--fg-muted)]">Avg FPS</div>
+                <div className="text-sm font-semibold text-[var(--fg-primary)] mt-0.5">
                   {(boosted ?? baseline)!.avgFps.toFixed(0)}
                 </div>
                 {avgDelta && (
-                  <div className={`text-[10px] ${avgDelta.good ? "text-emerald-400" : "text-amber-400"}`}>
+                  <div className={`text-[10.5px] ${avgDelta.good ? "text-[var(--status-ok-text)]" : "text-[var(--status-warn-text)]"}`}>
                     {avgDelta.text}
                   </div>
                 )}
-              </div>
-              <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-2.5 py-2">
-                <div className="text-[10px] font-sans text-zinc-500">1% Low</div>
-                <div className="text-sm font-bold text-emerald-300 mt-0.5">
+              </Card.Inset>
+
+              <Card.Inset className="px-2.5 py-2">
+                <div className="text-[10.5px] font-sans text-[var(--fg-muted)]">1% Low</div>
+                <div className="text-sm font-semibold text-[var(--accent-text)] mt-0.5">
                   {(boosted ?? baseline)!.low1Fps.toFixed(0)}
                 </div>
                 {low1Delta && (
-                  <div className={`text-[10px] ${low1Delta.good ? "text-emerald-400" : "text-amber-400"}`}>
+                  <div className={`text-[10.5px] ${low1Delta.good ? "text-[var(--status-ok-text)]" : "text-[var(--status-warn-text)]"}`}>
                     {low1Delta.text}
                   </div>
                 )}
-              </div>
-              <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-2.5 py-2">
-                <div className="text-[10px] font-sans text-zinc-500">0.1% Low</div>
-                <div className="text-sm font-bold text-blue-300 mt-0.5">
+              </Card.Inset>
+
+              <Card.Inset className="px-2.5 py-2">
+                <div className="text-[10.5px] font-sans text-[var(--fg-muted)]">0.1% Low</div>
+                <div className="text-sm font-semibold text-[var(--series-blue-text)] mt-0.5">
                   {(boosted ?? baseline)!.low01Fps.toFixed(0)}
                 </div>
                 {low01Delta && (
-                  <div className={`text-[10px] ${low01Delta.good ? "text-emerald-400" : "text-amber-400"}`}>
+                  <div className={`text-[10.5px] ${low01Delta.good ? "text-[var(--status-ok-text)]" : "text-[var(--status-warn-text)]"}`}>
                     {low01Delta.text}
                   </div>
                 )}
-              </div>
-              <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-2.5 py-2">
-                <div className="text-[10px] font-sans text-zinc-500">P99 ms</div>
-                <div className="text-sm font-bold text-zinc-100 mt-0.5">
+              </Card.Inset>
+
+              <Card.Inset className="px-2.5 py-2">
+                <div className="text-[10.5px] font-sans text-[var(--fg-muted)]">P99 ms</div>
+                <div className="text-sm font-semibold text-[var(--fg-primary)] mt-0.5">
                   {(boosted ?? baseline)!.p99Ms.toFixed(2)}
                 </div>
                 {p99Delta && (
-                  <div className={`text-[10px] ${p99Delta.good ? "text-emerald-400" : "text-amber-400"}`}>
+                  <div className={`text-[10.5px] ${p99Delta.good ? "text-[var(--status-ok-text)]" : "text-[var(--status-warn-text)]"}`}>
                     {p99Delta.text}
                   </div>
                 )}
-              </div>
-              <div className="rounded-lg border border-white/[0.08] bg-[#0b0c10] px-2.5 py-2">
-                <div className="text-[10px] font-sans text-zinc-500">{t("Stutters", "Статтеры")}</div>
-                <div className="text-sm font-bold text-amber-300 mt-0.5">
+              </Card.Inset>
+
+              <Card.Inset className="px-2.5 py-2">
+                <div className="text-[10.5px] font-sans text-[var(--fg-muted)]">
+                  {t("Stutters", "Статтеры")}
+                </div>
+                <div className="text-sm font-semibold text-[var(--status-warn-text)] mt-0.5">
                   {(boosted ?? baseline)!.stutterCount}
                 </div>
                 {baseline && boosted && (
-                  <div className="text-[10px] text-zinc-400">
+                  <div className="text-[10.5px] text-[var(--fg-muted)]">
                     {baseline.stutterCount} → {boosted.stutterCount}
                   </div>
                 )}
-              </div>
+              </Card.Inset>
             </div>
 
-            <div className="rounded-xl border border-white/[0.08] bg-[#0b0c10] p-3 space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400">
-                <span>{t("Frame-Time Curve (lower & flatter is smoother)", "График времени кадра (ниже и ровнее = плавнее)")}</span>
+            <Card.Inset className="p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[var(--fg-secondary)]">
+                <span>
+                  {t("Frame-Time Curve (lower & flatter is smoother)", "График времени кадра (ниже и ровнее = плавнее)")}
+                </span>
                 <div className="flex items-center gap-3">
                   {baseline && (
-                    <span className="inline-flex items-center gap-1 text-amber-300">
-                      <span className="h-2 w-2 rounded-full bg-amber-400" />
+                    <span className="inline-flex items-center gap-1.5 text-[var(--status-warn-text)]">
+                      <span className="h-2 w-2 rounded-full bg-[var(--status-warn)]" />
                       Baseline
                     </span>
                   )}
                   {boosted && (
-                    <span className="inline-flex items-center gap-1 text-emerald-300">
-                      <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                    <span className="inline-flex items-center gap-1.5 text-[var(--accent-text)]">
+                      <span className="h-2 w-2 rounded-full bg-[var(--accent)]" />
                       ApexCore
                     </span>
                   )}
                 </div>
               </div>
-              <svg viewBox="0 0 560 120" className="w-full h-32 overflow-visible">
-                <line x1="0" x2="560" y1="112" y2="112" stroke="rgba(255,255,255,0.08)" strokeWidth="1" />
-                <line x1="0" x2="560" y1="60" y2="60" stroke="rgba(255,255,255,0.05)" strokeDasharray="4 4" strokeWidth="1" />
+              <svg viewBox="0 0 560 120" className="w-full h-32 overflow-visible" aria-hidden="true">
+                <line x1="0" x2="560" y1="112" y2="112" stroke="var(--border-default)" strokeWidth="1" />
+                <line x1="0" x2="560" y1="60" y2="60" stroke="var(--border-subtle)" strokeDasharray="4 4" strokeWidth="1" />
                 {baseline && (
                   <polyline
                     fill="none"
-                    stroke="#f59e0b"
+                    stroke="var(--status-warn)"
                     strokeWidth="1.6"
                     strokeOpacity="0.85"
                     strokeLinejoin="round"
@@ -341,18 +346,20 @@ export function FrametimeAnalyzerModal({ open, onClose }: FrametimeAnalyzerModal
                 {boosted && (
                   <polyline
                     fill="none"
-                    stroke="#34d399"
+                    stroke="var(--accent)"
                     strokeWidth="1.9"
                     strokeLinejoin="round"
                     points={toPolyline(boosted.curveMs)}
                   />
                 )}
               </svg>
-              <div className="flex items-center justify-between text-[10px] font-mono text-zinc-500">
+              <div className="flex items-center justify-between text-[10.5px] font-mono text-[var(--fg-muted)]">
                 <span>0 ms</span>
-                <span>Peak {maxCurveMs.toFixed(1)} ms · Column: {(boosted ?? baseline)!.sourceColumn}</span>
+                <span>
+                  Peak {maxCurveMs.toFixed(1)} ms · Column: {(boosted ?? baseline)!.sourceColumn}
+                </span>
               </div>
-            </div>
+            </Card.Inset>
           </div>
         )}
       </div>

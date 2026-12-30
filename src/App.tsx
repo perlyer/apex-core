@@ -8,7 +8,6 @@ import { ToastContainer, type ToastMessage } from "./components/Toast";
 import { TopBar } from "./components/TopBar";
 import { APEX_EASE } from "./components/UiMotion";
 import { LanguageProvider, resolveAppLang, type AppLang } from "./lib/i18n";
-import { DashboardPage } from "./pages/DashboardPage";
 import { api, isTauriRuntime } from "./lib/tauri";
 import type {
   AppSettings,
@@ -55,6 +54,9 @@ import type {
   WatchdogStateSnapshot,
 } from "./types/apex";
 
+const DashboardPage = lazy(() =>
+  import("./pages/DashboardPage").then((m) => ({ default: m.DashboardPage }))
+);
 const CpuCoresPage = lazy(() =>
   import("./pages/CpuCoresPage").then((m) => ({ default: m.CpuCoresPage }))
 );
@@ -379,7 +381,7 @@ export default function App() {
       void api.showMainWindow().catch(() => {});
     }
     void loadCoreData();
-    const timerId = window.setTimeout(() => setShowSplash(false), 600);
+    const timerId = window.setTimeout(() => setShowSplash(false), 420);
     return () => window.clearTimeout(timerId);
   }, [loadCoreData]);
 
@@ -862,8 +864,20 @@ export default function App() {
     }
   }
 
+  async function refreshConflictsAndAudit() {
+    if (!isTauriRuntime()) return;
+    const [cList, audit] = await Promise.all([
+      api.getConflictApps().catch(() => null),
+      api.runSystemAudit().catch(() => null),
+    ]);
+    if (Array.isArray(cList)) setConflicts(cList);
+    if (audit) setSystemAudit(audit);
+  }
+
   async function handleOffloadProcess(pid: number, exeName: string): Promise<string> {
-    return handleApplyPresetToPid(pid, exeName, { type: "background_offload" });
+    const res = await handleApplyPresetToPid(pid, exeName, { type: "background_offload" });
+    await refreshConflictsAndAudit();
+    return res;
   }
 
   async function handleRestoreProcess(pid: number, exeName: string): Promise<string> {
@@ -871,7 +885,7 @@ export default function App() {
     try {
       const res = await api.restoreProcessPid(pid);
       setProcesses(await api.listRunningProcesses());
-      await refreshSafetyAndLogs();
+      await Promise.all([refreshSafetyAndLogs(), refreshConflictsAndAudit()]);
       pushToast(
         safety?.dry_run ? "amber" : "green",
         safety?.dry_run
@@ -897,7 +911,7 @@ export default function App() {
         : [...settings.offload_exclusions, exeName];
       const saved = await api.updateAppSettings({ ...settings, offload_exclusions: nextList });
       setSettings(saved);
-      await refreshSafetyAndLogs();
+      await Promise.all([refreshSafetyAndLogs(), refreshConflictsAndAudit()]);
       pushToast(
         "green",
         exists
@@ -1598,8 +1612,8 @@ export default function App() {
           />
           <Suspense
             fallback={
-              <div className="h-screen w-screen bg-[#090A0D] text-zinc-400 flex items-center justify-center text-xs">
-                ApexCore HUD...
+              <div className="h-screen w-screen bg-[var(--bg-canvas)] text-[var(--fg-muted)] flex items-center justify-center text-xs">
+                ApexCore HUD…
               </div>
             }
           >
@@ -1630,15 +1644,15 @@ export default function App() {
   return (
     <LanguageProvider lang={resolvedLang}>
       <MotionConfig reducedMotion="user">
-        <div className="h-screen w-screen bg-[#090A0D] text-zinc-100 flex overflow-hidden">
-          <AnimatePresence>
-            {showSplash && <BootSplash cpuName={topology?.brand_name} />}
-          </AnimatePresence>
-          <ToastContainer
-            toasts={toasts}
-            onDismiss={dismissToast}
-            onPauseChange={handleToastPauseChange}
-          />
+        <div className="h-screen w-screen bg-[var(--bg-canvas)] text-[var(--fg-primary)] flex overflow-hidden">
+            <AnimatePresence>
+              {showSplash && <BootSplash cpuName={topology?.brand_name} />}
+            </AnimatePresence>
+            <ToastContainer
+              toasts={toasts}
+              onDismiss={dismissToast}
+              onPauseChange={handleToastPauseChange}
+            />
 
           {paletteLoaded && (
             <Suspense fallback={null}>
@@ -1729,10 +1743,15 @@ export default function App() {
             onSelect={setActiveTab}
             gamingModeActive={gamingMode}
             dryRun={safety?.dry_run ?? false}
+            isElevated={Boolean(safety?.is_elevated)}
             stutterRecorderActive={Boolean(stutterRecorder?.running)}
+            cpuPct={cpuUsage?.total_usage_pct ?? null}
+            ramPct={memory?.memory_load_pct ?? null}
+            hasUpdate={Boolean(updateInfo?.update_available)}
             appVersion={appVersion}
             mobileOpen={mobileNavOpen}
             onCloseMobile={() => setMobileNavOpen(false)}
+            onRequestElevation={() => void handleRequestElevation()}
             onChangeLanguage={(code) => void handleChangeLanguage(code)}
             onOpenGithub={() => void handleOpenGithub()}
           />
@@ -1740,6 +1759,7 @@ export default function App() {
           <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
             <TopBar
               title={isEn ? TAB_TITLES[activeTab].en : TAB_TITLES[activeTab].ru}
+              activeTab={activeTab}
               safety={safety}
               settings={settings}
               gamingModeActive={gamingMode}
@@ -1762,14 +1782,14 @@ export default function App() {
               onToggleGamingMode={() => void handleToggleGamingMode()}
             />
 
-            <main className="flex-1 overflow-y-auto p-5">
+            <main className="flex-1 overflow-y-auto md:rounded-tl-[12px] md:border-t md:border-l border-[var(--border-default)] bg-[var(--bg-content-well)] p-4 lg:p-5">
               {!inTauri && (
-                <div className="mb-5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200 flex items-center gap-2.5">
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>
+                <div className="mb-4 rounded-lg border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-3.5 py-2 text-xs text-[var(--status-warn-text)] flex items-center gap-2.5">
+                  <AlertCircle className="h-4 w-4 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+                  <span className="min-w-0">
                     {tr("Browser preview — launch via ", "Предпросмотр в браузере — запустите через ")}
-                    <code className="font-mono text-amber-100">npm run tauri dev</code>{" "}
-                    {tr("or", "или")} <code className="font-mono text-amber-100">ApexCore.exe</code>.
+                    <code className="font-mono font-medium">npm run tauri dev</code>{" "}
+                    {tr("or", "или")} <code className="font-mono font-medium">ApexCore.exe</code>.
                   </span>
                 </div>
               )}
@@ -1777,18 +1797,27 @@ export default function App() {
               <AnimatePresence mode="wait" initial={false}>
                 <motion.div
                   key={activeTab}
-                  initial={{ opacity: 0, y: 8 }}
+                  initial={{ opacity: 0, y: 4 }}
                   animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -6 }}
-                  transition={{ duration: 0.18, ease: APEX_EASE }}
+                  exit={{ opacity: 0, y: -3 }}
+                  transition={{ duration: 0.14, ease: APEX_EASE }}
                   className={activeTab === "dashboard" ? "h-full" : ""}
                 >
                   {activeTab === "dashboard" && (
-                    <DashboardPage
+                    <Suspense
+                      fallback={
+                        <div className="apex-surface rounded-lg p-8 text-center text-xs text-[var(--fg-muted)]">
+                          {tr("Loading module…", "Загрузка модуля…")}
+                        </div>
+                      }
+                    >
+                      <DashboardPage
                       topology={topology}
                       cpuUsage={cpuUsage}
+                      dpcHistory={dpcHistory}
                       pciDevices={pciDevices}
                       memory={memory}
+                      memoryHistory={memoryHistory}
                       timer={timerInfo}
                       settings={settings}
                       gamingModeActive={gamingMode}
@@ -1835,13 +1864,14 @@ export default function App() {
                       }}
                       onNavigate={setActiveTab}
                     />
+                    </Suspense>
                   )}
 
                   {activeTab !== "dashboard" && (
                     <Suspense
                       fallback={
-                        <div className="rounded-xl border border-white/[0.08] bg-[#101116] p-8 text-center text-xs text-zinc-500">
-                          {tr("Loading module...", "Загрузка модуля...")}
+                        <div className="apex-surface rounded-lg p-8 text-center text-xs text-[var(--fg-muted)]">
+                          {tr("Loading module…", "Загрузка модуля…")}
                         </div>
                       }
                     >

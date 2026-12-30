@@ -2,6 +2,19 @@
 
 All notable changes to **ApexCore** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Fluent Precision · Alpine Green UI Redesign & Shared Design System (`src/components/ui/`):** Complete visual & UX overhaul across all 6 pages and 11 components using Windows 11 Fluent 2 + Linear optical hierarchy, local `Inter Variable` + `JetBrains Mono Variable` typography, shared compound primitives (`Card`, `Tabs`, `Button`, `IconButton`, `Badge`, `StatusDot`, `MetricTile`, `SegmentedControl`, `Field`, `SectionHeader`, `EmptyState`), and sub-tab organization for dense CPU, GPU, and Settings workflows.
+- **Native Windows 11 Frosted Glass & Theme Engine (`set_window_appearance`, `src/lib/theme.tsx`):** Added real Windows 11 DWM **Desktop Acrylic** (`DWMSBT_TRANSIENTWINDOW`), **Mica Alt** (`DWMSBT_TABBEDWINDOW`), and **Solid** window materials via `DwmExtendFrameIntoClientArea` + `tauri::window::Effect`, automatic `DWMWA_USE_IMMERSIVE_DARK_MODE` titlebar synchronization, and persisted `System` / `Dark` / `Light` theme switching (accessible from Sidebar, Settings, and `Ctrl+K` Command Palette).
+- **Flagship Motion, Telemetry Visuals & Brand Identity:** Added Framer Motion spring `layoutId` pills across Sidebar, Tabs, and SegmentedControls; machined `CoreTelemetryEmblem` dial & Windows 11 Fluent Reveal cursor catchlight in Dashboard Hero; radial Readiness score ring; live 60s CPU/DPC & Standby RAM micro-sparklines on Overview tiles; gradient area fills on RAM & ETW charts; and regenerated Alpine Emerald app, taskbar, tray, and web favicon icons (`src-tauri/icons/*`, `public/favicon.svg`).
+- **ETW Stutter Flight Recorder, Smart Shader Cache & 8-Launcher Scanner (`etw_recorder.rs`, `diagnostics.rs`):** Added passive zero-allocation ETW tracing (`DXGI`, `DxgKrnl`, `D3D12`, `Dwm-Core`, `Audio GlitchDetection`, kernel ISR/DPC `.sys` driver attribution), `StutterRecorderPage`, **Clean Stale Only** GPU shader cache pruning with disk-space warnings, GPU driver update drift tracking (`gpu_driver_state.json`), and expanded 8-launcher game & static anti-cheat scanner.
+- **Landing Page & Visual Assets Refresh (`docs/index.html`, `docs/og-preview.png`, `.github/readme/*`):** Redesigned the bilingual EN/RU website in Fluent Precision · Alpine Green with Dark/Light switcher, regenerated EN/RU desktop previews, updated benchmarks graphic, OG social card, and logos.
+
+### Fixed
+- **BG Radar & Readiness Audit Conflict State (`DashboardPage.tsx`, `App.tsx`, `commands.rs`):** Cleared the amber warning badge on the `BG Radar` button and reconciled the `conflict_apps` audit item (`reconcile_audit_conflicts`) once detected overlay/RGB conflicts are mitigated via EcoQoS offload or added to offload exclusions; added 1-click **Offload All** and **Protect** toggles directly on conflict cards.
+- **Shader Cache `staleOnly` Forwarding (`GpuInterruptsPage.tsx`):** Fixed `ShaderCacheSection` dropping the `staleOnly` argument when invoking `handleCleanShaders`.
+
 ## [0.3.1] - 2026-12-28
 
 ### Security & Reliability

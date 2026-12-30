@@ -11,14 +11,15 @@ import {
   RotateCw,
   Search,
   ShieldAlert,
-  ShieldCheck,
   TerminalSquare,
   Zap,
 } from "lucide-react";
 import { APEX_EASE, registerOverlayEscape } from "./UiMotion";
+import { Button, IconButton, StatusDot } from "./ui";
 import { useLang } from "../lib/i18n";
 import type {
   AppSettings,
+  NavTab,
   PowerSourceStatus,
   SafetyStatus,
   UpdateCheckResult,
@@ -27,6 +28,7 @@ import type {
 
 interface TopBarProps {
   title: string;
+  activeTab: NavTab;
   safety: SafetyStatus | null;
   settings: AppSettings | null;
   gamingModeActive: boolean;
@@ -46,11 +48,12 @@ interface TopBarProps {
   onToggleGamingMode: () => void;
 }
 
-const REBOOT_POPOVER_WIDTH = 256;
+const REBOOT_POPOVER_WIDTH = 264;
 const EDGE_MARGIN = 12;
 
 export function TopBar({
   title,
+  activeTab,
   safety,
   settings,
   gamingModeActive,
@@ -76,7 +79,7 @@ export function TopBar({
     left: number;
     width: number;
     maxHeight: number;
-  }>({ top: 56, left: 12, width: REBOOT_POPOVER_WIDTH, maxHeight: 360 });
+  }>({ top: 52, left: 12, width: REBOOT_POPOVER_WIDTH, maxHeight: 360 });
   const rebootBtnRef = useRef<HTMLButtonElement>(null);
   const rebootPopRef = useRef<HTMLDivElement>(null);
 
@@ -98,7 +101,7 @@ export function TopBar({
     const left = Math.max(EDGE_MARGIN, Math.min(desiredLeft, vw - width - EDGE_MARGIN));
     const top = Math.max(
       EDGE_MARGIN,
-      Math.min(rect.bottom + 8, Math.max(EDGE_MARGIN, vh - popH - EDGE_MARGIN))
+      Math.min(rect.bottom + 6, Math.max(EDGE_MARGIN, vh - popH - EDGE_MARGIN))
     );
     setRebootPos({ top, left, width, maxHeight });
   }, []);
@@ -143,83 +146,92 @@ export function TopBar({
     updateStage?.stage === "installing";
 
   const compactHudLabel = t("Compact Mini-HUD", "Компактный Mini-HUD");
-  const paletteLabel = t("Quick Actions (Ctrl+K)", "Быстрые команды (Ctrl+K)");
+  const paletteLabel = t("Quick Commands (Ctrl+K)", "Быстрые команды (Ctrl+K)");
   const elevateLabel = t("Relaunch as Administrator", "Перезапустить от Администратора");
-  const silentLabel = t(
-    "Silent mode: suppresses toast notifications and alerts",
-    "Тихий режим: без всплывающих уведомлений и звуковых сигналов"
-  );
+  const silentLabel = silent
+    ? t("Silent mode enabled (click to unmute alerts)", "Тихий режим включён (нажмите, чтобы вернуть уведомления)")
+    : t("Silent mode: suppress toast alerts", "Тихий режим: скрывать всплывающие уведомления");
   const rebootLabel = t(
     "Some changes require a Windows restart to take effect",
     "Некоторые изменения вступят в силу после перезагрузки Windows"
   );
 
   return (
-    <header className="relative z-30 min-h-14 shrink-0 border-b border-white/[0.08] bg-[#0b0c10]/95 backdrop-blur px-3 sm:px-4 lg:px-6 py-2 md:py-0 flex flex-wrap md:flex-nowrap items-center justify-between gap-2">
-      <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+    <header className="relative z-30 h-[52px] shrink-0 bg-[var(--bg-chrome)] px-4 lg:px-5 flex items-center justify-between gap-3">
+      <div className="flex items-center gap-2.5 min-w-0 flex-1 overflow-hidden">
         {onOpenMobileMenu && (
-          <button
-            type="button"
+          <IconButton
+            variant="secondary"
+            size="xs"
             onClick={onOpenMobileMenu}
             aria-label={t("Open navigation menu", "Открыть меню навигации")}
-            className="md:hidden inline-flex items-center justify-center rounded-lg border border-white/10 bg-[#101116] p-1.5 text-zinc-300 hover:border-blue-500/45 hover:text-white shrink-0"
+            className="md:hidden"
           >
-            <Menu className="h-4 w-4" aria-hidden="true" />
-          </button>
+            <Menu className="h-4 w-4" strokeWidth={1.65} aria-hidden="true" />
+          </IconButton>
         )}
         <AnimatePresence mode="wait" initial={false}>
           <motion.h1
             key={title}
-            initial={{ opacity: 0, y: -5 }}
+            initial={{ opacity: 0, y: -3 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 5 }}
-            transition={{ duration: 0.16, ease: APEX_EASE }}
-            className="apex-card-title text-[13px] lg:text-sm text-zinc-100 truncate"
+            exit={{ opacity: 0, y: 3 }}
+            transition={{ duration: 0.13, ease: APEX_EASE }}
+            className="apex-card-title text-[15px] text-[var(--fg-primary)] truncate"
           >
             {title}
           </motion.h1>
         </AnimatePresence>
+
+        {activeTab === "dashboard" && gamingModeActive && (
+          <span
+            className={`hidden sm:inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-medium shrink-0 ${
+              dryRun
+                ? "border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] text-[var(--status-warn-text)]"
+                : "border-[var(--status-ok-border)] bg-[var(--status-ok-bg)] text-[var(--status-ok-text)]"
+            }`}
+          >
+            <StatusDot tone={dryRun ? "warn" : "ok"} pulse={!dryRun} />
+            {dryRun ? "DRY-RUN" : "BOOST LIVE"}
+          </span>
+        )}
       </div>
 
-      <div className="flex flex-wrap items-center justify-end gap-1.5 lg:gap-2 max-w-full">
+      <div className="flex items-center justify-end gap-1.5 shrink-0">
         {powerSource?.has_battery && powerSource.on_battery && (
           <span
-            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/12 px-2 py-1 text-[11px] font-mono text-amber-200"
+            className="inline-flex items-center gap-1 rounded-[7px] border border-[var(--status-warn-border)] bg-[var(--status-warn-bg)] px-2 h-7 text-[11px] font-mono tabular-nums text-[var(--status-warn-text)]"
             title={t(
               "Running on battery — Battery Auto-Saver uses 1.0 ms timer & keeps OS power plan",
               "Работа от батареи — авто-экономия использует таймер 1.0 мс и схему ОС"
             )}
           >
-            <BatteryCharging className="h-3.5 w-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">
-              {t("Battery", "Батарея")}{" "}
-              {powerSource.battery_percent != null ? `${powerSource.battery_percent}%` : ""} · 1.0ms
+            <BatteryCharging className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+            <span className="hidden lg:inline">
+              {powerSource.battery_percent != null ? `${powerSource.battery_percent}%` : t("Battery", "Батарея")} · 1.0ms
             </span>
-            <span className="sm:hidden">
+            <span className="lg:hidden">
               {powerSource.battery_percent != null ? `${powerSource.battery_percent}%` : "BAT"}
             </span>
           </span>
         )}
+
         {pendingRebootTweaks.length > 0 && (
           <div className="relative">
-            <motion.button
+            <Button
               ref={rebootBtnRef}
-              type="button"
-              whileHover={{ y: -1 }}
-              whileTap={{ scale: 0.95 }}
+              variant="warn"
+              size="xs"
               onClick={() => setRebootOpen((v) => !v)}
               aria-label={rebootLabel}
               aria-expanded={rebootOpen}
               aria-haspopup="dialog"
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/45 bg-amber-500/15 px-2 py-1 text-[11px] lg:text-xs font-medium text-amber-200 hover:bg-amber-500/25"
               title={rebootLabel}
             >
-              <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+              <RotateCw className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
               <span className="hidden xl:inline">{t("Reboot", "Рестарт")}</span>
-              <span className="font-mono text-[10px] px-1 rounded bg-amber-500/25">
-                {pendingRebootTweaks.length}
-              </span>
-            </motion.button>
+              <span className="font-mono text-[10.5px] tabular-nums">{pendingRebootTweaks.length}</span>
+            </Button>
             {typeof document !== "undefined" &&
               createPortal(
                 <AnimatePresence>
@@ -228,10 +240,10 @@ export function TopBar({
                       ref={rebootPopRef}
                       role="dialog"
                       aria-label={t("Pending Reboot Changes", "Ждут перезагрузки Windows")}
-                      initial={{ opacity: 0, y: -4, scale: 0.97 }}
+                      initial={{ opacity: 0, y: -4, scale: 0.98 }}
                       animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: -4, scale: 0.97 }}
-                      transition={{ duration: 0.14 }}
+                      exit={{ opacity: 0, y: -4, scale: 0.98 }}
+                      transition={{ duration: 0.13, ease: APEX_EASE }}
                       style={{
                         position: "fixed",
                         top: rebootPos.top,
@@ -239,10 +251,10 @@ export function TopBar({
                         width: rebootPos.width,
                         maxHeight: rebootPos.maxHeight,
                       }}
-                      className="z-[90] overflow-y-auto overscroll-contain rounded-xl border border-amber-500/35 bg-[#141310] p-3 text-left shadow-2xl shadow-black/80"
+                      className="z-[90] overflow-y-auto overscroll-contain rounded-xl apex-elevated p-3.5 text-left"
                     >
-                      <div className="flex items-center justify-between gap-2 mb-1.5">
-                        <div className="text-[11px] font-semibold text-amber-300">
+                      <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--border-subtle)]">
+                        <div className="text-xs font-semibold text-[var(--status-warn-text)]">
                           {t("Pending Reboot Changes", "Ждут перезагрузки Windows")}
                         </div>
                         {onDismissPendingReboot && (
@@ -252,21 +264,21 @@ export function TopBar({
                               onDismissPendingReboot();
                               setRebootOpen(false);
                             }}
-                            className="text-[10.5px] text-zinc-400 hover:text-zinc-100 underline shrink-0"
+                            className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] underline shrink-0"
                           >
                             {t("Clear", "Скрыть")}
                           </button>
                         )}
                       </div>
-                      <ul className="space-y-1 text-[11px] font-mono text-zinc-200">
+                      <ul className="mt-2 space-y-1.5 text-[11px] font-mono text-[var(--fg-primary)]">
                         {pendingRebootTweaks.map((item) => (
-                          <li key={item} className="flex items-center gap-1.5 min-w-0">
-                            <span className="h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0" />
+                          <li key={item} className="flex items-center gap-2 min-w-0">
+                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-warn)] shrink-0" />
                             <span className="truncate">{item}</span>
                           </li>
                         ))}
                       </ul>
-                      <p className="mt-2 pt-2 border-t border-white/[0.08] text-[10.5px] text-zinc-400">
+                      <p className="mt-2.5 pt-2 border-t border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] leading-snug">
                         {t(
                           "Restart Windows when convenient to activate all driver & kernel settings.",
                           "Перезагрузите Windows в удобный момент для активации всех правок."
@@ -280,138 +292,115 @@ export function TopBar({
           </div>
         )}
 
-        {onToggleCompactMode && (
-          <motion.button
-            type="button"
-            whileHover={{ y: -1 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={onToggleCompactMode}
-            title={compactHudLabel}
-            aria-label={compactHudLabel}
-            className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-[#101116] p-1.5 text-zinc-400 hover:text-zinc-100 hover:border-blue-500/45"
-          >
-            <PictureInPicture2 className="h-3.5 w-3.5" aria-hidden="true" />
-          </motion.button>
-        )}
-
-        {onOpenCommandPalette && (
-          <motion.button
-            type="button"
-            whileHover={{ y: -1 }}
-            whileTap={{ scale: 0.95 }}
-            onClick={onOpenCommandPalette}
-            title={paletteLabel}
-            aria-label={paletteLabel}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#101116] px-2 py-1 text-[11px] lg:text-xs text-zinc-400 hover:text-zinc-200 hover:border-white/20"
-          >
-            <Search className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden lg:inline font-mono text-[10.5px] text-zinc-500">Ctrl+K</span>
-          </motion.button>
-        )}
-
         {hasUpdate && onInstallUpdate && (
-          <motion.button
-            type="button"
-            whileHover={{ y: -1 }}
-            whileTap={{ scale: 0.95 }}
+          <Button
+            variant="success"
+            size="xs"
             disabled={busyStage}
             onClick={onInstallUpdate}
             title={updateInfo?.message}
             aria-label={updateInfo?.message ?? t("Install available update", "Установить обновление")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-2 lg:px-2.5 py-1 text-[11px] lg:text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-60"
           >
-            <Download className={`h-3.5 w-3.5 ${busyStage ? "animate-bounce" : ""}`} aria-hidden="true" />
+            <Download className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
             <span>
               {busyStage
                 ? updateStage?.stage === "verifying"
-                  ? "SHA-256..."
+                  ? "SHA-256…"
                   : updateStage?.stage === "installing"
-                    ? t("Restart...", "Рестарт...")
+                    ? t("Restart…", "Рестарт…")
                     : updateStage?.progress_pct != null
                       ? `${updateStage.progress_pct}%`
-                      : t("Updating...", "Загрузка...")
+                      : t("Updating…", "Загрузка…")
                 : `${updateInfo?.latest_version ?? t("Update", "Обн.")}`}
             </span>
-          </motion.button>
+          </Button>
         )}
 
-        {isElevated ? (
-          <div className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2 lg:px-2.5 py-1 text-[11px] lg:text-xs text-emerald-300">
-            <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">{t("Admin", "Админ")}</span>
-          </div>
-        ) : (
-          <motion.button
-            type="button"
-            whileHover={{ y: -1 }}
-            whileTap={{ scale: 0.95 }}
+        {!isElevated && (
+          <IconButton
+            variant="warn"
+            size="xs"
             onClick={onRequestElevation}
             aria-label={elevateLabel}
-            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 lg:px-2.5 py-1 text-[11px] lg:text-xs text-amber-200 hover:bg-amber-500/20"
             title={elevateLabel}
+            className="md:hidden"
           >
-            <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden md:inline">{t("Elevate", "Админ")}</span>
-          </motion.button>
+            <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+          </IconButton>
         )}
 
-        <motion.button
-          type="button"
-          whileHover={{ y: -1 }}
-          whileTap={{ scale: 0.95 }}
-          onClick={onToggleSilentMode}
-          aria-label={silentLabel}
-          aria-pressed={silent}
-          title={silentLabel}
-          className={`inline-flex items-center gap-1 rounded-lg border px-2 lg:px-2.5 py-1 text-[11px] lg:text-xs ${
-            silent
-              ? "border-blue-500/40 bg-blue-500/15 text-blue-200"
-              : "border-white/10 bg-[#101116] text-zinc-400 hover:text-zinc-200"
-          }`}
-        >
-          <BellOff className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden lg:inline">{silent ? t("Silent", "Тихий") : t("Normal", "Обычный")}</span>
-        </motion.button>
+        {onOpenCommandPalette && (
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            title={paletteLabel}
+            aria-label={paletteLabel}
+            className="h-7 px-2.5 rounded-[7px] border border-[var(--border-default)] bg-[var(--bg-control)] hover:bg-[var(--bg-control-hover)] hover:border-[var(--border-strong)] shadow-[var(--shadow-control)] inline-flex items-center gap-2 text-[11.5px] text-[var(--fg-muted)]"
+          >
+            <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+            <span className="hidden lg:inline text-[var(--fg-secondary)]">
+              {t("Search commands…", "Команды…")}
+            </span>
+            <kbd className="hidden sm:inline font-mono text-[10px] px-1 py-0.2 rounded bg-[var(--bg-inset)] border border-[var(--border-subtle)] text-[var(--fg-muted)]">
+              Ctrl+K
+            </kbd>
+          </button>
+        )}
 
-        <motion.button
-          type="button"
-          whileHover={{ y: -1 }}
-          whileTap={{ scale: 0.95 }}
+        <Button
+          variant={dryRun ? "warn" : "secondary"}
+          size="xs"
           onClick={onToggleDryRun}
           aria-pressed={dryRun}
           title={t(
             "Dry-Run simulates registry writes without modifying Windows",
             "Dry-Run симулирует записи в реестр без изменений ОС"
           )}
-          className={`inline-flex items-center gap-1 rounded-lg border px-2 lg:px-2.5 py-1 text-[11px] lg:text-xs ${
-            dryRun
-              ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
-              : "border-white/10 bg-[#101116] text-zinc-300 hover:border-white/20"
-          }`}
+          className="font-mono"
         >
           {dryRun ? (
-            <TerminalSquare className="h-3.5 w-3.5" aria-hidden="true" />
+            <TerminalSquare className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
           ) : (
-            <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+            <Lock className="h-3.5 w-3.5 text-[var(--fg-muted)]" strokeWidth={1.65} aria-hidden="true" />
           )}
           <span>{dryRun ? "Dry-Run" : "Live"}</span>
-        </motion.button>
+        </Button>
 
-        <motion.button
-          type="button"
-          whileHover={{ y: -1 }}
-          whileTap={{ scale: 0.95 }}
-          onClick={onToggleGamingMode}
-          aria-pressed={gamingModeActive}
-          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 lg:px-3 py-1 text-[11px] lg:text-xs font-semibold ${
-            gamingModeActive
-              ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200 shadow-[0_0_16px_rgba(16,185,129,0.24)]"
-              : "border-blue-500/40 bg-blue-500/15 text-blue-200 hover:bg-blue-500/25"
-          }`}
+        <IconButton
+          variant="secondary"
+          size="xs"
+          active={silent}
+          onClick={onToggleSilentMode}
+          aria-label={silentLabel}
+          aria-pressed={silent}
+          title={silentLabel}
         >
-          <Zap className={`h-3.5 w-3.5 ${gamingModeActive ? "text-emerald-300" : ""}`} aria-hidden="true" />
-          <span>{gamingModeActive ? t("Boost ON", "Boost ВКЛ") : "Boost"}</span>
-        </motion.button>
+          <BellOff className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+        </IconButton>
+
+        {onToggleCompactMode && (
+          <IconButton
+            variant="secondary"
+            size="xs"
+            onClick={onToggleCompactMode}
+            title={compactHudLabel}
+            aria-label={compactHudLabel}
+          >
+            <PictureInPicture2 className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
+          </IconButton>
+        )}
+
+        {activeTab !== "dashboard" && (
+          <Button
+            variant={gamingModeActive ? "success" : "primary"}
+            size="xs"
+            onClick={onToggleGamingMode}
+            aria-pressed={gamingModeActive}
+          >
+            <Zap className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
+            <span>{gamingModeActive ? t("Boost ON", "Boost ВКЛ") : "Boost"}</span>
+          </Button>
+        )}
       </div>
     </header>
   );

@@ -49,8 +49,7 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
     const maxHeight = Math.max(160, vh - EDGE_MARGIN * 2);
     const popH = Math.min(popRef.current?.offsetHeight ?? 200, maxHeight);
 
-    // Keep clear of the left sidebar (224px) whenever viewport permits.
-    const minLeft = vw >= 820 ? Math.min(236, vw - width - EDGE_MARGIN) : EDGE_MARGIN;
+    const minLeft = vw >= 820 ? Math.min(224, vw - width - EDGE_MARGIN) : EDGE_MARGIN;
     const maxLeft = Math.max(EDGE_MARGIN, vw - width - EDGE_MARGIN);
     const desiredLeft = rect.right - width;
     const left = Math.max(minLeft, Math.min(desiredLeft, maxLeft));
@@ -58,7 +57,7 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
     const spaceBelow = vh - rect.bottom - EDGE_MARGIN;
     const spaceAbove = rect.top - EDGE_MARGIN;
     const openAbove = spaceBelow < popH && spaceAbove > spaceBelow;
-    const rawTop = openAbove ? rect.top - popH - 8 : rect.bottom + 8;
+    const rawTop = openAbove ? rect.top - popH - 6 : rect.bottom + 6;
     const top = Math.max(EDGE_MARGIN, Math.min(rawTop, Math.max(EDGE_MARGIN, vh - popH - EDGE_MARGIN)));
 
     setCoords({ top, left, width, maxHeight, openAbove });
@@ -106,11 +105,9 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
 
   return (
     <div className="relative inline-flex items-center">
-      <motion.button
+      <button
         ref={btnRef}
         type="button"
-        whileHover={{ scale: 1.08 }}
-        whileTap={{ scale: 0.92 }}
         onClick={(e) => {
           e.stopPropagation();
           setOpen((v) => !v);
@@ -119,14 +116,14 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
         aria-label={specTriggerLabel}
         aria-expanded={open}
         aria-haspopup="dialog"
-        className={`inline-flex h-5 w-5 items-center justify-center rounded-full border bg-zinc-900 ${
+        className={`inline-flex h-5 w-5 items-center justify-center rounded-full border ${
           open
-            ? "border-blue-500/70 text-blue-300 shadow-[0_0_10px_rgba(59,130,246,0.25)]"
-            : "border-zinc-700/80 text-zinc-400 hover:border-blue-500/60 hover:text-blue-300"
+            ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+            : "border-[var(--border-default)] bg-[var(--bg-control)] text-[var(--fg-muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)]"
         }`}
       >
-        <Info className="h-3 w-3" aria-hidden="true" />
-      </motion.button>
+        <Info className="h-3 w-3" strokeWidth={1.65} aria-hidden="true" />
+      </button>
 
       {typeof document !== "undefined" &&
         createPortal(
@@ -136,10 +133,10 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
                 ref={popRef}
                 role="dialog"
                 aria-label={spec.title}
-                initial={{ opacity: 0, y: coords.openAbove ? 6 : -6, scale: 0.96 }}
+                initial={{ opacity: 0, y: coords.openAbove ? 4 : -4, scale: 0.98 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: coords.openAbove ? 4 : -4, scale: 0.96 }}
-                transition={{ duration: 0.15, ease: APEX_EASE }}
+                exit={{ opacity: 0, y: coords.openAbove ? 3 : -3, scale: 0.98 }}
+                transition={{ duration: 0.13, ease: APEX_EASE }}
                 onClick={(e) => e.stopPropagation()}
                 style={{
                   position: "fixed",
@@ -148,32 +145,34 @@ export function TechInfoTooltip({ spec }: { spec: TechInfoSpec }) {
                   width: coords.width,
                   maxHeight: coords.maxHeight,
                 }}
-                className="z-[90] overflow-y-auto overscroll-contain rounded-xl border border-zinc-700 bg-[#15151b] p-3.5 text-left shadow-2xl shadow-black/80"
+                className="z-[90] overflow-y-auto overscroll-contain rounded-xl apex-elevated p-3.5 text-left"
               >
-                <div className="flex items-start justify-between gap-2 border-b border-white/[0.08] pb-2">
-                  <div>
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-400">
+                <div className="flex items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+                  <div className="min-w-0">
+                    <div className="apex-micro-badge text-[var(--accent-text)]">
                       {t("Zero-Placebo Spec", "Спецификация Zero-Placebo")}
                     </div>
-                    <div className="text-xs font-semibold text-zinc-100 mt-0.5">{spec.title}</div>
+                    <div className="text-xs font-semibold text-[var(--fg-primary)] mt-0.5 break-words">
+                      {spec.title}
+                    </div>
                   </div>
                   <button
                     type="button"
                     aria-label={t("Close", "Закрыть")}
                     onClick={closeAndRestoreFocus}
-                    className="text-zinc-500 hover:text-zinc-200 rounded p-0.5 hover:bg-white/10"
+                    className="text-[var(--fg-muted)] hover:text-[var(--fg-primary)] rounded p-0.5 hover:bg-[var(--bg-control)] shrink-0"
                   >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    <X className="h-3.5 w-3.5" strokeWidth={1.65} aria-hidden="true" />
                   </button>
                 </div>
 
-                <div className="mt-2.5 space-y-2 text-[11px] leading-relaxed">
-                  <p className="text-zinc-300">{spec.mechanism}</p>
-                  <div className="rounded-lg border border-white/[0.08] bg-[#090A0D] px-2.5 py-2 font-mono text-[10.5px] text-amber-300 break-words whitespace-pre-wrap">
+                <div className="mt-2.5 space-y-2 text-[11.5px] leading-relaxed">
+                  <p className="text-[var(--fg-secondary)]">{spec.mechanism}</p>
+                  <div className="rounded-md border border-[var(--border-default)] bg-[var(--bg-inset)] px-2.5 py-2 font-mono text-[10.5px] text-[var(--fg-primary)] break-words whitespace-pre-wrap">
                     {spec.apiOrKey}
                   </div>
-                  <div className="flex items-start gap-1.5 text-emerald-400/90">
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="flex items-start gap-1.5 text-[var(--status-ok-text)]">
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.65} aria-hidden="true" />
                     <span>{spec.safetyNote}</span>
                   </div>
                 </div>
